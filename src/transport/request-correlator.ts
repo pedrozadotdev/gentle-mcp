@@ -64,8 +64,23 @@ export type CorrelationResult =
   | { readonly kind: 'not-a-response' }
   | { readonly kind: 'unmatched'; readonly id: string };
 
-interface PendingRequest {
+interface PendingEntry {
   readonly settle: (error: TransportError | null, record?: Record<string, unknown>) => void;
+}
+
+/**
+ * A live registration.
+ *
+ * Returned instead of a bare promise so the caller can (a) hand the
+ * `promise` upward and (b) abandon the registration when the frame turns out
+ * never to have reached the child, without guessing whether the id is still
+ * pending.
+ */
+export interface PendingRequestHandle {
+  readonly id: string;
+  readonly promise: Promise<Record<string, unknown>>;
+  /** Settles this registration with `error`; a no-op once it settled already. */
+  fail(error: TransportError): void;
 }
 
 function requirePositiveInteger(value: number, name: string): number {
@@ -82,7 +97,7 @@ function requirePositiveInteger(value: number, name: string): number {
 export class RequestCorrelator {
   readonly #requestTimeoutMs: number;
   readonly #maxPendingRequests: number;
-  readonly #pending = new Map<string, PendingRequest>();
+  readonly #pending = new Map<string, PendingEntry>();
 
   constructor(options: RequestCorrelatorOptions = {}) {
     this.#requestTimeoutMs = requirePositiveInteger(
@@ -108,45 +123,42 @@ export class RequestCorrelator {
   /**
    * Starts waiting for the response to `id`.
    *
-   * @throws never — failures arrive as a rejected promise carrying the
-   * {@link TransportError} that ended the wait.
+   * Refusals are **synchronous throws**, not rejections: a caller that is
+   * refused must be able to decide, in the same tick, that the frame is not
+   * worth writing. Only outcomes that happen over time (response, timeout,
+   * cancellation, process failure) arrive on the returned promise.
+   *
+   * @throws {TransportError} with code `invalid_record` (bad or duplicate id),
+   * `queue_full` (too many outstanding), or `cancelled` (already aborted).
    */
-  register(id: string, options: PendingRequestOptions = {}): Promise<Record<string, unknown>> {
+  register(id: string, options: PendingRequestOptions = {}): PendingRequestHandle {
     if (id === '') {
-      return Promise.reject(
-        new TransportError({
-          code: 'invalid_record',
-          message: 'a request id must be a non-empty string',
-        }),
-      );
+      throw new TransportError({
+        code: 'invalid_record',
+        message: 'a request id must be a non-empty string',
+      });
     }
 
     if (this.#pending.has(id)) {
-      return Promise.reject(
-        new TransportError({
-          code: 'invalid_record',
-          message: `request id ${JSON.stringify(id)} is already pending`,
-        }),
-      );
+      throw new TransportError({
+        code: 'invalid_record',
+        message: `request id ${JSON.stringify(id)} is already pending`,
+      });
     }
 
     if (this.#pending.size >= this.#maxPendingRequests) {
-      return Promise.reject(
-        new TransportError({
-          code: 'queue_full',
-          message: `refused request ${JSON.stringify(id)}: ${this.#pending.size} requests are outstanding (limit ${this.#maxPendingRequests})`,
-        }),
-      );
+      throw new TransportError({
+        code: 'queue_full',
+        message: `refused request ${JSON.stringify(id)}: ${this.#pending.size} requests are outstanding (limit ${this.#maxPendingRequests})`,
+      });
     }
 
     const signal = options.signal;
     if (signal?.aborted === true) {
-      return Promise.reject(
-        new TransportError({
-          code: 'cancelled',
-          message: `request ${JSON.stringify(id)} was cancelled before it was sent`,
-        }),
-      );
+      throw new TransportError({
+        code: 'cancelled',
+        message: `request ${JSON.stringify(id)} was cancelled before it was sent`,
+      });
     }
 
     const timeoutMs = requirePositiveInteger(
@@ -154,7 +166,11 @@ export class RequestCorrelator {
       'timeoutMs',
     );
 
-    return new Promise<Record<string, unknown>>((resolve, reject) => {
+    // Set inside the executor, which runs synchronously, so the handle can fail
+    // the registration as soon as `register` returns.
+    let fail: (error: TransportError) => void = () => {};
+
+    const promise = new Promise<Record<string, unknown>>((resolve, reject) => {
       let settled = false;
 
       const onAbort = (): void => {
@@ -194,7 +210,18 @@ export class RequestCorrelator {
 
       this.#pending.set(id, { settle });
       signal?.addEventListener('abort', onAbort);
+      fail = (error: TransportError): void => {
+        settle(error);
+      };
     });
+
+    return {
+      id,
+      promise,
+      fail: (error: TransportError): void => {
+        fail(error);
+      },
+    };
   }
 
   /** Settles the pending request a record belongs to, if any. */

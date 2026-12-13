@@ -41,12 +41,25 @@ function response(id: string, data: unknown = null): Record<string, unknown> {
   return { id, type: 'response', command: 'prompt', success: true, data };
 }
 
+/** The TransportError a synchronous refusal throws. */
+function refusal(run: () => unknown): TransportError {
+  try {
+    run();
+  } catch (error) {
+    if (error instanceof TransportError) {
+      return error;
+    }
+    throw error;
+  }
+  throw new Error('expected the call to be refused');
+}
+
 describe('RequestCorrelator matching', () => {
   it('resolves responses that arrive out of order to their own request', async () => {
     const correlator = new RequestCorrelator();
-    const first = correlator.register('req-1');
-    const second = correlator.register('req-2');
-    const third = correlator.register('req-3');
+    const first = correlator.register('req-1').promise;
+    const second = correlator.register('req-2').promise;
+    const third = correlator.register('req-3').promise;
 
     expect(correlator.size).toBe(3);
     expect(correlator.resolve(response('req-3', { n: 3 }))).toEqual({
@@ -71,7 +84,7 @@ describe('RequestCorrelator matching', () => {
 
   it('reports an unknown or already settled id as unmatched and never re-matches', async () => {
     const correlator = new RequestCorrelator();
-    const request = correlator.register('req-1');
+    const request = correlator.register('req-1').promise;
 
     expect(correlator.resolve(response('req-1'))).toEqual({ kind: 'matched', id: 'req-1' });
     await request;
@@ -86,7 +99,7 @@ describe('RequestCorrelator matching', () => {
 
   it('does not correlate a dialog record that happens to reuse a pending id', () => {
     const correlator = new RequestCorrelator();
-    const request = correlator.register('shared-id');
+    const request = correlator.register('shared-id').promise;
 
     expect(
       correlator.resolve({ id: 'shared-id', type: 'extension_ui_request', method: 'confirm' }),
@@ -104,7 +117,7 @@ describe('RequestCorrelator matching', () => {
 
   it('reports a response without a string id as not-a-response', () => {
     const correlator = new RequestCorrelator();
-    void correlator.register('req-1');
+    correlator.register('req-1');
 
     expect(correlator.resolve({ type: 'response', id: 7 })).toEqual({ kind: 'not-a-response' });
     expect(correlator.resolve({ type: 'response' })).toEqual({ kind: 'not-a-response' });
@@ -114,7 +127,7 @@ describe('RequestCorrelator matching', () => {
 
   it('resolves a failed command response instead of rejecting the request', async () => {
     const correlator = new RequestCorrelator();
-    const request = correlator.register('req-1');
+    const request = correlator.register('req-1').promise;
 
     correlator.resolve({
       id: 'req-1',
@@ -131,7 +144,7 @@ describe('RequestCorrelator matching', () => {
 describe('RequestCorrelator timeouts and cancellation', () => {
   it('rejects a request that never receives a response as request_timeout', async () => {
     const correlator = new RequestCorrelator({ requestTimeoutMs: 20 });
-    const request = correlator.register('req-1');
+    const request = correlator.register('req-1').promise;
 
     await expect(request).rejects.toBeInstanceOf(TransportError);
     await expect(request).rejects.toMatchObject({
@@ -146,7 +159,7 @@ describe('RequestCorrelator timeouts and cancellation', () => {
     const correlator = new RequestCorrelator({ requestTimeoutMs: 10_000 });
 
     const started = Date.now();
-    await expect(correlator.register('req-1', { timeoutMs: 20 })).rejects.toMatchObject({
+    await expect(correlator.register('req-1', { timeoutMs: 20 }).promise).rejects.toMatchObject({
       code: 'request_timeout',
     });
 
@@ -156,7 +169,7 @@ describe('RequestCorrelator timeouts and cancellation', () => {
   it('cancels a pending request through its signal and drops the listener', async () => {
     const correlator = new RequestCorrelator();
     const signal = new FakeSignal();
-    const request = correlator.register('req-1', { signal });
+    const request = correlator.register('req-1', { signal }).promise;
 
     expect(signal.listenerCount).toBe(1);
 
@@ -168,13 +181,14 @@ describe('RequestCorrelator timeouts and cancellation', () => {
     expect(correlator.resolve(response('req-1'))).toEqual({ kind: 'unmatched', id: 'req-1' });
   });
 
-  it('rejects an already aborted signal without registering the request', async () => {
+  it('refuses an already aborted signal without registering the request', () => {
     const correlator = new RequestCorrelator();
     const signal = new FakeSignal();
     signal.abort();
 
-    await expect(correlator.register('req-1', { signal })).rejects.toMatchObject({
+    expect(refusal(() => correlator.register('req-1', { signal }))).toMatchObject({
       code: 'cancelled',
+      outcome: 'unknown',
     });
     expect(correlator.size).toBe(0);
     expect(signal.listenerCount).toBe(0);
@@ -183,7 +197,7 @@ describe('RequestCorrelator timeouts and cancellation', () => {
   it('removes the signal listener once the response arrived', async () => {
     const correlator = new RequestCorrelator();
     const signal = new FakeSignal();
-    const request = correlator.register('req-1', { signal });
+    const request = correlator.register('req-1', { signal }).promise;
 
     correlator.resolve(response('req-1'));
     await request;
@@ -197,9 +211,9 @@ describe('RequestCorrelator timeouts and cancellation', () => {
 describe('RequestCorrelator bounds and process failure', () => {
   it('refuses a request past the pending bound without disturbing the others', async () => {
     const correlator = new RequestCorrelator({ maxPendingRequests: 1 });
-    const first = correlator.register('req-1');
+    const first = correlator.register('req-1').promise;
 
-    await expect(correlator.register('req-2')).rejects.toMatchObject({
+    expect(refusal(() => correlator.register('req-2'))).toMatchObject({
       code: 'queue_full',
       outcome: 'not-sent',
     });
@@ -211,18 +225,33 @@ describe('RequestCorrelator bounds and process failure', () => {
 
   it('refuses a duplicate id instead of silently replacing the first request', async () => {
     const correlator = new RequestCorrelator();
-    const first = correlator.register('req-1');
+    const first = correlator.register('req-1').promise;
 
-    await expect(correlator.register('req-1')).rejects.toThrow(TransportError);
+    expect(refusal(() => correlator.register('req-1'))).toMatchObject({ code: 'invalid_record' });
     expect(correlator.pendingIds()).toEqual(['req-1']);
 
     correlator.resolve(response('req-1', { n: 1 }));
     await expect(first).resolves.toMatchObject({ data: { n: 1 } });
   });
 
+  it('abandons one registration through its handle without touching the others', async () => {
+    const correlator = new RequestCorrelator();
+    const handle = correlator.register('req-1');
+    const other = correlator.register('req-2').promise;
+
+    handle.fail(new TransportError({ code: 'write_timeout', message: 'stalled' }));
+    handle.fail(new TransportError({ code: 'process_exit', message: 'already settled' }));
+
+    await expect(handle.promise).rejects.toMatchObject({ code: 'write_timeout' });
+    expect(correlator.pendingIds()).toEqual(['req-2']);
+
+    correlator.resolve(response('req-2'));
+    await other;
+  });
+
   it('fails every pending request on child exit and leaves none behind', async () => {
     const correlator = new RequestCorrelator();
-    const requests = ['req-1', 'req-2', 'req-3'].map((id) => correlator.register(id));
+    const requests = ['req-1', 'req-2', 'req-3'].map((id) => correlator.register(id).promise);
     const outcome = new TransportError({ code: 'process_exit', message: 'the child exited' });
 
     correlator.failAll(outcome);
@@ -240,5 +269,11 @@ describe('RequestCorrelator bounds and process failure', () => {
     expect(DEFAULT_MAX_PENDING_REQUESTS).toBe(64);
     expect(() => new RequestCorrelator({ requestTimeoutMs: 0 })).toThrow(TypeError);
     expect(() => new RequestCorrelator({ maxPendingRequests: 0 })).toThrow(TypeError);
+    expect(() => correlatorWithTimeout(0)).toThrow(TypeError);
   });
 });
+
+/** Registers one request with an invalid per-request timeout. */
+function correlatorWithTimeout(timeoutMs: number): void {
+  new RequestCorrelator().register('req-1', { timeoutMs });
+}

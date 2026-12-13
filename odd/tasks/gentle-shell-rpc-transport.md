@@ -74,6 +74,21 @@ owns it. Code and tests only for the transport plane, plus the documentation tha
   reader's frame order.
 - **A late response is discarded, never re-matched** (`docs/architecture.md:386`): timed-out,
   cancelled, or unknown `id`s are logged at `debug` and dropped, not treated as desync.
+- **A refused registration must be known synchronously.** `RequestCorrelator.register` returns a
+  handle and throws its refusal, so `ProcessTransport.request` can decide in the same tick not to
+  write the frame. A rejection would race the write and could still deliver a command that
+  `queue_full` (S26) says must never reach the child.
+- **Child environment.** The transport takes the assembled environment from its caller and forces
+  `GENTLE_SHELL_INTERACTIVE_HOST=1` after merging, because `docs/security.md:106` forbids accepting a
+  caller-supplied value for that variable. The hardened allow-list is `planned (#11)` per
+  `docs/security.md:194`, so Wave 1 inherits the server environment plus the caller's overrides and
+  leaves the allow-list to the issue that owns it.
+- **Child stderr reaches logs truncated and redacted** through `describeRawRecord`, never as a raw
+  blob, and stays bounded in the tail; `docs/security.md:239` keeps prompt and dialog text out of
+  log fields.
+- **A shutdown that needs a signal is a failure.** `docs/architecture.md` §4.2 maps
+  `draining → failed` to "kill required", so any SIGTERM/SIGKILL escalation during shutdown ends in
+  `failed`; a child that exits on stdin-close ends in `stopped`.
 
 ## Tasks
 
@@ -103,3 +118,11 @@ owns it. Code and tests only for the transport plane, plus the documentation tha
   `odd/tasks/gentle-mcp-foundations.md` (S# bullets, `## Tasks`, `## Log`, `- L<n> (<type>, <actor>)`)
   and `test/config.test.ts` (Node builtins, then vitest, then `../src/<mod>.js`; declarative `it`
   wording).
+- L6 (commit slice): `d1acb95` is T1+T2 (the plan document folded into the JSONL slice), `7a4f161`
+  is T3, and `05e67da` is T4's correlator. The subscriber fan-out and the handle-based
+  `register` refusal land in the next slice: a synchronous refusal is what lets `request` avoid
+  writing a frame it already refused.
+- L7 (decision, parent): the child environment allow-list is `planned (#11)`
+  (`docs/security.md:194`), so the transport accepts the assembled environment and only forces
+  `GENTLE_SHELL_INTERACTIVE_HOST=1`, as `docs/security.md:106` requires. Recorded because S1, S2 and
+  `docs/architecture.md:144` name an allow-list that does not exist yet.
