@@ -24,7 +24,8 @@
  * A response that arrives after its request timed out, was cancelled, or already
  * resolved is reported as `unmatched` and discarded. It is never re-matched to a
  * later request, even if the id were reused, because a late answer describes a
- * command whose effect is already unknown.
+ * command whose effect is already unknown. For that reason a settled id is
+ * refused on registration instead of being silently accepted into a second wait.
  */
 import { TransportError } from './errors.js';
 
@@ -33,6 +34,18 @@ export const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
 
 /** How many commands may be outstanding at once by default. */
 export const DEFAULT_MAX_PENDING_REQUESTS = 64;
+
+/**
+ * How many settled request ids are remembered so they cannot be reused.
+ *
+ * A response is matched by id alone, so reusing an id would let the answer to a
+ * command that already timed out resolve an unrelated later command. Refusing
+ * the reuse is what makes "settled is settled" a property of this table instead
+ * of a promise the caller has to keep. The memory is bounded: an id retired
+ * longer than this many commands ago is no longer guarded, which is why callers
+ * still mint a fresh id per command.
+ */
+export const SETTLED_ID_MEMORY = 1024;
 
 /**
  * The part of an `AbortSignal` this correlator uses.
@@ -98,6 +111,8 @@ export class RequestCorrelator {
   readonly #requestTimeoutMs: number;
   readonly #maxPendingRequests: number;
   readonly #pending = new Map<string, PendingEntry>();
+  /** Ids of commands that already settled, in settle order, bounded. */
+  readonly #settled = new Set<string>();
 
   constructor(options: RequestCorrelatorOptions = {}) {
     this.#requestTimeoutMs = requirePositiveInteger(
@@ -146,6 +161,13 @@ export class RequestCorrelator {
       });
     }
 
+    if (this.#settled.has(id)) {
+      throw new TransportError({
+        code: 'invalid_record',
+        message: `request id ${JSON.stringify(id)} was already used by a settled request; ids must be unique`,
+      });
+    }
+
     if (this.#pending.size >= this.#maxPendingRequests) {
       throw new TransportError({
         code: 'queue_full',
@@ -190,6 +212,7 @@ export class RequestCorrelator {
         clearTimeout(timer);
         signal?.removeEventListener('abort', onAbort);
         this.#pending.delete(id);
+        this.#rememberSettled(id);
 
         if (error === null) {
           resolve(record ?? {});
@@ -253,6 +276,18 @@ export class RequestCorrelator {
   failAll(error: TransportError): void {
     for (const pending of [...this.#pending.values()]) {
       pending.settle(error);
+    }
+  }
+
+  #rememberSettled(id: string): void {
+    this.#settled.add(id);
+
+    while (this.#settled.size > SETTLED_ID_MEMORY) {
+      const oldest = this.#settled.values().next();
+      if (oldest.done === true) {
+        return;
+      }
+      this.#settled.delete(oldest.value);
     }
   }
 }

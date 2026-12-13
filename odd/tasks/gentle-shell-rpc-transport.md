@@ -53,7 +53,9 @@ owns it. Code and tests only for the transport plane, plus the documentation tha
   (`ProcessState`) whose triggers are transport-observable facts. The session record — ids, workspace
   binding, task state — stays in `src/sessions/` (#3). The word "session" in the §4.2 table is read
   as "managed session process", which is the only reading consistent with both documents.
-- **Record size cap: 1 MiB (1048576 bytes) including the terminating LF.** Pi RPC frames carry
+- **Record size cap: 1 MiB (1048576 bytes) of record bytes per line**, where the record is the
+  bytes between LF terminators: the terminator is framing and not counted, a trailing CR is, and a
+  record exactly at the cap is accepted while one byte more is not. Pi RPC frames carry
   messages and widget line arrays; the largest bound fixed elsewhere in the docs is the 64 KiB Desktop
   RPC request, so 1 MiB leaves an order of magnitude of headroom while bounding memory to one record.
   A record at or above the cap is `record_too_large` and follows S23's desync path.
@@ -88,7 +90,21 @@ owns it. Code and tests only for the transport plane, plus the documentation tha
   log fields.
 - **A shutdown that needs a signal is a failure.** `docs/architecture.md` §4.2 maps
   `draining → failed` to "kill required", so any SIGTERM/SIGKILL escalation during shutdown ends in
-  `failed`; a child that exits on stdin-close ends in `stopped`.
+  `failed`; a child that exits on stdin-close ends in `stopped`. A shutdown that cannot confirm an
+  exit ends `failed` too, and a terminal state does not skip the cascade while `#exitInfo === null`:
+  a desync whose SIGKILL never landed leaves a live child, and that is the remaining orphan path.
+- **A settled request id is refused, not reused.** A response is matched by id alone, so reusing the
+  id of a command that already timed out would let its late answer resolve an unrelated command. The
+  correlator keeps the last 1024 settled ids and refuses a repeat with `invalid_record`; callers mint
+  a fresh id per command, which is the contract either way.
+- **Child stderr content never reaches a log field.** `docs/security.md:239` prohibits prompt, dialog
+  and environment content there, and no redactor reliably recognises free text, so the `debug` line
+  carries only the byte count. The text stays on the `stderr` event and in the bounded tail, which
+  #11 must keep away from MCP tool results.
+- **A custom `spawn` cannot be combined with process-group signaling.** Such a handle is
+  unattributable, so `process.kill(-pid, …)` could reach an unrelated group, including the server's
+  own. The combination is a `TypeError`, and a seam defaults to the direct-child path. A spawned
+  handle without all three pipes is `spawn_failed` instead of a silently inert session.
 
 ## Tasks
 
@@ -157,3 +173,26 @@ owns it. Code and tests only for the transport plane, plus the documentation tha
   because the reader is flushed at `exit`. Nothing it could answer is still pending — those requests
   are already failed as `unknown` — but if #7 needs post-exit frames, the flush must move to the
   stdout `end` event.
+
+- L14 (verification, independent): the risk-item verifier cleared the default spawn path (fixed
+  `--mode rpc` prefix, argv-only, capability flag forced after merge, one stdout reader, no `stdio`
+  inheritance) and found four high defects plus one doc/code contradiction, all accepted and fixed.
+  (1) the exported `spawn` seam could be combined with `processGroup: true` and signal an arbitrary
+  group; (2) child stderr text reached a log field, where free text defeats the redactor; (3)
+  `shutdown()` could resolve with a live child and state `draining` when neither signal landed, and a
+  terminal state skipped the cascade even when the exit was never observed; (4) a settled id could be
+  registered again, letting a late response resolve a new command; (5) the cap decision said "including
+  the terminating LF" while the reader measures record bytes only.
+- L15 (fix round, parent): the correlator remembers 1024 settled ids and refuses reuse; the transport
+  refuses `spawn` + `processGroup: true`, requires all three pipes, logs only stderr byte counts,
+  ends a failed escalation in `failed`, and re-runs the cascade when a terminal child never reported
+  exit; the reader rejects an impossible record before concatenating a huge write; the cap decision
+  now states the shipped rule (record bytes, LF excluded, trailing CR counted, exactly-at-cap
+  accepted). Five regressions added — reuse refusal, prompt text absent from logs, seam/group
+  refusal, undelivered-signal shutdown, and a registered frame that never reaches the child — plus
+  two framing tests for the cap boundary.
+- L16 (verification, parent, after the fix round): `pnpm test` 135/135 across 8 suites,
+  `pnpm typecheck`, `pnpm lint`, `pnpm exec prettier --check .` and `pnpm build` all exit 0. The
+  verifier's `prettier --check` failure on `docs/architecture.md` did not reproduce here; it ran in a
+  scratch copy it also contaminated with a package install, so that report is discarded rather than
+  acted on.

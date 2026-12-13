@@ -5,6 +5,7 @@ import {
   DEFAULT_MAX_PENDING_REQUESTS,
   DEFAULT_REQUEST_TIMEOUT_MS,
   RequestCorrelator,
+  SETTLED_ID_MEMORY,
 } from '../src/transport/request-correlator.js';
 import type { AbortSignalLike } from '../src/transport/request-correlator.js';
 
@@ -247,6 +248,21 @@ describe('RequestCorrelator bounds and process failure', () => {
 
     correlator.resolve(response('req-2'));
     await other;
+  });
+
+  it('refuses to reuse a settled id so a late response can never resolve it', async () => {
+    const correlator = new RequestCorrelator();
+    const first = correlator.register('same-id', { timeoutMs: 10 }).promise;
+
+    await expect(first).rejects.toMatchObject({ code: 'request_timeout' });
+
+    expect(refusal(() => correlator.register('same-id'))).toMatchObject({
+      code: 'invalid_record',
+      outcome: 'not-sent',
+    });
+    expect(correlator.resolve(response('same-id'))).toEqual({ kind: 'unmatched', id: 'same-id' });
+    expect(correlator.size).toBe(0);
+    expect(SETTLED_ID_MEMORY).toBe(1024);
   });
 
   it('fails every pending request on child exit and leaves none behind', async () => {

@@ -276,7 +276,17 @@ export class ProcessTransport {
     );
     this.#writeTimeoutMs = optionalPositiveInteger(options.writeTimeoutMs, 'writeTimeoutMs');
 
-    this.#processGroup = options.processGroup ?? process.platform !== 'win32';
+    // A custom spawn is a test seam, and this transport cannot prove which
+    // process a seam-supplied handle names: signaling "its group" could reach an
+    // unrelated group, including this server's own. The unsafe combination is
+    // refused rather than guessed at, and a seam defaults to the direct child.
+    if (options.spawn !== undefined && options.processGroup === true) {
+      throw new TypeError(
+        'processGroup cannot be combined with a custom spawn: the transport cannot prove which process group such a child leads',
+      );
+    }
+    this.#processGroup =
+      options.processGroup ?? (options.spawn === undefined && process.platform !== 'win32');
     this.#log = options.log ?? SILENT_LOG;
     this.#spawnImpl = options.spawn ?? defaultSpawn;
 
@@ -518,6 +528,22 @@ export class ProcessTransport {
     }
 
     this.#child = child;
+
+    // Every path here reads and writes the child's three pipes. A handle without
+    // them is unreachable and would otherwise look like a ready session that
+    // silently does nothing.
+    if (!child.stdin || !child.stdout || !child.stderr) {
+      this.#sendSignal('SIGKILL');
+      this.#failStart(
+        new TransportError({
+          code: 'spawn_failed',
+          message:
+            'the child was spawned without the piped stdin, stdout and stderr the transport requires',
+        }),
+      );
+      return;
+    }
+
     this.#wire(child);
   }
 
@@ -704,11 +730,12 @@ export class ProcessTransport {
 
   #onStderr(chunk: Buffer): void {
     this.#stderr.append(chunk);
-    const text = chunk.toString('utf8');
-    // Truncated and redacted: `docs/security.md:246` bounds retention and
-    // `docs/security.md:239` keeps prompt text out of log fields.
-    this.#log('debug', `child stderr: ${describeRawRecord(text)}`);
-    this.#emit({ kind: 'stderr', text });
+    // The child's stderr may quote a prompt, a dialog answer, or an environment
+    // value, and no redactor can recognise free text. `docs/security.md:239`
+    // prohibits that content in a log field, so only its size is logged; the text
+    // stays available on the `stderr` event and in the bounded tail.
+    this.#log('debug', `child stderr: ${chunk.length} bytes`);
+    this.#emit({ kind: 'stderr', text: chunk.toString('utf8') });
   }
 
   #handleExit(code: number | null, signal: NodeJS.Signals | null): void {
@@ -809,7 +836,11 @@ export class ProcessTransport {
   }
 
   async #shutdown(): Promise<ShutdownResult> {
-    if (isTerminal(this.#state)) {
+    // A terminal state is final, but it only proves there is nothing left to do
+    // when the child's exit was observed. A desync or startup failure whose
+    // SIGKILL never landed leaves a live child, and skipping the cascade there is
+    // exactly how an orphan survives.
+    if (isTerminal(this.#state) && (this.#child === null || this.#exitInfo !== null)) {
       return this.#result();
     }
 
@@ -851,8 +882,11 @@ export class ProcessTransport {
     // evidence, so the result says so instead.
     this.#log(
       'warn',
-      `no exit was observed ${this.#killGraceMs}ms after SIGKILL; reporting no exit instead of inventing one`,
+      `no exit was observed ${this.#killGraceMs}ms after SIGKILL; the child may still be running`,
     );
+    // Reporting `draining` would claim work in progress that nothing is doing,
+    // and `docs/architecture.md:153` maps a kill requirement to `failed`.
+    this.#transition('failed');
     return this.#result();
   }
 

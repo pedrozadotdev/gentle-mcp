@@ -27,12 +27,16 @@
  *
  * Blank and whitespace-only lines are the one exception: they carry no object,
  * so discarding one cannot hide a lost frame.
+ *
+ * The cap counts record bytes only — a record exactly at the cap is accepted, and
+ * one byte more is not. Detection happens before a chunk is concatenated, so an
+ * oversized line is refused without first being buffered in full.
  */
 import { TransportError } from './errors.js';
 
 /**
- * Largest record the reader buffers, in bytes counted between LF terminators
- * (a trailing CR is part of the record).
+ * Largest record the reader buffers, in bytes counted between LF terminators:
+ * the terminator is not part of the record and a trailing CR is.
  *
  * The protocol document fixes no limit; `docs/security.md:262` delegates it to
  * issue #2 and requires that an oversized line fails closed. One mebibyte
@@ -190,6 +194,16 @@ export class JsonlReader {
     const bytes = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
     if (bytes.length === 0) {
       return [];
+    }
+
+    // Refuse an impossible record before concatenating: a single pathological
+    // write must not be allocated in full only to be rejected afterwards. The
+    // record is the bytes before the first LF, so the terminator is not counted
+    // and a trailing CR is.
+    const firstLf = bytes.indexOf(LF);
+    const projected = this.#buffer.length + (firstLf === -1 ? bytes.length : firstLf);
+    if (projected > this.#maxRecordBytes) {
+      return [this.#oversize(projected)];
     }
 
     const working = this.#buffer.length === 0 ? bytes : Buffer.concat([this.#buffer, bytes]);

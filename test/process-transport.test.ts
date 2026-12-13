@@ -620,6 +620,55 @@ describe('ProcessTransport shutdown', () => {
     expect(result.state).toBe('failed');
     expect(fake.signals).toEqual(['SIGTERM', 'SIGKILL']);
   });
+
+  it('refuses the unsafe combination of a custom spawn and process-group signalling', () => {
+    const fake = new FakeChild();
+
+    expect(() => createHarness({ spawn: () => asChild(fake), processGroup: true })).toThrow(
+      TypeError,
+    );
+  });
+
+  it('fails the request when the registered frame never reaches the child', async () => {
+    const fake = new FakeChild();
+    const { transport } = createHarness({ spawn: () => asChild(fake), processGroup: false });
+
+    const started = transport.start();
+    fake.reportSpawn();
+    await started;
+
+    vi.spyOn(fake.stdin, 'write').mockImplementation(() => {
+      throw new Error('EPIPE');
+    });
+
+    await expect(
+      transport.request({ id: 'never-sent', type: 'prompt', message: 'x' }),
+    ).rejects.toMatchObject({ code: 'stdin_closed', outcome: 'unknown' });
+    expect(transport.pendingRequests).toBe(0);
+
+    await transport.shutdown();
+  });
+
+  it('reports a failed shutdown with no exit when no signal could be delivered', async () => {
+    const fake = new FakeChild();
+    const childKill = vi.spyOn(fake, 'kill').mockReturnValue(false);
+    const { transport } = createHarness({
+      spawn: () => asChild(fake),
+      processGroup: false,
+      shutdownGraceMs: 10,
+      killGraceMs: 10,
+    });
+
+    const started = transport.start();
+    fake.reportSpawn();
+    await started;
+
+    const result = await transport.shutdown();
+
+    expect(childKill.mock.calls.map(([signal]) => signal)).toEqual(['SIGTERM', 'SIGKILL']);
+    expect(result).toEqual({ exit: null, signals: [], state: 'failed' });
+    expect(transport.state).toBe('failed');
+  });
 });
 
 describe('ProcessTransport purity', () => {
@@ -640,9 +689,13 @@ describe('ProcessTransport purity', () => {
       expect(events.flatMap((event) => (event.kind === 'stderr' ? [event.text] : []))).toEqual([
         'diagnostic line\n',
       ]);
-      expect(
-        logs.some((line) => line.startsWith('debug:') && line.includes('diagnostic line')),
-      ).toBe(true);
+      // The text itself is never logged: `docs/security.md:239` keeps prompt and
+      // dialog text out of log fields, and free text cannot be redacted reliably,
+      // so the safe diagnostic is its size.
+      expect(logs.some((line) => line.startsWith('debug:') && line.includes('16 bytes'))).toBe(
+        true,
+      );
+      expect(logs.join('\n')).not.toContain('diagnostic line');
       expect(result.state).toBe('stopped');
       expect(stdoutSpy).not.toHaveBeenCalled();
       expect(stderrSpy).not.toHaveBeenCalled();
@@ -650,6 +703,24 @@ describe('ProcessTransport purity', () => {
       stdoutSpy.mockRestore();
       stderrSpy.mockRestore();
     }
+  });
+
+  it('does not log prompt text the child quotes on its own stderr', async () => {
+    const { transport, events, logs } = createHarness();
+    await transport.start();
+
+    await transport.request({
+      id: 'secret-stderr',
+      type: 'stderr',
+      text: 'prompt=SECRET_SENTINEL\n',
+    });
+
+    const said = events.flatMap((event) => (event.kind === 'stderr' ? [event.text] : []));
+    expect(said.join('')).toContain('SECRET_SENTINEL');
+    expect(transport.stderrTail().text).toContain('SECRET_SENTINEL');
+    expect(logs.join('\n')).not.toContain('SECRET_SENTINEL');
+
+    await transport.shutdown();
   });
 });
 

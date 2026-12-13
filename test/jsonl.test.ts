@@ -151,6 +151,25 @@ describe('JsonlReader malformed input', () => {
     expect(strict.feed('\n')).toEqual([]);
   });
 
+  it('refuses a huge unterminated write without buffering it first', () => {
+    const reader = new JsonlReader({ maxRecordBytes: 64 });
+
+    const events = reader.feed('x'.repeat(4096));
+
+    expect(kinds(events)).toEqual(['oversize']);
+    expect(events[0]).toEqual({ kind: 'oversize', bytes: 4096 });
+    expect(reader.bufferedBytes).toBe(0);
+    expect(reader.quarantined).toBe(true);
+  });
+
+  it('counts a trailing CR toward the record, never the terminator', () => {
+    const atCap = new JsonlReader({ maxRecordBytes: 8 });
+    expect(values(atCap.feed('{"a":1}\r\n'))).toEqual([{ a: 1 }]);
+
+    const tooSmall = new JsonlReader({ maxRecordBytes: 7 });
+    expect(kinds(tooSmall.feed('{"a":1}\r\n'))).toEqual(['oversize']);
+  });
+
   it('reports trailing bytes at EOF as truncated and never parses them', () => {
     const reader = new JsonlReader();
 
