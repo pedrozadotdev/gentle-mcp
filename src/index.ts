@@ -8,18 +8,30 @@
  * the SDK, and the configuration contract fit together.
  *
  * stdout belongs to the MCP protocol. Every diagnostic in this file goes to
- * stderr with `process.stderr.write`, never to `console.log`.
+ * stderr with `process.stderr.write`, never to `console.log`, and respects the
+ * configured `GENTLE_MCP_LOG_LEVEL` through `isLevelEnabled`.
  */
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 
-import { ConfigError, parseConfig } from './config.js';
-import type { GentleMcpConfig } from './config.js';
+import { ConfigError, isLevelEnabled, parseConfig } from './config.js';
+import type { GentleMcpConfig, LogLevel, MessageLevel } from './config.js';
 
 const SERVER_NAME = 'gentle-mcp';
 const SERVER_VERSION = '0.0.0';
 
-function log(message: string): void {
+/**
+ * The level parsed from the environment, or `null` while configuration is
+ * still unknown. Until then, diagnostics are always written: a configuration
+ * failure may be the log level itself, so there is no level to honor yet.
+ */
+let configuredLevel: LogLevel | null = null;
+
+/** Writes one diagnostic to stderr when the configured level allows it. */
+function log(level: MessageLevel, message: string): void {
+  if (configuredLevel !== null && !isLevelEnabled(configuredLevel, level)) {
+    return;
+  }
   process.stderr.write(`gentle-mcp: ${message}\n`);
 }
 
@@ -29,7 +41,7 @@ function loadConfig(): GentleMcpConfig | null {
     return parseConfig(process.env);
   } catch (error) {
     if (error instanceof ConfigError) {
-      log(`configuration error: ${error.message}`);
+      log('error', `configuration error: ${error.message}`);
       return null;
     }
     throw error;
@@ -43,19 +55,21 @@ async function main(): Promise<void> {
     return;
   }
 
+  configuredLevel = config.logLevel;
+
   const roots = config.workspaceRoots.length === 0 ? 'none' : config.workspaceRoots.join(', ');
-  log(`configuration: log level ${config.logLevel}, workspace roots ${roots}`);
-  log(`starting ${SERVER_NAME} ${SERVER_VERSION} (gentle-shell: ${config.gentleShellBin})`);
+  log('info', `configuration: log level ${config.logLevel}, workspace roots ${roots}`);
+  log('info', `starting ${SERVER_NAME} ${SERVER_VERSION} (gentle-shell: ${config.gentleShellBin})`);
 
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION });
   const transport = new StdioServerTransport();
   await server.connect(transport);
 
-  log('connected over stdio; no tools are registered in this build');
+  log('info', 'connected over stdio; no tools are registered in this build');
 }
 
 await main().catch((error: unknown) => {
   const message = error instanceof Error ? (error.stack ?? error.message) : String(error);
-  log(`fatal: ${message}`);
+  log('error', `fatal: ${message}`);
   process.exitCode = 1;
 });

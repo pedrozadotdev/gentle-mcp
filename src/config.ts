@@ -36,6 +36,38 @@ export const LOG_LEVELS = ['silent', 'error', 'warn', 'info', 'debug'] as const;
 /** A validated `GENTLE_MCP_LOG_LEVEL` value. */
 export type LogLevel = (typeof LOG_LEVELS)[number];
 
+/** A level a diagnostic can be emitted at; `silent` configures, it never emits. */
+export type MessageLevel = Exclude<LogLevel, 'silent'>;
+
+/** Every level a diagnostic can be emitted at, from most to least severe. */
+export const MESSAGE_LEVELS = [
+  'error',
+  'warn',
+  'info',
+  'debug',
+] as const satisfies readonly MessageLevel[];
+
+/** Severity rank behind {@link isLevelEnabled}; a lower rank is more severe. */
+export const LOG_LEVEL_RANK: Readonly<Record<LogLevel, number>> = {
+  silent: 0,
+  error: 1,
+  warn: 2,
+  info: 3,
+  debug: 4,
+};
+
+/**
+ * Decides whether a diagnostic at `messageLevel` is emitted by `configured`.
+ *
+ * A level enables itself and every more severe level: `warn` emits errors and
+ * warnings, `debug` emits everything, and `silent` emits nothing at all —
+ * including errors, because an operator who asked for silence reads the exit
+ * code instead of the log.
+ */
+export function isLevelEnabled(configured: LogLevel, messageLevel: MessageLevel): boolean {
+  return LOG_LEVEL_RANK[messageLevel] <= LOG_LEVEL_RANK[configured];
+}
+
 /** Default `GENTLE_SHELL_BIN` value. */
 export const DEFAULT_GENTLE_SHELL_BIN = 'gentle-shell';
 

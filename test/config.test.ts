@@ -8,8 +8,11 @@ import {
   DEFAULT_GENTLE_SHELL_BIN,
   DEFAULT_LOG_LEVEL,
   LOG_LEVELS,
+  MESSAGE_LEVELS,
+  isLevelEnabled,
   parseConfig,
 } from '../src/config.js';
+import type { LogLevel, MessageLevel } from '../src/config.js';
 
 /** Builds an absolute, platform-appropriate directory path for fixtures. */
 function absoluteRoot(name: string): string {
@@ -178,5 +181,39 @@ describe('parseConfig GENTLE_MCP_WORKSPACE_ROOTS', () => {
     };
 
     expect(() => parseConfig(env)).toThrow(ConfigError);
+  });
+});
+
+describe('isLevelEnabled', () => {
+  /** The exact set of emit-able levels for each configured level. */
+  const emitted: Record<LogLevel, readonly MessageLevel[]> = {
+    silent: [],
+    error: ['error'],
+    warn: ['error', 'warn'],
+    info: ['error', 'warn', 'info'],
+    debug: ['error', 'warn', 'info', 'debug'],
+  };
+
+  it('enables exactly the levels at or below the configured one', () => {
+    for (const configured of LOG_LEVELS) {
+      for (const messageLevel of MESSAGE_LEVELS) {
+        expect(
+          isLevelEnabled(configured, messageLevel),
+          `configured ${configured} / emitted ${messageLevel}`,
+        ).toBe(emitted[configured].includes(messageLevel));
+      }
+    }
+  });
+
+  it('emits nothing at all when the configured level is silent', () => {
+    for (const messageLevel of MESSAGE_LEVELS) {
+      expect(isLevelEnabled('silent', messageLevel)).toBe(false);
+    }
+  });
+
+  it('emits everything including debug when the configured level is debug', () => {
+    for (const messageLevel of MESSAGE_LEVELS) {
+      expect(isLevelEnabled('debug', messageLevel)).toBe(true);
+    }
   });
 });
