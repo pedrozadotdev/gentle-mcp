@@ -1,0 +1,10 @@
+# Generated or third-party content; never formatted by hand.
+node_modules/
+dist/
+coverage/
+pnpm-lock.yaml
+
+# Task/agent assets and local session state are owned outside this package.
+odd/
+.atl/
+aru.json
