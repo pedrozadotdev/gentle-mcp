@@ -92,12 +92,12 @@ owns it. Code and tests only for the transport plane, plus the documentation tha
 
 ## Tasks
 
-- T1 `odd/tasks/gentle-shell-rpc-transport.md` + Engram mirror + todo list — S1–S28 — parent — commit wave1-transport-plan
-- T2 `src/transport/jsonl.ts` (encoder + streaming reader) + `test/jsonl.test.ts` — S4, S19, S20, S23, S24, S25 — parent (inline), test-first — commit wave1-jsonl-codec
-- T3 `src/transport/write-queue.ts`, `src/transport/stderr-tail.ts` + tests — S2, S5, S9, S21, S26 — parent (inline), test-first — commit wave1-write-queue
-- T4 `src/transport/errors.ts`, `src/transport/request-correlator.ts` + tests — S6, S11, S12, S15, S16, S26 — parent (inline), test-first — commit wave1-correlation
-- T5 `src/transport/process-transport.ts`, `src/transport/index.ts`, `test/fixtures/fake-rpc-child.mjs` + `test/process-transport.test.ts` — S1, S2, S3, S7, S8, S9, S10, S13, S14, S17, S18, S22, S27, S28 — parent (inline), test-first — commit wave1-transport
-- T6 `README.md`, `docs/architecture.md`, `docs/security.md`, `docs/protocols.md` status rows for the shipped transport — S3, S6, S22, S25, S26, S27 — parent — commit wave1-docs
+- T1 `odd/tasks/gentle-shell-rpc-transport.md` + Engram mirror + todo list — S1–S28 — parent — commit d1acb95 (folded into the JSONL slice)
+- T2 `src/transport/jsonl.ts` (encoder + streaming reader) + `test/jsonl.test.ts` — S4, S19, S20, S23, S24, S25 — parent (inline), test-first — commit d1acb95
+- T3 `src/transport/write-queue.ts`, `src/transport/stderr-tail.ts` + tests — S2, S5, S9, S21, S26 — parent (inline), test-first — commit 7a4f161
+- T4 `src/transport/errors.ts`, `src/transport/request-correlator.ts` + tests — S6, S11, S12, S15, S16, S26 — parent (inline), test-first — commit 05e67da + 469b9ce
+- T5 `src/transport/process-transport.ts`, `src/transport/index.ts`, `test/fixtures/fake-rpc-child.mjs` + `test/process-transport.test.ts` — S1, S2, S3, S7, S8, S9, S10, S13, S14, S17, S18, S22, S27, S28 — parent (inline), test-first — commit 6e968e6
+- T6 `README.md`, `docs/architecture.md`, `docs/security.md`, `docs/protocols.md` status rows for the shipped transport — S3, S6, S22, S25, S26, S27 — parent — commit e19304f
 - T7 verification (format, lint, typecheck, test, build) — all — parent — evidence in Log
 
 ## Log
@@ -126,3 +126,34 @@ owns it. Code and tests only for the transport plane, plus the documentation tha
   (`docs/security.md:194`), so the transport accepts the assembled environment and only forces
   `GENTLE_SHELL_INTERACTIVE_HOST=1`, as `docs/security.md:106` requires. Recorded because S1, S2 and
   `docs/architecture.md:144` name an allow-list that does not exist yet.
+
+- L8 (commit slice): `d1acb95` is T1+T2 (the plan document folded into the JSONL slice), `7a4f161` is
+  T3, `05e67da` is T4's correlator, `469b9ce` adds the subscriber fan-out and the handle-based
+  refusal, `6e968e6` is T5 (process transport, fake child, 25 tests), and `e19304f` is T6. Branch
+  total since `ff5d0fd`: 21 files, ~4k inserted lines, 6 slices of reviewable size. Delivery shape:
+  one pull request for issue #2 — the roadmap makes the issue the reviewable unit — opened by the
+  user, never by this session.
+- L9 (verification, parent): `pnpm test` 128/128 across 8 suites, `pnpm typecheck` exit 0,
+  `pnpm lint` exit 0, `pnpm exec prettier --check .` exit 0, `pnpm build` exit 0 with
+  `dist/transport/*.{js,d.ts}` emitted. No fixture child survives a run.
+- L10 (decision, parent): T5's allowed surfaces were widened by exactly
+  `test/fixtures/fake-rpc-child.mjs`, to add a keep-alive in `--ignore-signals`. The writer proved
+  that mode exited on stdin EOF about 7 ms after the drain, so `shutdown()` legitimately observed a
+  drained child and never reached the signal branch; without the fix, real signal delivery and POSIX
+  group targeting stay unproven and only the seam test would cover the escalation state machine.
+  Both tests are kept: the fixture end-to-end case and the seam case.
+- L11 (evidence, worker deviations, reviewed and accepted): (a) `shutdown()` on a transport that
+  never spawned stops immediately instead of burning three grace periods waiting for an exit that
+  cannot arrive; (b) `start()` on a terminal transport rejects `not_ready` — the transport is
+  single-use, per `docs/architecture.md:189`; (c) `request()` validates the frame id before the
+  state, so a refused frame without an id reports `invalid_record`; (d) the `exit` event snapshots
+  stderr at `exit`, and later bytes still reach `stderrTail()`; (e) SIGKILL is recorded before
+  delivery and popped when delivery fails, so an exit observed in the same tick classifies as an
+  escalated shutdown rather than a drain.
+- L12 (decision, parent): the group-signal failure is now logged at `debug`. A bare `catch` made a
+  group-level `EPERM` invisible whenever the direct-handle fallback succeeded, which would hide the
+  exact condition that makes process-group targeting ineffective.
+- L13 (gap, open): a complete stdout record that arrives after the child's `exit` event is dropped,
+  because the reader is flushed at `exit`. Nothing it could answer is still pending — those requests
+  are already failed as `unknown` — but if #7 needs post-exit frames, the flush must move to the
+  stdout `end` event.
