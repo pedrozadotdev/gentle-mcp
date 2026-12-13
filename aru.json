@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "tmux": [
+      { "name": "gentle", "command": "gentle-shell" },
+      { "name": "fresh", "command": "fresh" },
+      { "name": "misc", "command": "echo \"Misc Window\"" }
+  ]
+}
