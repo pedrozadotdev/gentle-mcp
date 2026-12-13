@@ -1,0 +1,966 @@
+/**
+ * The managed Gentle Shell RPC child process: spawn, wire, correlate, terminate.
+ *
+ * ## What this module owns
+ *
+ * One child per instance, its three pipes, and the transport-visible lifecycle
+ * (`docs/architecture.md:144`: "The child command line is fixed at
+ * `gentle-shell --mode rpc`", run in the session's workspace root at `:149`).
+ * It knows nothing about RPC semantics: it never reads a command name and never
+ * derives task state, so a `prompt` response is only ever the answer to a
+ * request (`docs/protocols.md:164`, `docs/architecture.md:318`).
+ *
+ * ## Why the protocol plane cannot be the server's own stdio
+ *
+ * `docs/architecture.md:240`: "The transport MUST NOT inherit stdio: the child
+ * is spawned with piped stdin/stdout/stderr, never with `stdio: "inherit"`, and
+ * its stdout MUST NOT be wired to the server's stdout." The child's stdout is
+ * therefore read by exactly one {@link JsonlReader} (S14), and this module never
+ * writes to `process.stdout`/`process.stderr`: every diagnostic goes through
+ * {@link TransportOptions.log}, which defaults to a no-op.
+ *
+ * ## Failure is a state, not an exception
+ *
+ * A desync, an unexpected exit, a spawn error, or a shutdown that needed a
+ * signal ends in `failed` (`docs/architecture.md:153`, `:189`). Terminal states
+ * are never left again, no pending request is ever resolved as success because
+ * the process died, and a whole record is never guessed from a partial frame
+ * (`docs/protocols.md:451`, `:452`).
+ */
+import { spawn } from 'node:child_process';
+
+import { TransportError } from './errors.js';
+import { JsonlReader, describeRawRecord, encodeRecord } from './jsonl.js';
+import { RequestCorrelator } from './request-correlator.js';
+import { StderrTail } from './stderr-tail.js';
+import { Subscribers } from './subscribers.js';
+import { WriteQueue } from './write-queue.js';
+import type { ChildProcess } from 'node:child_process';
+import type { JsonlReaderEvent } from './jsonl.js';
+import type {
+  PendingRequestHandle,
+  PendingRequestOptions,
+  RequestCorrelatorOptions,
+} from './request-correlator.js';
+import type { StderrTailSnapshot } from './stderr-tail.js';
+
+/**
+ * Capability flag forced onto every managed child (`docs/security.md:102`).
+ *
+ * It is set **after** the caller's overrides, because `docs/security.md:106`
+ * forbids accepting a client-supplied value for it.
+ */
+export const INTERACTIVE_HOST_ENV = 'GENTLE_SHELL_INTERACTIVE_HOST';
+
+/** The fixed RPC prefix, before any caller-supplied argument (`docs/architecture.md:145`). */
+export const RPC_MODE_ARGS = ['--mode', 'rpc'] as const;
+
+/** How long the child has to report readiness before it is killed. */
+export const DEFAULT_STARTUP_TIMEOUT_MS = 30_000;
+
+/** How long a closing child has to exit after stdin closes (`docs/architecture.md:396`). */
+export const DEFAULT_SHUTDOWN_GRACE_MS = 5_000;
+
+/** How long each signal escalation waits for the child to die (`docs/architecture.md:396`). */
+export const DEFAULT_KILL_GRACE_MS = 5_000;
+
+/**
+ * Where the child is in its transport lifecycle (`docs/architecture.md:153`).
+ *
+ * The vocabulary is the §4.2 one, read as "managed session process": every
+ * trigger below is a transport-observable fact, never an RPC meaning.
+ * `starting` is also the state of a transport that has not spawned yet, because
+ * no readiness evidence exists either way.
+ */
+export type ProcessState =
+  'starting' | 'ready' | 'busy' | 'idle' | 'draining' | 'stopped' | 'failed';
+
+/** How the child died, retained after it is gone (`docs/architecture.md:189`). */
+export interface ExitInfo {
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
+  /** ISO timestamp of the observation, so a report can order exits without a clock. */
+  readonly at: string;
+}
+
+/** Severity of a transport diagnostic (`docs/security.md:235`). */
+export type TransportLogLevel = 'debug' | 'info' | 'warn' | 'error';
+
+/**
+ * Where transport diagnostics go.
+ *
+ * Required instead of `console`/`process.stderr` because
+ * `docs/architecture.md:240` keeps every non-protocol byte off the protocol
+ * planes and because a test asserts the module is silent by default.
+ */
+export type TransportLog = (level: TransportLogLevel, message: string) => void;
+
+/** One observable transport fact, fanned out to subscribers in frame order. */
+export type TransportEvent =
+  | { readonly kind: 'record'; readonly record: Record<string, unknown> }
+  | { readonly kind: 'stderr'; readonly text: string }
+  | { readonly kind: 'state'; readonly state: ProcessState; readonly previous: ProcessState }
+  | {
+      readonly kind: 'desync';
+      readonly cause: 'protocol_desync' | 'record_too_large';
+      readonly detail: string;
+      readonly raw: string | null;
+    }
+  | { readonly kind: 'truncated'; readonly bytes: number }
+  | {
+      readonly kind: 'exit';
+      readonly exit: ExitInfo;
+      readonly stderr: StderrTailSnapshot;
+      readonly state: ProcessState;
+    };
+
+/** The spawn arguments the transport fixes, exposed so a seam stays structural. */
+export interface SpawnOptionsShape {
+  readonly cwd: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly stdio: readonly ['pipe', 'pipe', 'pipe'];
+  readonly detached: boolean;
+}
+
+/** Spawns the child; the default is `node:child_process`, tests pass a fake. */
+export type SpawnFunction = (
+  executable: string,
+  args: readonly string[],
+  options: SpawnOptionsShape,
+) => ChildProcess;
+
+/** Everything the transport needs to own one child (S2). */
+export interface TransportOptions {
+  readonly executable: string;
+  /** The child's cwd: the canonical workspace root of its session (`docs/architecture.md:149`). */
+  readonly workspaceRoot: string;
+  /** Appended after {@link RPC_MODE_ARGS}, so the RPC mode can never be displaced. */
+  readonly args?: readonly string[];
+  /** Overrides merged over `process.env`; `GENTLE_SHELL_INTERACTIVE_HOST` is forced last. */
+  readonly env?: Readonly<Record<string, string>>;
+  readonly startupTimeoutMs?: number;
+  readonly shutdownGraceMs?: number;
+  readonly killGraceMs?: number;
+  /** Forwarded to {@link WriteQueue} when defined. */
+  readonly writeTimeoutMs?: number;
+  /** Forwarded to {@link RequestCorrelator} when defined. */
+  readonly requestTimeoutMs?: number;
+  /** Forwarded to {@link RequestCorrelator} when defined (`docs/security.md:266`). */
+  readonly maxPendingRequests?: number;
+  /** Forwarded to {@link JsonlReader} when defined (`docs/security.md:264`). */
+  readonly maxRecordBytes?: number;
+  /** Forwarded to {@link StderrTail} when defined (`docs/security.md:246`). */
+  readonly stderrTailBytes?: number;
+  /**
+   * Signal the child's process group instead of the direct handle.
+   *
+   * Defaults to POSIX only: a negative pid does not exist on Windows.
+   */
+  readonly processGroup?: boolean;
+  readonly log?: TransportLog;
+  /** Test seam; defaults to `node:child_process` `spawn`. */
+  readonly spawn?: SpawnFunction;
+}
+
+/** What a finished {@link ProcessTransport.shutdown} observed. */
+export interface ShutdownResult {
+  /** `null` only when no exit was observed; never fabricated. */
+  readonly exit: ExitInfo | null;
+  /** Every signal this transport sent, in order (`docs/architecture.md:396`). */
+  readonly signals: readonly NodeJS.Signals[];
+  readonly state: ProcessState;
+}
+
+/** A logger that does nothing: the module is silent unless a caller opts in. */
+const SILENT_LOG: TransportLog = () => {
+  // Intentionally empty: without a sink there is nothing to write to, and
+  // `docs/architecture.md:240` forbids falling back to the server's stderr.
+};
+
+/** The production spawn: pipes fixed here so `"inherit"` cannot be configured in. */
+const defaultSpawn: SpawnFunction = (executable, args, options) =>
+  spawn(executable, [...args], {
+    cwd: options.cwd,
+    env: options.env,
+    stdio: [...options.stdio],
+    detached: options.detached,
+  });
+
+/** Rejects a number that cannot bound anything, quoting it like the sibling modules. */
+function requirePositiveInteger(value: number, name: string): number {
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new TypeError(`${name} must be a positive integer, received ${JSON.stringify(value)}`);
+  }
+  return value;
+}
+
+/** Validates an optional bound and keeps `undefined` meaning "use the collaborator default". */
+function optionalPositiveInteger(value: number | undefined, name: string): number | undefined {
+  return value === undefined ? undefined : requirePositiveInteger(value, name);
+}
+
+/** `stopped` and `failed` are terminal (`docs/architecture.md:189`). */
+function isTerminal(state: ProcessState): boolean {
+  return state === 'stopped' || state === 'failed';
+}
+
+/** Renders an observed exit for a message without implying more than was seen. */
+function describeExit(exit: ExitInfo): string {
+  const code = exit.code === null ? 'no exit code' : `code ${exit.code}`;
+  const signal = exit.signal === null ? 'no signal' : `signal ${exit.signal}`;
+  return `${code}, ${signal}`;
+}
+
+/** Turns an unknown thrown value into a message, for diagnostics only. */
+function describeCause(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Owns one `gentle-shell --mode rpc` child from spawn to recorded exit.
+ *
+ * The single-use lifetime mirrors `docs/architecture.md:144`: one long-lived
+ * child per managed session, spawned once and reused for every command. A
+ * transport is therefore never restarted after a terminal state; a new child
+ * means a new transport (`docs/architecture.md:189`).
+ */
+export class ProcessTransport {
+  readonly #executable: string;
+  readonly #workspaceRoot: string;
+  readonly #args: readonly string[];
+  readonly #env: Readonly<Record<string, string>>;
+  readonly #startupTimeoutMs: number;
+  readonly #shutdownGraceMs: number;
+  readonly #killGraceMs: number;
+  readonly #writeTimeoutMs: number | undefined;
+  readonly #processGroup: boolean;
+  readonly #log: TransportLog;
+  readonly #spawnImpl: SpawnFunction;
+  readonly #correlator: RequestCorrelator;
+  readonly #reader: JsonlReader;
+  readonly #stderr: StderrTail;
+  readonly #subscribers = new Subscribers<TransportEvent>();
+  /** Signals sent over the transport's whole lifetime, in order. */
+  readonly #signals: NodeJS.Signals[] = [];
+  /** Callbacks waiting for an exit observation, used by shutdown only. */
+  readonly #exitWatchers = new Set<() => void>();
+
+  #state: ProcessState = 'starting';
+  #child: ChildProcess | null = null;
+  #queue: WriteQueue | null = null;
+  #startPromise: Promise<void> | null = null;
+  #settleStart: ((error: TransportError | null) => void) | null = null;
+  #shutdownPromise: Promise<ShutdownResult> | null = null;
+  #startupTimer: NodeJS.Timeout | null = null;
+  #exitInfo: ExitInfo | null = null;
+
+  constructor(options: TransportOptions) {
+    this.#executable = options.executable;
+    this.#workspaceRoot = options.workspaceRoot;
+    this.#args = options.args ?? [];
+    this.#env = options.env ?? {};
+
+    // Validated eagerly: a bound that cannot bound anything is a caller bug, and
+    // finding it at spawn time would hide it behind a process that already ran.
+    this.#startupTimeoutMs = requirePositiveInteger(
+      options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS,
+      'startupTimeoutMs',
+    );
+    this.#shutdownGraceMs = requirePositiveInteger(
+      options.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS,
+      'shutdownGraceMs',
+    );
+    this.#killGraceMs = requirePositiveInteger(
+      options.killGraceMs ?? DEFAULT_KILL_GRACE_MS,
+      'killGraceMs',
+    );
+    this.#writeTimeoutMs = optionalPositiveInteger(options.writeTimeoutMs, 'writeTimeoutMs');
+
+    this.#processGroup = options.processGroup ?? process.platform !== 'win32';
+    this.#log = options.log ?? SILENT_LOG;
+    this.#spawnImpl = options.spawn ?? defaultSpawn;
+
+    const requestTimeoutMs = optionalPositiveInteger(options.requestTimeoutMs, 'requestTimeoutMs');
+    const maxPendingRequests = optionalPositiveInteger(
+      options.maxPendingRequests,
+      'maxPendingRequests',
+    );
+    const maxRecordBytes = optionalPositiveInteger(options.maxRecordBytes, 'maxRecordBytes');
+    const stderrTailBytes = optionalPositiveInteger(options.stderrTailBytes, 'stderrTailBytes');
+
+    // Conditional spreads keep an absent option absent, so the collaborator's own
+    // documented default applies instead of a second copy of it living here.
+    const correlatorOptions: RequestCorrelatorOptions = {
+      ...(requestTimeoutMs === undefined ? {} : { requestTimeoutMs }),
+      ...(maxPendingRequests === undefined ? {} : { maxPendingRequests }),
+    };
+    this.#correlator = new RequestCorrelator(correlatorOptions);
+    this.#reader = new JsonlReader(maxRecordBytes === undefined ? {} : { maxRecordBytes });
+    this.#stderr = new StderrTail(
+      stderrTailBytes === undefined ? {} : { maxBytes: stderrTailBytes },
+    );
+  }
+
+  /** Where the child is right now (`docs/architecture.md:153`). */
+  get state(): ProcessState {
+    return this.#state;
+  }
+
+  /** The pid observed at spawn; a liveness hint, never session identity. */
+  get pid(): number | undefined {
+    return this.#child?.pid;
+  }
+
+  /** How the child died, or `null` while no exit was observed. */
+  get exitInfo(): ExitInfo | null {
+    return this.#exitInfo;
+  }
+
+  /** How many commands are waiting for a response right now. */
+  get pendingRequests(): number {
+    return this.#correlator.size;
+  }
+
+  /** The retained stderr diagnostics, bounded (`docs/security.md:246`). */
+  stderrTail(): StderrTailSnapshot {
+    return this.#stderr.snapshot();
+  }
+
+  /**
+   * Spawns the child and resolves once it can accept commands.
+   *
+   * Idempotent: the first call owns the child, and every later call returns the
+   * same promise instead of spawning a second one (`docs/architecture.md:144`).
+   */
+  start(): Promise<void> {
+    this.#startPromise ??= this.#beginStart();
+    return this.#startPromise;
+  }
+
+  /**
+   * Sends one command and resolves with the `response` that echoes its `id`.
+   *
+   * Local refusals happen before anything is written, so a refused command is
+   * provably `not-sent` (`docs/security.md:266`). A write that fails after
+   * registration fails the request instead of leaving it to time out.
+   */
+  request(
+    frame: Record<string, unknown>,
+    options: PendingRequestOptions = {},
+  ): Promise<Record<string, unknown>> {
+    const id = frame['id'];
+    if (typeof id !== 'string' || id === '') {
+      return Promise.reject(
+        new TransportError({
+          code: 'invalid_record',
+          message: 'a request frame needs a non-empty string id to be correlated',
+        }),
+      );
+    }
+
+    const refusal = this.#refusal();
+    if (refusal !== null) {
+      return Promise.reject(refusal);
+    }
+
+    const queue = this.#queue;
+    if (queue === null) {
+      return Promise.reject(
+        new TransportError({
+          code: 'not_ready',
+          message: 'the child was spawned without a writable stdin',
+        }),
+      );
+    }
+
+    let handle: PendingRequestHandle;
+    try {
+      handle = this.#correlator.register(id, options);
+    } catch (error) {
+      // A refusal must not race the write: nothing is written for it.
+      return Promise.reject(error);
+    }
+
+    this.#transition('busy');
+    const settled = handle.promise;
+    // The observer settles state; it never replaces the caller's promise, so a
+    // rejection the caller ignores cannot become an unhandled one here.
+    void settled.then(
+      () => {
+        this.#onRequestSettled();
+      },
+      () => {
+        this.#onRequestSettled();
+      },
+    );
+
+    let line: string;
+    try {
+      line = encodeRecord(frame);
+    } catch (error) {
+      handle.fail(
+        error instanceof TransportError
+          ? error
+          : new TransportError({
+              code: 'invalid_record',
+              message: 'the request frame cannot be encoded',
+              cause: error,
+            }),
+      );
+      return settled;
+    }
+
+    void queue.write(line).catch((error: unknown) => {
+      handle.fail(
+        error instanceof TransportError
+          ? error
+          : new TransportError({
+              code: 'stdin_closed',
+              message: 'writing the request frame to the child failed',
+              cause: error,
+            }),
+      );
+    });
+
+    return settled;
+  }
+
+  /**
+   * Writes one command without correlating a response (S8).
+   *
+   * Relay-style commands answer through a later event or widget, so waiting for
+   * a `response` would invent a completion the protocol never promises.
+   */
+  async send(frame: Record<string, unknown>): Promise<void> {
+    const refusal = this.#refusal();
+    if (refusal !== null) {
+      throw refusal;
+    }
+
+    const queue = this.#queue;
+    if (queue === null) {
+      throw new TransportError({
+        code: 'not_ready',
+        message: 'the child was spawned without a writable stdin',
+      });
+    }
+
+    await queue.write(encodeRecord(frame));
+  }
+
+  /** Subscribes to transport events; the returned function unsubscribes. */
+  subscribe(handler: (event: TransportEvent) => void): () => void {
+    return this.#subscribers.subscribe(handler);
+  }
+
+  /**
+   * Closes stdin, then escalates to `SIGTERM` and `SIGKILL`
+   * (`docs/architecture.md:396`).
+   *
+   * Idempotent: the first call owns the termination and later calls return its
+   * result. No exit is ever fabricated — a child that outlives `SIGKILL` is
+   * reported as `exit: null` with the state it was left in.
+   */
+  shutdown(): Promise<ShutdownResult> {
+    this.#shutdownPromise ??= this.#shutdown();
+    return this.#shutdownPromise;
+  }
+
+  #beginStart(): Promise<void> {
+    if (isTerminal(this.#state)) {
+      return Promise.reject(
+        new TransportError({
+          code: 'not_ready',
+          message: `the transport is ${this.#state} and cannot start again; a new child needs a new transport`,
+        }),
+      );
+    }
+
+    // The deferred is installed before `spawn` runs, so a spawn that throws
+    // synchronously still rejects this call instead of leaving it pending.
+    const started = new Promise<void>((resolve, reject) => {
+      this.#settleStart = (error: TransportError | null): void => {
+        this.#settleStart = null;
+        if (error === null) {
+          resolve();
+          return;
+        }
+        reject(error);
+      };
+    });
+
+    this.#spawnChild();
+    return started;
+  }
+
+  #spawnChild(): void {
+    this.#startupTimer = setTimeout(() => {
+      this.#onStartupTimeout();
+    }, this.#startupTimeoutMs);
+
+    let child: ChildProcess;
+    try {
+      child = this.#spawnImpl(this.#executable, [...RPC_MODE_ARGS, ...this.#args], {
+        cwd: this.#workspaceRoot,
+        env: this.#childEnvironment(),
+        stdio: ['pipe', 'pipe', 'pipe'],
+        detached: this.#processGroup,
+      });
+    } catch (error) {
+      this.#failStart(
+        new TransportError({
+          code: 'spawn_failed',
+          message: `could not spawn ${JSON.stringify(this.#executable)}`,
+          cause: error,
+        }),
+      );
+      return;
+    }
+
+    this.#child = child;
+    this.#wire(child);
+  }
+
+  /** `docs/security.md:106`: the caller's environment can never win this flag. */
+  #childEnvironment(): NodeJS.ProcessEnv {
+    return { ...process.env, ...this.#env, [INTERACTIVE_HOST_ENV]: '1' };
+  }
+
+  #wire(child: ChildProcess): void {
+    child.once('spawn', () => {
+      this.#onSpawn();
+    });
+    child.once('error', (error: Error) => {
+      this.#onChildError(error);
+    });
+    child.once('exit', (code: number | null, signal: NodeJS.Signals | null) => {
+      this.#handleExit(code, signal);
+    });
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      this.#onStdout(chunk);
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      this.#onStderr(chunk);
+    });
+
+    // A stream error is reported, never thrown: an escaping 'error' event would
+    // take the whole server down on a child that merely died first.
+    child.stdin?.on('error', (error: Error) => {
+      this.#log('error', `the child's stdin failed: ${error.message}`);
+    });
+    child.stdout?.on('error', (error: Error) => {
+      this.#log('error', `the child's stdout failed: ${error.message}`);
+    });
+    child.stderr?.on('error', (error: Error) => {
+      this.#log('error', `the child's stderr failed: ${error.message}`);
+    });
+  }
+
+  #onSpawn(): void {
+    const stdin = this.#child?.stdin ?? null;
+    if (stdin === null) {
+      this.#failStart(
+        new TransportError({
+          code: 'spawn_failed',
+          message: 'the child was spawned without a piped stdin, so no command can be written',
+        }),
+      );
+      this.#sendSignal('SIGKILL');
+      return;
+    }
+
+    this.#queue = new WriteQueue(
+      stdin,
+      this.#writeTimeoutMs === undefined ? {} : { timeoutMs: this.#writeTimeoutMs },
+    );
+    this.#clearStartupTimer();
+
+    if (this.#state !== 'starting') {
+      // Shutdown won the race with readiness: the child is already closing.
+      this.#settleStart?.(
+        new TransportError({
+          code: 'shutting_down',
+          message: 'the transport shut down before the child became ready',
+        }),
+      );
+      return;
+    }
+
+    this.#transition('ready');
+    this.#settleStart?.(null);
+    this.#log('info', `the child is ready (pid ${String(this.#child?.pid ?? 'unknown')})`);
+  }
+
+  #onStartupTimeout(): void {
+    this.#startupTimer = null;
+    // The verdict is recorded before the kill so an exit observed in the same
+    // tick cannot replace the cause with `process_exit`.
+    this.#failStart(
+      new TransportError({
+        code: 'startup_timeout',
+        message: `the child did not become ready within ${this.#startupTimeoutMs}ms`,
+      }),
+    );
+    this.#sendSignal('SIGKILL');
+  }
+
+  #onChildError(error: Error): void {
+    if (this.#settleStart !== null) {
+      this.#failStart(
+        new TransportError({
+          code: 'spawn_failed',
+          message: `the child could not be started: ${error.message}`,
+          cause: error,
+        }),
+      );
+      return;
+    }
+
+    // After readiness an 'error' means the handle is unusable: the child was
+    // killed or its stdio broke. The status the handle reports is recorded as
+    // observed, and a later 'exit' cannot contradict it.
+    this.#log('error', `the child reported an error: ${error.message}`);
+    this.#handleExit(this.#child?.exitCode ?? null, this.#child?.signalCode ?? null);
+  }
+
+  #onStdout(chunk: Buffer): void {
+    // One reader for the whole stream (S14): chunks are handed to the same
+    // instance so a record split across reads is reassembled.
+    for (const event of this.#reader.feed(chunk)) {
+      this.#dispatchReaderEvent(event);
+    }
+  }
+
+  #dispatchReaderEvent(event: JsonlReaderEvent): void {
+    switch (event.kind) {
+      case 'record': {
+        const correlation = this.#correlator.resolve(event.value);
+        if (correlation.kind === 'unmatched') {
+          // Not a desync (`docs/architecture.md:381`): the answer arrived after
+          // its command timed out or was cancelled, so it is dropped unread.
+          this.#log(
+            'debug',
+            `late or unknown response ${JSON.stringify(correlation.id)} discarded`,
+          );
+        }
+        if (correlation.kind === 'matched') {
+          // The request owns this record; broadcasting it would deliver the same
+          // fact twice.
+          return;
+        }
+        this.#emit({ kind: 'record', record: event.value });
+        return;
+      }
+
+      case 'invalid':
+        this.#log('error', `protocol desync: ${event.reason} in ${describeRawRecord(event.raw)}`);
+        this.#desync('protocol_desync', event.reason, event.raw);
+        return;
+
+      case 'oversize':
+        this.#desync(
+          'record_too_large',
+          `${event.bytes} bytes exceed the ${this.#reader.maxRecordBytes} byte record limit`,
+          null,
+        );
+        return;
+
+      case 'truncated':
+        this.#log(
+          'warn',
+          `discarded ${event.bytes} bytes of an unterminated trailing record at EOF`,
+        );
+        this.#emit({ kind: 'truncated', bytes: event.bytes });
+        return;
+    }
+  }
+
+  /**
+   * Quarantines the stream and kills the child (`docs/protocols.md:451`).
+   *
+   * There is no graceful phase: once a frame is lost, the intended frame count
+   * and ordering cannot be proven, so anything the child would still send is
+   * unprovable too. Every pending request keeps its outcome `unknown`.
+   */
+  #desync(cause: 'protocol_desync' | 'record_too_large', detail: string, raw: string | null): void {
+    if (cause === 'record_too_large') {
+      this.#log('error', `record too large: ${detail}`);
+    }
+
+    const failure = new TransportError({
+      code: cause,
+      message: `the child's stdout can no longer be read as protocol: ${detail}`,
+    });
+
+    this.#correlator.failAll(failure);
+    this.#queue?.close(failure);
+    this.#emit({ kind: 'desync', cause, detail, raw });
+    this.#transition('failed');
+    this.#clearStartupTimer();
+    this.#settleStart?.(failure);
+    this.#sendSignal('SIGKILL');
+  }
+
+  #onStderr(chunk: Buffer): void {
+    this.#stderr.append(chunk);
+    const text = chunk.toString('utf8');
+    // Truncated and redacted: `docs/security.md:246` bounds retention and
+    // `docs/security.md:239` keeps prompt text out of log fields.
+    this.#log('debug', `child stderr: ${describeRawRecord(text)}`);
+    this.#emit({ kind: 'stderr', text });
+  }
+
+  #handleExit(code: number | null, signal: NodeJS.Signals | null): void {
+    if (this.#exitInfo !== null) {
+      // A second report (error then exit, or exit then close) cannot change
+      // what was already observed.
+      return;
+    }
+
+    const exit: ExitInfo = { code, signal, at: new Date().toISOString() };
+    this.#exitInfo = exit;
+    this.#clearStartupTimer();
+
+    const outcome = new TransportError({
+      code: 'process_exit',
+      message: `the child exited (${describeExit(exit)}); outstanding requests keep an unknown outcome`,
+    });
+    this.#correlator.failAll(outcome);
+    this.#queue?.close(outcome);
+
+    // An unterminated fragment is discarded, never parsed into a frame
+    // (`docs/protocols.md:452`).
+    for (const event of this.#reader.flush()) {
+      this.#dispatchReaderEvent(event);
+    }
+
+    // `docs/architecture.md:153`: a drained child stopped; anything else —
+    // including a shutdown that needed a signal — failed.
+    if (this.#state === 'draining' && this.#signals.length === 0) {
+      this.#transition('stopped');
+    } else {
+      this.#transition('failed');
+    }
+
+    this.#settleStart?.(outcome);
+    this.#emit({ kind: 'exit', exit, stderr: this.#stderr.snapshot(), state: this.#state });
+
+    for (const watcher of [...this.#exitWatchers]) {
+      watcher();
+    }
+    this.#exitWatchers.clear();
+  }
+
+  #onRequestSettled(): void {
+    if (this.#state === 'busy' && this.#correlator.size === 0) {
+      this.#transition('idle');
+    }
+  }
+
+  #transition(next: ProcessState): void {
+    if (this.#state === next) {
+      return;
+    }
+
+    if (isTerminal(this.#state)) {
+      // A terminal state is final (`docs/architecture.md:189`): a late exit or a
+      // late shutdown observation is reported, but it cannot revive the session.
+      this.#log('debug', `ignored transport state ${next}: ${this.#state} is terminal`);
+      return;
+    }
+
+    const previous = this.#state;
+    this.#state = next;
+    this.#emit({ kind: 'state', state: next, previous });
+  }
+
+  #emit(event: TransportEvent): void {
+    this.#subscribers.emit(event, (error) => {
+      // `docs/architecture.md:298`: the reader keeps draining, so a throwing
+      // subscriber is reported here and skipped by the fan-out.
+      this.#log('error', `a transport subscriber threw: ${describeCause(error)}`);
+    });
+  }
+
+  #refusal(): TransportError | null {
+    switch (this.#state) {
+      case 'ready':
+      case 'busy':
+      case 'idle':
+        return null;
+      case 'starting':
+        return new TransportError({
+          code: 'not_ready',
+          message: 'the child is not ready for commands yet',
+        });
+      case 'draining':
+        return new TransportError({
+          code: 'shutting_down',
+          message: 'the transport is draining and accepts no new commands',
+        });
+      case 'stopped':
+      case 'failed':
+        return new TransportError({
+          code: 'shutting_down',
+          message: `the transport is ${this.#state} and accepts no new commands`,
+        });
+    }
+  }
+
+  async #shutdown(): Promise<ShutdownResult> {
+    if (isTerminal(this.#state)) {
+      return this.#result();
+    }
+
+    if (this.#child === null) {
+      // Nothing was ever spawned, so there is no process to drain and no exit
+      // that could arrive. Waiting for one would delay every refusal path.
+      this.#clearStartupTimer();
+      this.#transition('stopped');
+      return this.#result();
+    }
+
+    this.#transition('draining');
+    this.#clearStartupTimer();
+
+    const closing = new TransportError({
+      code: 'shutting_down',
+      message: 'the transport is shutting down; the command was not accepted',
+    });
+    this.#correlator.failAll(closing);
+    this.#closeStdin(closing);
+
+    if (await this.#exitedWithin(this.#shutdownGraceMs)) {
+      return this.#result();
+    }
+
+    this.#log('info', `the child outlived the ${this.#shutdownGraceMs}ms drain; sending SIGTERM`);
+    this.#sendSignal('SIGTERM');
+    if (await this.#exitedWithin(this.#killGraceMs)) {
+      return this.#result();
+    }
+
+    this.#log('warn', `the child ignored SIGTERM; sending SIGKILL (docs/architecture.md:396)`);
+    this.#sendSignal('SIGKILL');
+    if (await this.#exitedWithin(this.#killGraceMs)) {
+      return this.#result();
+    }
+
+    // Reporting an exit that was never observed would turn a blind spot into
+    // evidence, so the result says so instead.
+    this.#log(
+      'warn',
+      `no exit was observed ${this.#killGraceMs}ms after SIGKILL; reporting no exit instead of inventing one`,
+    );
+    return this.#result();
+  }
+
+  #result(): ShutdownResult {
+    return { exit: this.#exitInfo, signals: [...this.#signals], state: this.#state };
+  }
+
+  #closeStdin(reason: TransportError): void {
+    this.#queue?.close(reason);
+
+    const stdin = this.#child?.stdin;
+    if (stdin === null || stdin === undefined) {
+      return;
+    }
+
+    try {
+      stdin.end();
+    } catch (error) {
+      // The child may already have closed its end; the signal path below owns
+      // the outcome, so this is a diagnostic only.
+      this.#log('debug', `could not close the child's stdin: ${describeCause(error)}`);
+    }
+  }
+
+  /** Resolves `true` as soon as an exit is observed, or `false` after `timeoutMs`. */
+  #exitedWithin(timeoutMs: number): Promise<boolean> {
+    if (this.#exitInfo !== null) {
+      return Promise.resolve(true);
+    }
+
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (exited: boolean): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        this.#exitWatchers.delete(watcher);
+        resolve(exited);
+      };
+      const watcher = (): void => {
+        finish(true);
+      };
+
+      // Not unref'd: a shutdown grace period is exactly the wait that must stay
+      // alive long enough to escalate.
+      const timer = setTimeout(() => {
+        finish(false);
+      }, timeoutMs);
+
+      this.#exitWatchers.add(watcher);
+    });
+  }
+
+  /**
+   * Sends `signal` to the child's group or handle, recording what was sent.
+   *
+   * The group is targeted first on POSIX so a launcher's grandchildren are not
+   * orphaned; `ESRCH` (or any refusal) falls back to the direct handle, because
+   * a group that is already gone still has to be reported honestly.
+   */
+  #sendSignal(signal: NodeJS.Signals): boolean {
+    if (this.#child === null || this.#exitInfo !== null) {
+      return false;
+    }
+
+    // Recorded before delivery so an exit observed in the same tick as the
+    // signal is classified as an escalated shutdown, not a graceful drain. The
+    // record is dropped again when no delivery attempt succeeded.
+    this.#signals.push(signal);
+
+    const pid = this.#child.pid;
+    if (this.#processGroup && pid !== undefined) {
+      try {
+        process.kill(-pid, signal);
+        return true;
+      } catch (error) {
+        // Fall through to the direct handle: the group may be gone already, or
+        // signalling it may be refused. Logged so a group-level EPERM is not
+        // invisible when the direct handle succeeds anyway.
+        this.#log('debug', `could not signal the child's group: ${describeCause(error)}`);
+      }
+    }
+
+    try {
+      if (this.#child.kill(signal)) {
+        return true;
+      }
+    } catch (error) {
+      this.#log('debug', `could not send ${signal} to the child: ${describeCause(error)}`);
+    }
+
+    this.#signals.pop();
+    return false;
+  }
+
+  #failStart(error: TransportError): void {
+    this.#clearStartupTimer();
+    this.#transition('failed');
+    this.#settleStart?.(error);
+  }
+
+  #clearStartupTimer(): void {
+    if (this.#startupTimer === null) {
+      return;
+    }
+    clearTimeout(this.#startupTimer);
+    this.#startupTimer = null;
+  }
+}

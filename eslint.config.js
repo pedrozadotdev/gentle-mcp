@@ -22,4 +22,15 @@ export default tseslint.config(
       'no-unused-vars': 'off',
     },
   },
+  {
+    // The fake RPC child is a Node script run by the transport tests. The flat
+    // config declares no implicit globals, so the two it uses appear here.
+    files: ['test/fixtures/**/*.mjs'],
+    languageOptions: {
+      globals: {
+        process: 'readonly',
+        setTimeout: 'readonly',
+      },
+    },
+  },
 );
