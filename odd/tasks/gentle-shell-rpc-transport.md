@@ -1,0 +1,105 @@
+# gentle-mcp Wave 1 transport
+
+Issue #2 of roadmap #14: implement the managed Gentle Shell RPC process and the JSONL transport that
+owns it. Code and tests only for the transport plane, plus the documentation that stops describing
+`src/transport/` as planned.
+
+## Specs
+
+### Issue scope (verbatim, issue #2)
+
+- **S1** — "Spawn the configured Gentle Shell executable with `--mode rpc`, configured working directory, and `GENTLE_SHELL_INTERACTIVE_HOST=1`."
+- **S2** — "Support configurable executable path, arguments, environment overrides, startup timeout, graceful shutdown timeout, and stderr logging."
+- **S3** — "Pipe stdin/stdout/stderr; reserve stdout exclusively for newline-delimited JSON protocol records."
+- **S4** — "Implement a streaming JSONL reader that handles partial chunks, multiple records per chunk, CRLF, EOF, malformed records, and maximum record size."
+- **S5** — "Serialize writes to stdin so concurrent MCP calls cannot interleave JSONL records."
+- **S6** — "Correlate ordinary Pi RPC responses by outer request `id`; support request timeout and cancellation."
+- **S7** — "Route unsolicited `event`, `extension_ui_request`, and other protocol records to internal subscribers without blocking the stdout reader."
+- **S8** — "Support fire-and-forget/relay-style writes for commands whose meaningful result arrives later through an event/widget."
+- **S9** — "Detect process exit, retain exit code/signal and bounded stderr tail, fail pending requests, notify subscribers, and transition session state."
+- **S10** — "Implement graceful shutdown followed by forced termination; avoid orphaned child processes. Handle process groups on supported platforms where appropriate."
+
+### Issue protocol behaviour and acceptance (verbatim, issue #2)
+
+- **S11** — "Do not assume every stdout record is a response."
+- **S12** — "Do not treat a Pi RPC `prompt` response as task completion; it only indicates command acceptance/handling."
+- **S13** — "Ensure stdout never receives application logs or debug output."
+- **S14** — "Do not run multiple readers against the same stdout stream."
+- **S15** — "Pending calls always resolve, reject, or time out; none remain indefinitely after process exit."
+- **S16** — "Subscriber backpressure cannot stall stdout parsing."
+- **S17** — "No protocol data is written to stderr and no logs are written to stdout."
+- **S18** — "Tests exercise lifecycle and concurrency edge cases."
+
+### Frozen rules from docs/ (verbatim)
+
+- **S19** — `docs/protocols.md:130`: "Exactly one JSON object per record, LF (`\n`) terminated, UTF-8 … An optional preceding CR may be stripped to accept CRLF input."
+- **S20** — `docs/protocols.md:133`: "**Do not implement the reader with Node `readline`.**" — it also splits on `U+2028`/`U+2029`, "which are valid inside JSON strings, and corrupts records. Split on LF only."
+- **S21** — `docs/protocols.md:136`: "Read stdout continuously and honor stdin backpressure when writing."
+- **S22** — `docs/architecture.md:240`: "The transport MUST NOT inherit stdio: the child is spawned with piped stdin/stdout/stderr, never with `stdio: \"inherit\"`, and its stdout MUST NOT be wired to the server's stdout."
+- **S23** — `docs/protocols.md:451`: "Treat it as a protocol desync: report a `protocol_desync` cause, quarantine and terminate the session, log the raw line truncated and redacted, and mark every in-flight request on that session `unknown`. Never skip the line and resume reading: a corrupt frame means the intended frame count and ordering can no longer be proven".
+- **S24** — `docs/protocols.md:452`: "Trailing bytes after the last LF when the stream ends … Discard the fragment; mark the request it belonged to as `unknown`; never parse it as a frame."
+- **S25** — `docs/security.md:262`: "Child stdout line length | Fixed cap on buffered bytes per line, fixed in #2" — "Oversized line is a protocol desync: the session fails closed rather than buffering unbounded."
+- **S26** — `docs/security.md:264`: "Outstanding commands per session | Bounded queue, fixed in #2/#11" — "Further commands are refused with a typed error; the queue never grows without bound."
+- **S27** — `docs/architecture.md:396`: "close stdin, wait a bounded grace period, send `SIGTERM`, wait a second bounded grace period, then `SIGKILL`".
+- **S28** — `docs/architecture.md:298`: "**The reader keeps draining.** A slow MCP client never applies backpressure to the child's stdout".
+
+## Locked decisions (parent-owned, not open)
+
+- **Transport scope vs. `docs/architecture.md:88`.** That row forbids `src/transport/` from
+  "correlate requests; decide session state"; issue #2 requires exactly that. Resolution: the
+  transport correlates the wire-level `id` ↔ `response` pairing generically, without knowing any
+  command name or its meaning (**no RPC semantics**: it never reads `type: "prompt"` and never
+  derives task state), and it owns the §4.2 vocabulary as a **process/transport** state
+  (`ProcessState`) whose triggers are transport-observable facts. The session record — ids, workspace
+  binding, task state — stays in `src/sessions/` (#3). The word "session" in the §4.2 table is read
+  as "managed session process", which is the only reading consistent with both documents.
+- **Record size cap: 1 MiB (1048576 bytes) including the terminating LF.** Pi RPC frames carry
+  messages and widget line arrays; the largest bound fixed elsewhere in the docs is the 64 KiB Desktop
+  RPC request, so 1 MiB leaves an order of magnitude of headroom while bounding memory to one record.
+  A record at or above the cap is `record_too_large` and follows S23's desync path.
+- **Blank lines are not frames.** A line that is empty or whitespace-only after CR stripping carries
+  no object, so discarding it cannot make frame count or ordering unprovable (the S23 rationale). It
+  is ignored without a desync; every non-blank unparseable line is a `protocol_desync`.
+- **Transport defaults**, all overridable through `TransportOptions` (S2):
+  `startupTimeoutMs: 30000`, `writeTimeoutMs: 10000`, `requestTimeoutMs: 60000`,
+  `shutdownGraceMs: 5000`, `killGraceMs: 5000`, `maxPendingRequests: 64`,
+  `maxRecordBytes: 1048576`, `stderrTailBytes: 8192`.
+- **Process groups on POSIX only.** The child is spawned `detached` on non-Windows platforms so it
+  leads its own group; shutdown signals target the group (`process.kill(-pid, …)`) so a launcher's
+  grandchildren (Pi) are not orphaned, with a fallback to the direct child handle when the group is
+  already gone. Windows keeps the direct-child path (`detached: false`), because there is no negative
+  pid there.
+- **Subscribers are synchronous `void` handlers**, invoked inside `try`/`catch` and never awaited, so
+  a throwing or slow handler cannot stop the reader and cannot reject a request. Ordering is the
+  reader's frame order.
+- **A late response is discarded, never re-matched** (`docs/architecture.md:386`): timed-out,
+  cancelled, or unknown `id`s are logged at `debug` and dropped, not treated as desync.
+
+## Tasks
+
+- T1 `odd/tasks/gentle-shell-rpc-transport.md` + Engram mirror + todo list — S1–S28 — parent — commit wave1-transport-plan
+- T2 `src/transport/jsonl.ts` (encoder + streaming reader) + `test/jsonl.test.ts` — S4, S19, S20, S23, S24, S25 — parent (inline), test-first — commit wave1-jsonl-codec
+- T3 `src/transport/write-queue.ts`, `src/transport/stderr-tail.ts` + tests — S2, S5, S9, S21, S26 — parent (inline), test-first — commit wave1-write-queue
+- T4 `src/transport/errors.ts`, `src/transport/request-correlator.ts` + tests — S6, S11, S12, S15, S16, S26 — parent (inline), test-first — commit wave1-correlation
+- T5 `src/transport/process-transport.ts`, `src/transport/index.ts`, `test/fixtures/fake-rpc-child.mjs` + `test/process-transport.test.ts` — S1, S2, S3, S7, S8, S9, S10, S13, S14, S17, S18, S22, S27, S28 — parent (inline), test-first — commit wave1-transport
+- T6 `README.md`, `docs/architecture.md`, `docs/security.md`, `docs/protocols.md` status rows for the shipped transport — S3, S6, S22, S25, S26, S27 — parent — commit wave1-docs
+- T7 verification (format, lint, typecheck, test, build) — all — parent — evidence in Log
+
+## Log
+
+- L1 (user, verbatim): "Following the Roadmap(Issue #14), let's implement Issue #2"
+- L2 (evidence): branch `issue-2` from `main` at `ff5d0fd` (merge of #15, Wave 0). Tree holds
+  `src/config.ts`, `src/compat.ts`, `src/index.ts`, `docs/{architecture,protocols,security}.md`,
+  `test/{config,compat}.test.ts`; no `poc/` and no runtime module, matching roadmap #14's Wave 0.
+  Environment: Node 24.21.0, pnpm 12.8.1, `gentle-shell` 5.3.0 / pi 1.10.0 on `PATH`.
+- L3 (decision, parent): transport owns `ProcessState` and generic `id` correlation, not RPC
+  semantics or task state — see "Locked decisions" above; recorded because
+  `docs/architecture.md:88` and issue #2's scope read against each other.
+- L4 (evidence, explorer): the docs fix no record-size cap, no blank-line rule, no chunk-boundary
+  rule, no write-serialization rule, no process-group rule and no transport timeout defaults; they
+  defer each to #2/#7/#11 (`docs/architecture.md:386`, `docs/security.md:258-264`). Those are the
+  Wave-1 decisions in this document.
+- L5 (evidence): the feature-document and test conventions mirror
+  `odd/tasks/gentle-mcp-foundations.md` (S# bullets, `## Tasks`, `## Log`, `- L<n> (<type>, <actor>)`)
+  and `test/config.test.ts` (Node builtins, then vitest, then `../src/<mod>.js`; declarative `it`
+  wording).
