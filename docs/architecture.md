@@ -1,0 +1,533 @@
+# gentle-mcp architecture
+
+> **Status: Wave 0 — design only.** No managed-session runtime component described here is
+> implemented yet. Issue #1 delivers this design, the supported Gentle Shell contract, and the
+> package skeleton (a bare stdio MCP server plus configuration and compatibility parsing); the
+> managed-session runtime starts at issue #2 (Wave 1).
+>
+> Status labels used in this document:
+>
+> - `shipped (Wave 0)` — present in this repository as part of the issue #1 skeleton (package
+>   metadata, tooling, and the three Wave 0 source modules).
+> - `planned (#N)` — not implemented; the named roadmap issue delivers it.
+>
+> Related documents: [`./protocols.md`](./protocols.md) owns wire-level detail (frames,
+> correlation channels, dialog envelopes, transport framing rules). [`./security.md`](./security.md)
+> owns trust boundaries, consent, secrets, and resource limits. This document owns components,
+> process ownership, lifecycle, event routing, and recovery.
+
+## 1. Role and position
+
+`gentle-mcp` is a **transport and control adapter** between an external autonomous bot (an MCP
+client over stdio) and one or more managed Gentle Shell sessions, each backed by one long-lived
+`gentle-shell --mode rpc` child process.
+
+It is deliberately narrow:
+
+- It is **not an orchestrator**. It does not decompose goals, order work, or decide what to do
+  next.
+- It is **not an LLM host**. It contains no model, provider integration, or prompt policy.
+- It **owns no task planning** and no scheduling of its own.
+- It **contacts no human**. Escalation is the external bot's responsibility.
+
+The external bot is the brain: it chooses prompts, interprets dialogs, decides answers, and
+escalates genuinely human decisions through its own channel. Gentle Shell remains the coding
+orchestrator and keeps its native agent, subagent, and job behaviour.
+
+```mermaid
+flowchart LR
+  bot["External autonomous bot<br/>MCP client"]
+  server["gentle-mcp<br/>MCP server over stdio"]
+  child["gentle-shell --mode rpc<br/>one child per managed session"]
+  ws[("Workspace<br/>files and git state")]
+  logs["Operator log sink"]
+
+  bot -- "MCP stdio frames" --> server
+  server -- "child stdin: protocol frames only" --> child
+  child -- "child stdout: protocol frames only" --> server
+  child -. "child stderr: diagnostics" .-> server
+  server -. "server stderr: logs" .-> logs
+  child -- "reads and writes" --> ws
+```
+
+The adapter therefore moves three things and invents none of them: commands to the child, frames
+from the child, and answers supplied by the client.
+
+## 2. Locked runtime decisions
+
+These decisions were locked in issue #1. They are not open for revision inside an implementation
+task; changing one requires a new decision record in the ODD feature document for the wave that
+changes it.
+
+| Area             | Decision                                                                                                      | Requirement it satisfies                                                                                                                                        | Status           |
+| ---------------- | ------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------- |
+| Language         | TypeScript in `strict` mode, ESM only, Node.js `>= 22`                                                        | Typed modelling of both RPC layers and of tool schemas; Node 22 is the floor for the modern `child_process`/stream/`AbortSignal` APIs the transport depends on. | shipped (Wave 0) |
+| Package manager  | pnpm with a committed lockfile                                                                                | Reproducible installs for CI and release; no floating transitive dependency graph.                                                                              | shipped (Wave 0) |
+| MCP SDK          | Official `@modelcontextprotocol/sdk` v1 line: `McpServer` + `StdioServerTransport`, zod for schema validation | A standards-compliant MCP surface without hand-rolled JSON-RPC framing; schema validation at the tool boundary so malformed input never reaches a child.        | shipped (Wave 0) |
+| Tests            | vitest, `test/**/*.test.ts`                                                                                   | Deterministic unit tests for pure modules in Wave 0 and fake-host end-to-end tests in #12; ESM-native, no separate transpile step for tests.                    | shipped (Wave 0) |
+| Static checks    | ESLint flat config (`eslint.config.js`) + Prettier                                                            | One formatting and lint contract enforced in CI, so review discusses design rather than style.                                                                  | shipped (Wave 0) |
+| Build            | `tsc` to `dist/` with declarations; no bundler                                                                | A single-file distribution entry point (`dist/index.js`) with no runtime loader, matching the single-bin packaging requirement.                                 | shipped (Wave 0) |
+| Package identity | Package `gentle-mcp`, exactly one bin: `gentle-mcp` → `dist/index.js`                                         | One install entry point; the initial release exposes no library API and no secondary binaries.                                                                  | shipped (Wave 0) |
+
+Dependency budget: the runtime depends only on the MCP SDK and zod. No LLM SDK, provider client,
+scheduler, or orchestration library is added (S17). The package stays `private` and unpublished
+until the release issue #13.
+
+## 3. Component boundaries
+
+The module layout mirrors the roadmap waves. Wave 0 delivers exactly three source modules —
+`src/index.ts`, `src/config.ts`, `src/compat.ts` — plus the package and tooling configuration. The
+directory rows below are **planned and do not exist yet**; nothing may import them until the
+named issue lands.
+
+| Module           | Single responsibility                                                                                                                                                                                                                               | MUST NOT                                                                                                    | Delivered by                                                            |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `src/index.ts`   | Bin entry and composition root: read config, build the `McpServer`, connect `StdioServerTransport`, report configuration errors on stderr, install signal handlers for shutdown. Tool registration is planned.                                      | Parse child protocol frames; write anything other than MCP frames to stdout; contain business logic.        | shipped (Wave 0) bare stdio server; tool surface `planned (#2, #8, #9)` |
+| `src/config.ts`  | Parse and validate the environment-driven configuration: Wave 0 covers `GENTLE_SHELL_BIN`, `GENTLE_MCP_LOG_LEVEL`, and `GENTLE_MCP_WORKSPACE_ROOTS`; resource limits and the child environment allow-list arrive with the issues that consume them. | Spawn processes; read protocol or session state; default a security-relevant setting to a permissive value. | shipped (Wave 0)                                                        |
+| `src/compat.ts`  | Parse the `gentle-shell --version --json` probe (`gentle-shell.version/v1`) and produce a compatibility verdict with an actionable diagnostic.                                                                                                      | Spawn a session; interpret protocol frames; guess when the probe output is missing or unparseable.          | shipped (Wave 0)                                                        |
+| `src/transport/` | Own exactly one child process: spawn, JSONL framing on stdin/stdout, stderr capture, write queue, exit and error observation.                                                                                                                       | Interpret RPC semantics; correlate requests; decide session state; answer dialogs.                          | `planned (#2)`                                                          |
+| `src/rpc/`       | Pi RPC client (outer id correlation) and Desktop RPC client (server-minted inner `requestId`, asynchronous widget replies), plus runtime capability discovery.                                                                                      | Spawn or kill children; mint session ids; answer dialogs; assume a Desktop RPC method exists.               | `planned (#4, #5)`                                                      |
+| `src/sessions/`  | Session registry and workspace lifecycle: mint ids, bind workspace root + child + lifecycle token, drive the per-session state machine, tear down.                                                                                                  | Decide dialog answers; infer task completion; share one child between sessions.                             | `planned (#3)`                                                          |
+| `src/tools/`     | One thin MCP tool per operation: zod input schema, session resolution, delegation to sessions/rpc/events, typed result.                                                                                                                             | Turn `unknown` into success; hide retries; fabricate consent or completion.                                 | `planned (#8, #9)`                                                      |
+| `src/events/`    | Per-session ordered event stream with sequence numbers, bounded buffers and loss accounting, pending-dialog table, wait primitives, status snapshots.                                                                                               | Block the child stdout reader on a slow MCP client; drop a dialog silently; buffer without a bound.         | `planned (#7; dialog transport #6)`                                     |
+
+Dependency direction (binding, not a suggestion):
+
+- `src/index.ts` may import `config`, `compat`, `tools`, and `sessions`; nothing may import
+  `src/index.ts`.
+- `src/tools/` may import `sessions`, `events`, and `rpc`; it MUST NOT touch `src/transport/`
+  directly.
+- `src/sessions/` may import `transport`, `rpc`, `events`, and `config`.
+- `src/rpc/` may import `transport`; it MUST NOT import `sessions`.
+- `src/transport/` imports neither `rpc`, `sessions`, `tools`, nor `events`; it emits parsed frames,
+  raw stderr chunks, and lifecycle signals upward.
+- `src/config.ts` and `src/compat.ts` are leaves: they import nothing from the runtime graph and are
+  unit-testable without a child process.
+
+```mermaid
+flowchart TB
+  index["src/index.ts<br/>bin + MCP server"]
+  tools["src/tools/<br/>MCP tool handlers"]
+  sessions["src/sessions/<br/>session manager"]
+  rpc["src/rpc/<br/>Pi RPC + Desktop RPC"]
+  transport["src/transport/<br/>child process + JSONL"]
+  events["src/events/<br/>stream, waiters, snapshots"]
+  config["src/config.ts"]
+  compat["src/compat.ts"]
+  child["child: gentle-shell --mode rpc"]
+
+  index --> tools
+  index --> sessions
+  index --> config
+  index --> compat
+  tools --> sessions
+  tools --> events
+  sessions --> rpc
+  sessions --> events
+  sessions --> transport
+  rpc --> transport
+  transport --> child
+  sessions --> config
+```
+
+Only `src/index.ts` writes to the MCP server's stdout. Only `src/transport/` writes to a child's
+stdin and reads a child's stdout. These two rules are what keep the two protocol planes separated.
+
+## 4. Process ownership and lifecycle
+
+### 4.1 Ownership rules
+
+- **One long-lived child per managed session** (S5). A session starts its child once, on session
+  creation, and reuses that child for every subsequent MCP call that targets the session. A child
+  MUST NOT be spawned per tool call, and a tool MUST NOT start a second child for the same
+  session.
+- The child command line is fixed at `gentle-shell --mode rpc`. Tool input, prompts, and client
+  data are never interpolated into the command line or argv.
+- The child environment is assembled by `src/config.ts` from an allow-list and always includes
+  `GENTLE_SHELL_INTERACTIVE_HOST=1` for managed sessions (S6). The flag is a capability flag, not
+  authentication; see [`./security.md`](./security.md) §3.
+- The child's working directory is the canonical workspace root of its session.
+- The session manager is the only component allowed to create or destroy children. Tools request
+  session operations; they never call `spawn` or signal a pid themselves.
+
+### 4.2 Lifecycle states
+
+States are per session. Every transition is observable — it is caused by a transport event, a
+correlated response, or an explicit server action — and every transition is recorded on the
+session event stream and reflected in the status snapshot.
+
+| State      | Meaning                                                                                                                                   | Observable transition trigger                                                                 |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `starting` | Child process spawned; no readiness evidence yet.                                                                                         | `spawn()` returned and a pid exists.                                                          |
+| `ready`    | Child alive and its stdin accepted the first write. Pi RPC has no wire-level handshake, so readiness is a transport verdict, not a frame. | Spawn succeeded, the child has not exited, and the transport reports the stdin pipe writable. |
+| `busy`     | At least one tracked command is outstanding for this session.                                                                             | A command line was written and its response has not been correlated or aborted.               |
+| `idle`     | Child alive, no outstanding command.                                                                                                      | The last outstanding command resolved, timed out, or was aborted.                             |
+| `draining` | No new commands accepted; teardown in progress.                                                                                           | Shutdown requested, session termination requested, or the workspace was invalidated.          |
+| `stopped`  | Child exited after a normal drain; exit status recorded.                                                                                  | Transport observed child exit and all pending requests were resolved.                         |
+| `failed`   | Child could not start or died abnormally; session unusable.                                                                               | Spawn error, readiness timeout, unexpected exit or signal, or protocol desync.                |
+
+```mermaid
+stateDiagram-v2
+  [*] --> starting: session create
+  starting --> ready: stdin writable, child alive
+  starting --> failed: spawn error or readiness timeout
+  ready --> busy: command written
+  busy --> idle: last outstanding command resolved
+  idle --> busy: command written
+  ready --> draining: shutdown requested
+  idle --> draining: shutdown requested
+  busy --> draining: shutdown requested
+  draining --> stopped: child exit observed
+  draining --> failed: kill required or abnormal exit
+  ready --> failed: child exit or protocol desync
+  busy --> failed: child exit or protocol desync
+  idle --> failed: child exit or protocol desync
+  stopped --> [*]
+  failed --> [*]
+```
+
+`stopped` and `failed` are terminal for a session record. A later start creates a **new** session
+id with a new lifecycle token; an old id is never revived and never rebound to a new child.
+
+### 4.3 Session identity
+
+A session is identified by a server-minted opaque `sessionId`, bound at creation to:
+
+| Attribute       | Meaning                                                                                       |
+| --------------- | --------------------------------------------------------------------------------------------- |
+| `sessionId`     | Server-assigned, opaque, never supplied by the client, never reused within a server process.  |
+| Workspace root  | Canonical absolute path the child runs in (see [`./security.md`](./security.md) §5).          |
+| Child pid       | The pid observed at spawn; a liveness hint only.                                              |
+| Lifecycle token | Spawn generation plus start timestamp, unique per child incarnation and recorded with the id. |
+| Compat verdict  | The `src/compat.ts` result that gated the spawn.                                              |
+
+The child pid alone is **not** session identity:
+
+- Pids are recycled by the operating system; a recycled pid may belong to an unrelated process.
+- A restarted child can reuse the same command line and a nearby pid while holding entirely
+  different state.
+- A pid says nothing about which workspace the child is bound to, nor about which lifecycle
+  generation it is.
+- After a server restart, a pid observed earlier is stale evidence. The server MUST NOT attach to,
+  signal, or adopt a process it did not spawn in the current process lifetime.
+
+Identity is asserted by the server, not discovered from the OS. Pid is used only to detect
+liveness of the child handle the server already owns.
+
+## 5. Transport plane
+
+Each managed session has four distinct streams, and each stream has exactly one owner and one
+purpose:
+
+| Stream        | Carries                                       | Written by            | Read by                  | On protocol plane? |
+| ------------- | --------------------------------------------- | --------------------- | ------------------------ | ------------------ |
+| Child stdin   | Pi RPC commands, JSONL, one frame per line    | `src/transport/` only | the child                | yes                |
+| Child stdout  | RPC responses, events, dialog requests, JSONL | the child             | `src/transport/` only    | yes                |
+| Child stderr  | Diagnostics, banners, stack traces            | the child             | `src/transport/` capture | no                 |
+| Server stdout | MCP frames                                    | `src/index.ts` / SDK  | the MCP client           | yes                |
+| Server stderr | Logs                                          | any server module     | operator                 | no                 |
+
+Framing, line length limits, and the exact shape of frames are defined in
+[`./protocols.md`](./protocols.md). This document fixes only the plane separation:
+
+**Normative invariant.** No diagnostic, banner, progress line, stack trace, or human-readable
+notice may ever reach a protocol plane. Child stdin and stdout carry protocol frames only, and the
+server's own stdout carries MCP frames only. All server logging goes to the server's stderr; all
+child diagnostics are captured from the child's stderr, never merged into stdout.
+
+Consequences that implementation MUST respect:
+
+- The transport MUST NOT inherit stdio: the child is spawned with piped stdin/stdout/stderr, never
+  with `stdio: "inherit"`, and its stdout MUST NOT be wired to the server's stdout.
+- stderr capture is bounded (see §6 and [`./security.md`](./security.md) §7) and is exposed only as
+  diagnostics, never as tool success data.
+- A line on a protocol plane that is not valid protocol is a desync, not data (§9).
+
+## 6. Event routing
+
+The transport reader parses each stdout line once and classifies it. Routing is then fan-out over
+the parsed frame; the reader never waits for a consumer.
+
+```mermaid
+flowchart LR
+  out["child stdout<br/>one frame per line"] --> parse["transport: framing + JSON parse"]
+  parse --> kind{"frame kind"}
+  kind -->|"response"| corr["rpc: correlate by outer id"]
+  kind -->|"event"| seq["events: assign per-session sequence"]
+  kind -->|"dialog request"| dlg["events: pending-dialog table<br/>not in the lossy ring"]
+  kind -->|"unparseable"| desync["failure path: session desync"]
+  seq --> buf["bounded ring buffer"]
+  buf --> stream["(a) MCP client event stream"]
+  dlg --> stream
+  buf --> waiters["(b) internal waiters"]
+  dlg --> waiters
+  buf --> snap["(c) status snapshot"]
+  dlg --> snap
+  corr --> waiters
+```
+
+Three consumers:
+
+- **(a) MCP client event stream.** The client reads session events by cursor; a cursor is the last
+  sequence number the client has seen. Events are delivered in sequence order per session.
+- **(b) Internal waiters.** Tools that wait for a condition (task state change, dialog pending,
+  child exit) subscribe to the routed stream; they do not poll the child directly.
+- **(c) Status snapshots.** A derived, latest-known view: session state, last observed task state,
+  pending dialog count, capability inventory from Desktop RPC discovery, and buffer loss counters.
+  A snapshot is evidence of what was observed, never an inference of what was not.
+
+Routing rules:
+
+- **Order per session is preserved end to end.** A sequence number is assigned once, at parse time,
+  and is not reordered, collapsed, or renumbered. Ordering across different sessions is not defined
+  and MUST NOT be claimed.
+- **A dialog request is never dropped.** Dialog frames bypass the lossy ring and enter a reserved
+  pending-dialog table, from which they are emitted to (a), (b), and (c) as they arrive. A dialog
+  frame MUST NOT be discarded to make room for ordinary events.
+- **Unbounded queues are forbidden.** Ordinary events go into a fixed-capacity per-session ring.
+  The capacity is configuration (`src/config.ts`, fixed in #7/#11); it is not part of the Wave 0
+  contract.
+- **Overflow is explicit.** When the ring is full, the oldest events are dropped and a loss record
+  carrying the dropped sequence range and count is emitted on the same stream, counted in the
+  snapshot, and surfaced to any waiter that depended on the lost range. Loss is never silent, and
+  it is never reported as "no events".
+- **Dialogs are bounded by deadline, not by ring capacity.** The pending-dialog table is bounded by
+  the dialog answer deadline and the session limit. If the table itself is exhausted — only
+  reachable through pathological child behaviour — the session transitions to `failed` and the
+  pending dialog is reported as unanswered. It is not silently discarded or auto-answered.
+- **The reader keeps draining.** A slow MCP client never applies backpressure to the child's stdout:
+  dropping-oldest with an explicit loss record is preferable to stalling the child and losing the
+  protocol plane.
+
+## 7. MCP tool contract philosophy
+
+Tools are thin. A tool validates its input, resolves the target session, performs one operation
+through the session/rpc/events layers, and returns a typed result. Everything domain-specific
+happens in Gentle Shell; everything consent-related happens outside this server.
+
+Result states are explicit and closed:
+
+| State     | Meaning                                                                                    | Legitimate causes                                                                |
+| --------- | ------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------- |
+| `ok`      | The server observed the requested effect and can cite the evidence (response or snapshot). | Correlated success response, observed event, observed state transition.          |
+| `unknown` | The request was accepted, or its outcome could not be observed within bounds.              | Prompt acceptance, timeout, event loss covering the evidence window, child gone. |
+| `error`   | The request was rejected or definitively failed.                                           | Input validation, unknown session, transport failure, explicit error response.   |
+
+Binding rules:
+
+- **Prompt acceptance is not task completion.** A Pi RPC response to a prompt is command
+  acceptance. Task state MUST be derived from subsequent events or snapshots, and a tool that
+  cannot observe the outcome MUST return `unknown`.
+- **No tool invents consent.** Dialog answers are transported exactly as the controller supplied
+  them; the server never synthesizes an `extension_ui_response`, never picks a default, and never
+  treats a capability flag as approval. The boundary is in
+  [`./security.md`](./security.md) §4; the full autonomous dialog contract is #10.
+- **No hidden retries.** A retry that can change `unknown` into `ok` is forbidden. Retries are
+  explicit, reported, and idempotent where the operation allows it.
+- **Input is validated strictly.** Every tool has a zod schema and rejects unknown fields; no
+  unvalidated string is forwarded to the child.
+- **Errors are typed** with stable codes and a human-readable message. Raw child payloads are not
+  copied into tool output (see [`./security.md`](./security.md) §6).
+- **Every session-scoped tool names its session.** Only session creation and listing are
+  session-agnostic.
+
+Tool categories (the catalogue itself belongs to #8 and #9; names and schemas are not fixed here):
+
+| Category                   | Covers                                                           | Delivered by |
+| -------------------------- | ---------------------------------------------------------------- | ------------ |
+| Session management         | create, list, inspect, terminate a managed session               | #3, #8       |
+| Task control               | prompt, steer, abort through native Pi RPC                       | #4, #8       |
+| Status and snapshots       | status reads and Desktop RPC `get_snapshot` where advertised     | #5, #8       |
+| Events and waits           | read events by cursor, wait for a condition without busy polling | #7, #8       |
+| Dialogs                    | list pending dialog requests, submit a supplied answer           | #6, #8       |
+| Inspection and supervision | agents, jobs, session/change/diff inspection where advertised    | #9           |
+
+### 7.1 One MCP call end to end
+
+Tool names below are illustrative; only the ordering and the state semantics are normative.
+
+```mermaid
+sequenceDiagram
+  participant Bot as MCP client
+  participant Srv as gentle-mcp tool handler
+  participant Sess as session manager
+  participant Child as gentle-shell --mode rpc
+
+  Bot->>Srv: tools/call with validated arguments
+  Srv->>Sess: resolve session id
+  Sess-->>Srv: session state (ready, busy, or failed)
+  Srv->>Child: command frame with outer id N
+  Child-->>Srv: response frame for id N (acceptance)
+  Srv-->>Bot: typed result: accepted or unknown, never completed
+  Child-->>Srv: event frames
+  Srv->>Sess: append in sequence order, update snapshot
+  Bot->>Srv: tools/call to wait for events since cursor C
+  Srv-->>Bot: ordered events and current status snapshot
+```
+
+The first result deliberately cannot say "done". Completion is only observable through later
+events or a snapshot that shows it.
+
+## 8. Timeouts, cancellation, and shutdown
+
+### 8.1 Layered timeouts
+
+Each layer bounds a different wait and fails differently. A timeout at one layer MUST NOT be
+reported as success at another.
+
+| Layer            | What is bounded                                                  | On expiry                                                                                                                                          |
+| ---------------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Transport write  | Handing one frame line to the child's stdin (pipe backpressure). | The command is not sent; the call resolves as `error` with a write-timeout cause; the transport is marked unhealthy and escalated if it repeats.   |
+| Command response | Waiting for the Pi RPC response carrying the matching outer id.  | The call resolves as `unknown` with a timeout cause; the child stays alive; a late response is logged and discarded; the id is never re-matched.   |
+| Dialog answer    | Holding a pending dialog open for a controller answer.           | The dialog is reported as still pending/expired. It MUST NOT be answered, defaulted, or treated as consent; the child is not killed by this alone. |
+| Task observation | A wait or snapshot call observing task progress.                 | The call returns the current snapshot as `unknown`/`in_progress` with the cursor; completion is not inferred.                                      |
+
+All four are configurable through `src/config.ts`. Their exact defaults are fixed in #2, #7, and
+#11 and are not part of the Wave 0 contract.
+
+### 8.2 Cancellation
+
+- Cancellation uses native `AbortSignal`, threaded from the MCP request through the tool handler
+  into the pending waiter or queued write.
+- Aborting a **wait** cancels only the observation. It does not abort the Gentle Shell task, and
+  the server MUST NOT report that it did.
+- Aborting a **task** requires the native Pi RPC `abort` command (#4). Its effect is also observed
+  later; the response to `abort` is acceptance, not proof that work stopped.
+- When a transport write is aborted or times out and the transport is unhealthy, the server may
+  escalate to session termination: close stdin, wait a bounded grace period, send `SIGTERM`, wait a
+  second bounded grace period, then `SIGKILL`. The child handle is then closed and its exit status
+  recorded. Durations are planned (#2/#11).
+- Process termination is a lifecycle action owned by the session manager. No tool, and no rpc
+  client, may signal a pid.
+
+### 8.3 Orderly shutdown
+
+On `SIGINT`/`SIGTERM` or an explicit server shutdown, the server performs these steps in order,
+each bounded by a deadline:
+
+1. Stop accepting new MCP requests: tool handlers reject with a typed `shutting_down` error.
+2. Drain in-flight MCP requests that are already executing, up to the drain deadline.
+3. Move every live session to `draining`: no new commands are written, in-flight correspondence is
+   left to resolve or time out.
+4. Close children: close stdin to signal end of input, wait for exit, then `SIGTERM`, then
+   `SIGKILL` on expiry. Each child's terminal state and exit status are recorded.
+5. Flush and close log and capture buffers; emit a final status summary to the server's stderr.
+6. Exit. If the drain or close deadlines expire, the hard-kill fallback runs and the process still
+   exits non-zero with the reason logged.
+
+State left behind after shutdown is explicit:
+
+- Sessions are terminal (`stopped` or `failed`) with a recorded cause; ids are not reused.
+- No task is resumed, retried, or replayed after a restart.
+- Workspace files are exactly as the child left them. The server performs no rollback, no cleanup,
+  and claims no transactional property over workspace changes.
+- If the process is killed before step 4 completes, children may survive; recovery for that case is
+  in §9.
+
+## 9. Failure recovery
+
+**Recovery invariant: unknown stays unknown.** Recovery may restore the ability to serve new
+requests; it never converts missing evidence into a completed task, a successful command, or a
+consent decision. No history is replayed, re-derived from prompt text, or adopted from a process the
+server did not spawn.
+
+| Failure                            | Detection signal                                                                                          | Reported to the client                                                                                                                    | Automatic recovery                                                                                           | Deliberately refuses to guess                                                            |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------- |
+| Child crash                        | stdout EOF plus exit status or signal; pending correlations become unresolvable                           | Session `failed`; every pending request resolves `error`/`unknown` with the exit cause; pending dialogs reported unanswered               | None for that session id. A later start creates a new session with a new id and fresh compat check.          | Whether any task work completed before the crash; the exit code is not mapped to "done". |
+| Whole-server restart               | New process has an empty session registry                                                                 | After restart, every previously known id is unknown; the client must list or create sessions                                              | None. No state is persisted across restarts in the initial release.                                          | Adopting children or sessions by pid, workspace path, or command line.                   |
+| Orphaned child                     | Not detectable by the server after it has exited; observable by the operator as a leftover process        | Not reported — the server is gone                                                                                                         | Planned: the child sees stdin EOF when the server dies and exits (#2); shutdown cascade covers normal exit.  | Sending signals to pids after restart; reattaching to a leftover child.                  |
+| Workspace deleted or renamed       | Child reports an error for a path operation, or a snapshot/command fails with a missing working directory | Typed error naming the workspace path and the session; session moves to `failed` or `draining`                                            | None. The workspace is not recreated, not cloned, and not remapped to a new path.                            | Whether the old workspace's content still exists elsewhere; where work should continue.  |
+| Protocol desync (unparseable line) | A stdout line fails framing or JSON parsing                                                               | `error` with a `protocol_desync` cause; the affected session is quarantined and terminated; the raw line is logged truncated and redacted | None. The line is not skipped and reading is not resumed, because dropping frames risks misaligned ordering. | Which frame was intended, or what state the child reached before the bad line.           |
+| Dialog pending when the child dies | Pending-dialog table entry outlives the child                                                             | The dialog is reported as unresolved/lost; the session is `failed`                                                                        | None. The entry is retired; it is never auto-answered.                                                       | The answer the child expected, and whether any human saw the question.                   |
+
+## 10. Non-goals
+
+The scope of this repository is fixed. The following are explicitly out of scope:
+
+- No LLM/provider integration.
+- No task planning.
+- No independent job scheduler.
+- No replacement for Gentle Shell orchestration.
+- No desktop UI.
+
+Remote or authenticated deployment is out of the initial release; the stdio-only posture and its
+rationale are specified in [`./security.md`](./security.md) §2.
+
+## 11. Supported Gentle Shell contract
+
+### 11.1 Reference version set
+
+| Component            | Supported version         | Evidence                                                          |
+| -------------------- | ------------------------- | ----------------------------------------------------------------- |
+| `gentle-shell` CLI   | `5.3.0`                   | `gentle-shell --version --json` reports `"gentleShell": "5.3.0"`. |
+| `pi-coding-agent`    | `1.10.0`                  | The same probe reports `"pi": "1.10.0"`.                          |
+| Version probe schema | `gentle-shell.version/v1` | The same probe reports `"schema": "gentle-shell.version/v1"`.     |
+
+The reference set is the validated baseline, not the gate. `src/compat.ts` enforces inclusive
+floors rather than an exact set:
+
+| Component         | Enforced floor | Reference validated version |
+| ----------------- | -------------- | --------------------------- |
+| `gentle-shell`    | `>= 5.2.1`     | `5.3.0`                     |
+| `pi-coding-agent` | `>= 1.2.0`     | `1.10.0`                    |
+
+Floors are compared on the numeric `major.minor.patch` triple; a leading `v` and any `-prerelease`
+or `+build` suffix are ignored. There is no upper ceiling: a newer release is accepted, which makes
+runtime Desktop RPC capability discovery (#5) mandatory rather than optional. There is no force,
+skip, or "assume compatible" flag in the initial release.
+
+### 11.2 Runtime prerequisites
+
+- Node.js `>= 22`, as declared by `engines` in `package.json` `shipped (Wave 0)`.
+- pnpm for development and CI `shipped (Wave 0)`.
+- A `gentle-shell` binary resolvable on `PATH`, or an explicit path supplied through
+  `GENTLE_SHELL_BIN` (parsed by `src/config.ts` `shipped (Wave 0)`).
+
+### 11.3 Version probe
+
+The only supported probe is:
+
+```sh
+gentle-shell --version --json
+```
+
+It prints one JSON document on one line. A reference output from the reference set:
+
+```json
+{
+  "schema": "gentle-shell.version/v1",
+  "gentleShell": "5.3.0",
+  "pi": "1.10.0",
+  "home": { "mode": "isolated", "dir": "…" }
+}
+```
+
+Parsing and gating rules, implemented by `src/compat.ts`:
+
+1. `--version --json` is the only accepted probe. The human-formatted `--version` output MUST NOT
+   be scraped.
+2. The output MUST be exactly one JSON document, parsed after trimming surrounding whitespace
+   (the launcher emits it on one line), with `schema` equal to `gentle-shell.version/v1`. Any other
+   schema yields `unknown`, which is never treated as close enough.
+3. `gentleShell` MUST be a non-empty version string. `pi` MUST be a version string or `null`;
+   `null` is incompatible (`pi-missing`). Unknown extra fields, including the informational `home`
+   block, are ignored and MUST NOT influence a security or capability decision.
+4. A version pair at or above both floors yields `compatible`, and the verdict is recorded on the
+   session.
+5. There are exactly three verdicts: `compatible`; `incompatible` (`shell-too-old`, `pi-missing`,
+   `pi-too-old`); and `unknown` (`invalid-payload`, `shell-version-unparsable`,
+   `pi-version-unparsable`). Both `incompatible` and `unknown` block the spawn with a diagnostic
+   that states what was found, what is required, and what the operator should do. `unknown` MUST
+   NOT be collapsed into compatible.
+6. Every probe failure is one of those verdicts or a typed transport failure: binary missing
+   (`ENOENT`), probe timeout, non-zero exit, non-JSON output, empty output, unsupported schema, or
+   an unparseable version.
+7. A failed probe NEVER degrades into optimistic behaviour: no session is started, no Desktop RPC
+   method is assumed, and no capability is guessed.
+
+The parser and verdict ship in `src/compat.ts` (Wave 0) and are unit-tested without a child
+process. Wiring the probe at startup and again before each session's child is spawned is
+`planned (#2, #3)`; the verdict then becomes part of the status snapshot. Desktop RPC capability
+discovery is a separate, per-session runtime step (#5): it answers "which optional methods does this
+child advertise", not "is this version supported". Version gating is not replaced by discovery,
+and discovery is never assumed to succeed.

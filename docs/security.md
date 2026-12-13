@@ -1,0 +1,325 @@
+# gentle-mcp security
+
+> **Status: Wave 0 — design only.** No enforcement control in this document is implemented yet.
+> Issue #1 fixes the boundaries and ships only the bare stdio MCP server with configuration
+> parsing; the runtime that enforces them starts at issue #2 (Wave 1).
+>
+> Status labels used in this document:
+>
+> - `shipped (Wave 0)` — present in this repository as part of the issue #1 skeleton (tooling,
+>   package metadata, and the three Wave 0 source modules).
+> - `planned (#N)` — not implemented; the named roadmap issue delivers it.
+>
+> Related documents: [`./architecture.md`](./architecture.md) owns components, process ownership,
+> and lifecycle. [`./protocols.md`](./protocols.md) owns frames and correlation channels. This
+> document owns assets, trust boundaries, consent, secrets, and resource limits.
+
+## 1. Assets and trust boundaries
+
+```mermaid
+flowchart LR
+  subgraph ext["External, untrusted by default"]
+    bot["MCP client<br/>autonomous bot"]
+  end
+  subgraph host["Local machine, same OS user"]
+    srv["gentle-mcp process"]
+    child["gentle-shell --mode rpc child"]
+    ws[("Workspace files<br/>and git state")]
+    creds["Human credentials<br/>provider accounts<br/>agent home"]
+  end
+  logs["Log sink<br/>server stderr / captured child stderr"]
+
+  bot -- "B1: MCP stdio" --> srv
+  srv -- "B2: child stdin/stdout JSONL" --> child
+  child -- "B3: read/write" --> ws
+  child -. "B4: provider auth by inheritance" .-> creds
+  srv -. "B5: diagnostics" .-> logs
+```
+
+| Asset                                                 | Where it lives                                    | Primary owner / consumer          |
+| ----------------------------------------------------- | ------------------------------------------------- | --------------------------------- |
+| Workspace code, git history, uncommitted changes      | Workspace filesystem                              | The human and Gentle Shell        |
+| Human credentials, provider accounts, agent home      | OS user home and Gentle Shell's own configuration | The human; inherited by the child |
+| Human decisions and consent (approvals, preferences)  | The human, reached through the bot's own channel  | The human                         |
+| Session integrity (event order, dialog request state) | `gentle-mcp` memory                               | `gentle-mcp`                      |
+| Process integrity (child lifecycle, no orphans)       | OS process table                                  | `gentle-mcp` and the operator     |
+| Diagnostics containing prompt/workspace content       | Server stderr, captured child stderr buffers      | The operator                      |
+
+Trust boundaries and the decisions that cross them:
+
+| Boundary | Crossing between                    | What crosses                                                                    | Trust decision it carries                                                                                   |
+| -------- | ----------------------------------- | ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| B1       | MCP client ↔ `gentle-mcp`           | Tool calls, prompts, dialog answers, event reads                                | The operator trusts the connected client as the controller. There is no authentication on this boundary.    |
+| B2       | `gentle-mcp` ↔ child `gentle-shell` | Commands in, frames out, diagnostics on stderr                                  | The child is operator-chosen code at a pinned version. Its frames are authoritative for state, not consent. |
+| B3       | Child ↔ workspace filesystem        | Reads and writes, command execution in the workspace                            | Workspace content is untrusted input to the agent; the workspace is allowed by explicit configuration.      |
+| B4       | Child ↔ human credentials           | Provider auth and agent configuration inherited from the operator's environment | The operator decides which credentials the child may use by deciding what the server environment contains.  |
+| B5       | Server/child → logs                 | Lifecycle, errors, truncated diagnostics                                        | The operator trusts the log sink and treats logs as potentially sensitive.                                  |
+
+## 2. Initial transport is local stdio only
+
+The initial release speaks MCP over stdio only. The Wave 0 skeleton already connects the SDK's
+`StdioServerTransport` and registers no tools `shipped (Wave 0)`; every managed-session capability
+over that transport is `planned (#2–#9)`.
+
+Binding rules:
+
+- The server MUST NOT open a network listener, Unix socket, named pipe, or any other remotely
+  reachable endpoint.
+- The server MUST NOT add a remote or HTTP transport in the initial release, and MUST NOT expose a
+  flag that turns a remote endpoint on.
+- Exposing this control surface over a network without authentication and authorization is unsafe
+  by design and is out of scope. **No unauthenticated remote control endpoint, ever.**
+- The security boundary of the initial release is the operating system user boundary: the server is
+  launched by, and runs as, the user who owns the workspaces. Multi-tenant use is not supported.
+- A future remote transport is a separate design with authentication, authorization, and per-client
+  identity. It is not a configuration toggle on this server and MUST NOT reuse the stdio entry
+  point as an unauthenticated passthrough.
+
+## 3. `GENTLE_SHELL_INTERACTIVE_HOST=1` is a capability flag, not authentication
+
+Gentle Shell honours the variable only for an RPC process, and only when its value is exactly
+`"1"`. Evidence in `gentle-pi` 5.3.0:
+
+- `lib/rpc-host.ts:8` defines `INTERACTIVE_HOST_ENV = "GENTLE_SHELL_INTERACTIVE_HOST"`.
+- `lib/rpc-host.ts:15-17` implements `isInteractiveRpcHost(mode, env)`, which returns true only for
+  `mode === "rpc"` with `env.GENTLE_SHELL_INTERACTIVE_HOST === "1"`.
+- `lib/rpc-host.ts:32-35` implements `withoutInteractiveHost`, which removes the variable when a
+  subagent child environment is assembled.
+
+What the flag does: it makes Gentle Shell's RPC UI dialogs answerable and causes live subagent
+state to be published. That is all.
+
+What the flag is **not**, and MUST NOT be treated as:
+
+- Not identity. It does not say who is connected or on whose behalf.
+- Not authorization. It grants no permission to any workspace, file, or provider account.
+- Not consent. It is not evidence that a human saw a question, approved an action, or authorized
+  anything.
+- Not approval. It does not make a destructive action safe to perform.
+
+Rules for `gentle-mcp`:
+
+1. It sets the variable to exactly `"1"` for the managed RPC children it spawns, because answerable
+   dialogs are the purpose of a managed session (S6). It never sets any other value.
+2. It MUST NOT re-inject the variable into nested children, notably subagent or helper processes
+   spawned by Gentle Shell, because Gentle Shell deliberately strips it there.
+3. It MUST NOT accept a client-supplied value for this variable. The child environment is assembled
+   by `src/config.ts` from an allow-list `planned (#3)`.
+4. It MUST NOT use the presence of the variable in any child as evidence of trust, identity, or
+   human involvement.
+
+## 4. Consent and the human-decision boundary
+
+The server transports pending questions and the answers it is given. It never decides.
+
+- Pending questions arrive through the RPC dialog channel and are exposed to the client as pending
+  requests `planned (#6)`.
+- An answer supplied by the controller is forwarded as the corresponding response frame. The server
+  does not alter, select, default, or synthesize it.
+- The full autonomous dialog contract — which questions a bot may answer on its own, how it records
+  and escalates them — belongs to issue #10. This document fixes only the boundary.
+
+The external bot MUST escalate to its human channel when a question requires:
+
+- a user preference or an opinion about intent,
+- a secret or credential,
+- provider consent or account authorization,
+- maintenance authorization,
+- production deployment approval,
+- a destructive or irreversible action.
+
+Forbidden behaviours, without exception:
+
+- **MUST NOT fabricate an `extension_ui_response` frame the controller did not supply.** This
+  includes fabricated success, fabricated refusal, and "equivalent" answers derived from context.
+- **MUST NOT auto-approve a destructive or irreversible action**, no matter how routine it looks or
+  how many similar actions were approved earlier.
+- **MUST NOT present the capability flag as approval**, or cite dialog answerability as evidence
+  that anything was authorized.
+- **MUST NOT answer an expired dialog**, treat silence as consent, or retry a dialog with a guessed
+  choice.
+- **MUST NOT let a tool synthesize consent from a prompt**, a status snapshot, or a prior session's
+  history.
+
+When in doubt the server reports the dialog as pending or unknown and stops. It never makes a
+decision on the human's behalf.
+
+## 5. Workspace and process boundaries
+
+### 5.1 Workspace allow-list and canonicalization
+
+`GENTLE_MCP_WORKSPACE_ROOTS` is a platform-path-delimiter-separated list of absolute paths.
+Parsing, trimming, duplicate removal, and rejection of relative entries ship in `src/config.ts`
+`shipped (Wave 0)`; canonicalization and enforcement at session creation are `planned (#3)`.
+Validation rules:
+
+1. The roots are read and validated at startup. Each MUST be an absolute path and MUST resolve via
+   `realpath`. A root that does not resolve is a startup configuration failure, not a warning.
+2. An empty or unset allow-list means **no** workspace may be opened. The server fails closed and
+   reports a configuration error; it does not default to the current directory, the home directory,
+   or "any path".
+3. A requested workspace MUST be absolute. Relative paths, empty strings, and paths containing NUL
+   bytes are rejected before resolution.
+4. The requested path MUST resolve via `realpath`, and the resolved path MUST equal an allowed root
+   or be its descendant, compared on path-segment boundaries rather than by string prefix.
+   Symlinks are therefore resolved before the containment check, which prevents a symlink escape.
+5. The checks are repeated for every path-bearing parameter and at every session creation. A
+   resolved-path verdict is not cached across filesystem changes.
+6. In the initial release a workspace directory MUST already exist. The server does not create it,
+   clone it, or repair it.
+
+A path check followed by a later filesystem change is not a race-free guarantee: another process
+can replace a directory between validation and use. The child's working directory is fixed at
+spawn, and later path parameters are re-validated. Stronger filesystem-race hardening belongs to
+#11 and is not claimed here.
+
+### 5.2 Per-session process isolation
+
+- One child per managed session `planned (#2, #3)`. A child is never shared between sessions, and
+  events, dialogs, and responses are routed only to the session that owns the child.
+- Each session has its own id, workspace binding, and lifecycle token; see
+  [`./architecture.md`](./architecture.md) §4.3.
+- A session's failure does not silently promote another session's child into its place.
+
+### 5.3 No shell interpolation
+
+- Children are spawned with an argument vector and `shell: false`
+  `planned (#2)`. The server MUST NOT use `exec`, `execSync`, `spawn` with `shell: true`, or any
+  command string assembled from MCP input, prompts, workspace paths, or dialog text.
+- Prompts, steering text, and dialog answers travel as JSON frames on the child's stdin, where they
+  are data, not syntax.
+- The child's argv is fixed by the server: a `--mode rpc` invocation and the resolved binary path.
+  Client input never contributes an argument.
+
+### 5.4 Environment allow-list
+
+The child environment is assembled from an allow-list `planned (#11)`:
+
+| Included                                          | Why                                                                      |
+| ------------------------------------------------- | ------------------------------------------------------------------------ |
+| `PATH`, `HOME`, locale and temp-directory vars    | The child needs a working shell environment to do its job.               |
+| `GENTLE_SHELL_INTERACTIVE_HOST=1`                 | Managed-session dialog capability, set to exactly `"1"` (§3).            |
+| Provider/auth variables already in the server env | The operator's explicit decision to let the child use those credentials. |
+
+Excluded: anything supplied by the MCP client, and anything not on the allow-list. The server MUST
+NOT forward a client-provided environment, MUST NOT set `NODE_OPTIONS` from client input, and MUST
+NOT add shell flags. `GENTLE_SHELL_INTERACTIVE_HOST` is never propagated to nested children.
+
+### 5.5 Least privilege, honestly scoped
+
+The child runs as the same OS user as the server, with no elevation, no listener, a fixed working
+directory, and a minimal environment. That is least privilege relative to the server's own
+capabilities, not sandboxing:
+
+- The child can read and write its workspace by design, and Gentle Shell may run commands and use
+  provider credentials there.
+- `gentle-mcp` does not add OS-level isolation between the child and the rest of the user's
+  account. Session isolation is logical, not a security sandbox.
+- Operators who need OS-level confinement must apply OS facilities outside this project. Claims of
+  sandboxing in this document would be false and are explicitly not made.
+
+## 6. Secrets and data exposure
+
+Rules:
+
+- The server MUST NOT copy child stdout or stderr verbatim into MCP-visible tool output. Child
+  diagnostics are for the operator, not for the client.
+- Tools MUST NOT surface credentials, tokens, API keys, provider auth state, or environment dumps.
+  "Auth is configured" is not a tool result; the server does not inspect it.
+- Prompt and dialog payloads are transported because that is the product's function. They may
+  contain sensitive content, and the server does not persist them beyond the pending-dialog table.
+  Handling and retention on the client side are the controller's responsibility.
+- Raw payload logging is prohibited at `info` and above. Redaction rules are fixed in #11; Wave 0
+  fixes the rule that diagnostics are captured, bounded, and never promoted to protocol data.
+
+What may appear in logs, by level `planned (#2, #11)`:
+
+| Level   | Allowed content                                                                                 | Prohibited content                                         |
+| ------- | ----------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `error` | Lifecycle failures, exit codes and signals, command correlation failures, configuration errors. | Prompt text, dialog text, environment values, tokens.      |
+| `warn`  | Timeouts, protocol desync, event loss ranges, capability discovery gaps.                        | Frame payloads, workspace file content.                    |
+| `info`  | Session state transitions, session ids, capability names, probe verdicts.                       | Prompts, answers, credentials, full paths where avoidable. |
+| `debug` | Truncated, redacted frame previews and stderr excerpts, explicitly enabled by the operator.     | Unredacted secrets or full transcript dumps.               |
+
+Retention guidance:
+
+- Captured child stderr is held in a bounded in-memory ring per session; oldest data is dropped and
+  truncation is counted, never silently ignored.
+- The server writes no log files by default. If the operator redirects stderr to a file, that file
+  is potentially sensitive: keep it short-lived, restrict permissions, rotate it, and never commit
+  it.
+- Tool output carries typed fields and summaries, not transcripts.
+
+## 7. Resource limits
+
+Every limit fails closed: hitting it either refuses the operation with a typed error or terminates
+the affected session with a reported cause. No limit degrades silently.
+
+| Limit                            | Bound                                                          | On breach                                                                                      |
+| -------------------------------- | -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| Concurrent sessions              | Configurable maximum, fixed in #3/#11                          | New session creation is refused with a typed error; existing sessions are unaffected.          |
+| Per-session event buffer         | Fixed-capacity ring, fixed in #7/#11                           | Drop-oldest with an explicit loss record carrying the dropped sequence range and count.        |
+| Per-session captured stderr      | Fixed byte ring                                                | Drop-oldest and increment a truncation counter; truncation is visible in diagnostics.          |
+| Desktop RPC request size         | 64 KiB, the documented protocol bound (`lib/desktop-rpc.ts:5`) | The server refuses to send an oversized request and rejects an oversized inbound reply.        |
+| Child stdout line length         | Fixed cap on buffered bytes per line, fixed in #2              | Oversized line is a protocol desync: the session fails closed rather than buffering unbounded. |
+| Dialog answer deadline           | Configurable deadline, fixed in #6/#11                         | The dialog stays visibly unanswered/pending; it is never auto-answered or defaulted.           |
+| Outstanding commands per session | Bounded queue, fixed in #2/#11                                 | Further commands are refused with a typed error; the queue never grows without bound.          |
+| Tool input size                  | Configurable cap, fixed in #8/#11                              | Oversized input is rejected before validation reaches the child.                               |
+
+The 64 KiB bound is the reference: the server must never rely on the child's validation alone to
+protect its own memory, and must never let an oversized reply be parsed as if it were valid.
+
+## 8. Threat table
+
+| Threat                                               | Boundary | Impact                                                                              | Mitigation                                                                                                                                                                                                                                                                | Enforced by                  |
+| ---------------------------------------------------- | -------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
+| Unauthenticated local attacker reaches the server    | B1       | Control of sessions, workspace writes, dialog spoofing                              | Stdio only, no listener; OS user boundary is the authentication boundary; workspace allow-list; no privilege elevation; the operator must not hand the client to untrusted users. Multi-user hosts are out of scope.                                                      | `planned (#2, #3, #11)`      |
+| MCP client injects instructions into child prompts   | B1, B2   | Workspace disclosure or destruction through the agent                               | The connected client is trusted as the controller by design; prompts travel as data, never as argv; workspace allow-list bounds reachable roots; the server adds no privileges; command metadata is logged; there is no sandbox claim.                                    | `planned (#2, #3, #11)`      |
+| Malicious workspace content manipulates the agent    | B3       | Agent performs harmful actions or leaks data while working in the repository        | Workspace must be inside an allowed root; the server never auto-approves dialogs or destructive actions; approval stays with Gentle Shell's own policy and the controller's escalation duty; workspace content is treated as untrusted input.                             | `planned (#3, #6, #10, #11)` |
+| Child process escape or orphan                       | B2       | Uncontrolled process keeps working or holds workspace state after the server dies   | Shutdown cascade with `SIGTERM`/`SIGKILL`; stdin EOF on parent death; no pid adoption after restart; ids never reused; operator cleanup documented.                                                                                                                       | `planned (#2, #3, #11)`      |
+| Log-based secret leakage                             | B5       | Credentials or private code exposed through diagnostics or retained logs            | Bounded capture buffers; no raw payloads at `info` or above; redaction and truncation; no log files by default; retention guidance.                                                                                                                                       | `planned (#2, #11)`          |
+| Dialog spoofing (fabricated `setWidget` reply)       | B2       | Forged domain response changes status/control decisions, or is mistaken for consent | Correlate Desktop RPC replies only on the server-minted inner `requestId`; ignore unknown, duplicate, or expired ids; accept replies only from the owning child's stdout; Desktop RPC replies are never consent, and dialog answers use the Pi RPC response channel only. | `planned (#5, #11)`          |
+| Denial of service via unbounded output               | B2       | Memory exhaustion, lost events, dropped dialogs                                     | Continuous drain; bounded event and stderr rings with explicit loss records; per-line cap; desync fails the session closed; maximum session count.                                                                                                                        | `planned (#2, #7, #11)`      |
+| Path traversal or symlink escape via workspace input | B1, B3   | Access to files outside the intended workspace                                      | Absolute-path requirement, `realpath` canonicalization, segment-boundary containment check, re-validation per use, fail-closed empty allow-list.                                                                                                                          | `planned (#3, #11)`          |
+| Compromised child or workspace-loaded extension      | B2       | Forged frames, false status, wasted work                                            | The child is operator-chosen, version-gated code; replies are correlated by id; no frame grants extra authority or consent; the server does not treat frame content as authorization.                                                                                     | `planned (#2, #5, #11)`      |
+
+The last row is a scope statement, not a solved problem: anything executing inside the child runs
+with the child's authority, and this project does not sandbox it.
+
+## 9. Operational guidance
+
+Safe default posture:
+
+- stdio only, with no network endpoint;
+- an explicit, minimal `GENTLE_MCP_WORKSPACE_ROOTS` allow-list, never the home directory and never
+  `/`;
+- the interactive-host flag set to exactly `"1"` only on managed RPC children and never propagated
+  to nested children;
+- headless everywhere else: subagent and helper children run without the flag, and the server
+  exposes no client-controlled switch that turns dialog answering on for an arbitrary child;
+- no automatic log files, no debug-level payload logging, and short retention for anything the
+  operator redirects to disk;
+- limits set below the machine's capacity so a pathological child cannot exhaust it.
+
+Before enabling interactive RPC, an operator MUST review:
+
+1. **Who can run the server or the client.** Anyone who can launch a client on this account can
+   drive sessions. Keep the client inside the trusted account.
+2. **Which workspaces are reachable.** The allow-list should contain only roots the bot is meant to
+   modify.
+3. **Which credentials the child inherits.** Provider auth present in the server environment is
+   usable by every managed child.
+4. **Who answers dialogs.** Confirm the controller escalates user preferences, secrets, provider
+   consent, maintenance authorization, production deployment approval, and destructive actions to a
+   human.
+5. **How logs are handled.** Treat stderr captures as sensitive; rotate and restrict them.
+6. **Which Gentle Shell version is installed.** Supported versions are gated by
+   [`./architecture.md`](./architecture.md) §11; an unsupported version is refused, not guessed at.
+
+Decision rule: **if in doubt, report unknown and stop.** The server reports `unknown` rather than
+fabricating a state; the controller escalates rather than guessing; the operator investigates rather
+than widening a limit or an allow-list to make a symptom disappear.
+
+Out of scope for this document and this release: remote transport, authentication and per-client
+authorization, OS-level sandboxing, credential management, and human chat integration. None of them
+is claimed, and none is replaced by the interactive-host flag.
