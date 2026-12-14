@@ -407,6 +407,9 @@ describe('dialog expiry and admission limits', () => {
       dialogId: 'bad-options',
       method: 'select',
     });
+    // A queued refusal keeps the reason and the identifiers, never the child's
+    // whole record: refusals are critical and retained (JD-A-003).
+    expect(refused?.refusal?.raw).toBeNull();
     expect(harness.dialogs.pendingCount).toBe(0);
     expect(harness.dialogs.get('bad-options')).toBeNull();
 
@@ -647,6 +650,9 @@ describe('answer delivery failures', () => {
     readonly transport: DialogTransport;
     emit(record: Record<string, unknown>): void;
     failWith(error: TransportError | null): void;
+    /** Holds every later write until {@link release} is called. */
+    hold(): void;
+    release(): void;
     readonly attempts: readonly Record<string, unknown>[];
   }
 
@@ -654,10 +660,13 @@ describe('answer delivery failures', () => {
     const handlers = new Set<(event: TransportEvent) => void>();
     const attempts: Record<string, unknown>[] = [];
     let failure: TransportError | null = null;
+    let gate: Promise<void> | null = null;
+    let open: (() => void) | null = null;
     const transport: DialogTransport = {
       send: (frame) => {
         attempts.push(frame);
-        return failure === null ? Promise.resolve() : Promise.reject(failure);
+        if (failure !== null) return Promise.reject(failure);
+        return gate ?? Promise.resolve();
       },
       subscribe: (handler) => {
         handlers.add(handler);
@@ -673,6 +682,16 @@ describe('answer delivery failures', () => {
       },
       failWith: (error) => {
         failure = error;
+      },
+      hold: () => {
+        gate = new Promise<void>((resolve) => {
+          open = resolve;
+        });
+      },
+      release: () => {
+        open?.();
+        gate = null;
+        open = null;
       },
       attempts,
     };
@@ -738,6 +757,68 @@ describe('answer delivery failures', () => {
       { incarnation: fresh.incarnation },
     );
     expect(fake.attempts).toHaveLength(3);
+    dialogs.close();
+  });
+
+  it('treats a reuse that arrives during an in-flight answer as a new incarnation', async () => {
+    const { fake, dialogs } = openFake('sess-inflight');
+    fake.hold();
+    const inFlight = dialogs.respond('q1', { kind: 'cancel' });
+
+    // The child reuses the id while the cancel write is still pending, so the
+    // settlement is not observable yet; the id must already count as settled.
+    fake.emit({
+      type: 'extension_ui_request',
+      id: 'q1',
+      method: 'select',
+      title: 'Pick',
+      options: ['Allow'],
+    });
+
+    await rejectsWith(
+      dialogs.respond('q1', { kind: 'value', value: 'Allow' }),
+      'dialog_superseded',
+    );
+    fake.release();
+    await inFlight;
+    expect(fake.attempts).toHaveLength(1);
+    dialogs.close();
+  });
+
+  it('sweeps expired dialogs before refusing a new one for capacity', async () => {
+    const fake = fakeTransport();
+    let nowMs = Date.parse('2026-01-01T00:00:00.000Z');
+    const dialogs = new SessionDialogs({
+      sessionId: 'sess-sweep',
+      transport: fake.transport,
+      now: () => new Date(nowMs),
+      dialogTimeoutMs: 60_000,
+      maxPendingDialogs: 1,
+    });
+
+    fake.emit({
+      type: 'extension_ui_request',
+      id: 'first',
+      method: 'confirm',
+      title: 'Proceed?',
+      message: 'One',
+    });
+    expect(dialogs.pendingCount).toBe(1);
+
+    // The clock jumps past the deadline while the real 60 s timer stays asleep;
+    // only a sweep can observe the expiry before the capacity decision.
+    nowMs += 120_000;
+    fake.emit({
+      type: 'extension_ui_request',
+      id: 'second',
+      method: 'confirm',
+      title: 'Proceed?',
+      message: 'Two',
+    });
+
+    expect(dialogs.get('first')?.state).toBe('expired');
+    expect(dialogs.get('second')?.state).toBe('pending');
+    await dialogs.respond('second', { kind: 'confirm', confirmed: true });
     dialogs.close();
   });
 

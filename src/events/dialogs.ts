@@ -244,7 +244,10 @@ export class SessionDialogs {
 
   #record(settlement: DialogSettlement): void {
     if (settlement.kind === 'refused') {
-      this.#queue.push({ kind: 'refused', refusal: settlement.refusal });
+      // A refusal may carry a malformed frame of up to the transport's line cap,
+      // and refused events are critical and retained; the queued copy keeps the
+      // reason and the identifiers only (JD-A-003).
+      this.#queue.push({ kind: 'refused', refusal: { ...settlement.refusal, raw: null } });
       this.#logRefusal(settlement.refusal);
       return;
     }

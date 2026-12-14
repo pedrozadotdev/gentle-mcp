@@ -308,6 +308,9 @@ export class DialogRegistry {
    */
   admit(record: Readonly<Record<string, unknown>>): DialogAdmission {
     const now = this.#now();
+    // Sweep before deciding capacity: a table full of overdue entries must not
+    // refuse a live question (JD-A-004).
+    this.#sweep();
     const parsed = parseDialogRecord(record, now.toISOString());
 
     if (parsed.kind === 'ignored') return { kind: 'ignored' };
@@ -507,6 +510,10 @@ export class DialogRegistry {
     entry.answer = answer;
     entry.answerOutcome = null;
     this.#clearTimer(entry);
+    // The id counts as settled from the moment the dialog is consumed, because no
+    // later answer for it can be accepted. A reuse that arrives while the write is
+    // still in flight is therefore already a new incarnation (JD-A-002).
+    this.#retire(id);
 
     try {
       await this.#write(frame);
@@ -532,7 +539,6 @@ export class DialogRegistry {
 
       // Possibly applied: the dialog stays consumed and is never retried.
       entry.answerOutcome = 'unknown';
-      this.#retire(id);
       const dialog = this.#view(entry);
       this.#emit({ kind: 'answer_unknown', dialog });
       throw new DialogError({
@@ -549,7 +555,6 @@ export class DialogRegistry {
     }
 
     entry.answerOutcome = 'sent';
-    this.#retire(id);
     const dialog = this.#view(entry);
     this.#emit({ kind: terminal === 'cancelled' ? 'cancelled' : 'answered', dialog });
     return {

@@ -267,7 +267,9 @@ Rules:
   request advertised; the label→provider-value mapping stays with Gentle Shell, so no opaque token
   is minted on this side.
 - **Exactly one answer, and the write decides the outcome.** A dialog is consumed when the write is
-  attempted. A refusal returned by the transport with outcome `not-sent` (not ready, shutting
+  attempted, and the id counts as settled from that moment: a child that reuses it while the write
+  is still in flight opens a new incarnation, so the in-flight answer cannot be followed by a stale
+  one. A refusal returned by the transport with outcome `not-sent` (not ready, shutting
   down, local refusal) provably never left, so the dialog returns to `pending` and the attempt is
   reported as `dialog_write_failed`. Any other write failure may have been applied: the dialog
   stays consumed with outcome `unknown`, is reported as `dialog_write_unknown`, and is never
