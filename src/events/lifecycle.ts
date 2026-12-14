@@ -15,6 +15,13 @@
  *    child record that reports completion or abort, so this derivation never
  *    produces `completed` or `aborted`. A child that reports `idle` is reported
  *    as `unknown`, never as a job well done (`S13`).
+ * 3. **A session that ended outranks a task that ended.** `process_exited` and
+ *    `failed` say the session that could produce further evidence is gone, so no
+ *    later evidence starts work: a `prompt` result that resolves after the child
+ *    exited is a real command observation, but it may not resurrect a run
+ *    ({@link isSessionTerminalState}). `completed` and `aborted` say only that a
+ *    task is over; a session that reported one is still alive and may start the
+ *    next run.
  *
  * Every function here is a pure function of its arguments. Identity is part of
  * that: a run is named by the sequence number its evidence carried (`run-7`),
@@ -45,6 +52,18 @@ const TERMINAL_STATES: readonly TaskRunState[] = [
   'failed',
   'process_exited',
 ];
+
+/**
+ * The states in which the session itself is gone, as opposed to only its task.
+ *
+ * `process_exited` and `failed` are the two observed ends of a session: the child
+ * is no longer running, or the session can no longer be believed
+ * (`docs/architecture.md` §9). No later evidence can come from either, so no later
+ * evidence may open a run — that is the difference from {@link TERMINAL_STATES},
+ * whose `completed` and `aborted` end one task while the session is still able to
+ * start another.
+ */
+const SESSION_TERMINAL_STATES: readonly TaskRunState[] = ['process_exited', 'failed'];
 
 /** What each state means, in one short sentence for tool output (S11). */
 const DESCRIPTIONS: Readonly<Record<TaskRunState, string>> = {
@@ -103,6 +122,19 @@ export function applyTaskEvidence(
     case 'prompt_accepted': {
       // Acceptance starts a new run and says nothing else about it: the child
       // acknowledged the prompt, not the work (`docs/architecture.md` §7).
+      //
+      // Except when there is no session left to do the work. A `prompt` result
+      // can settle after the child exited or after the session failed, and a
+      // fresh non-terminal run would then claim that a process that is gone is
+      // working again. The observation stays as it was — same run id, same
+      // terminal fact — so a late acceptance is an observed command (the bridge
+      // published it) that moves no task state (S11). A task-terminal
+      // `completed` or `aborted` does not block: that session can start another
+      // run, and blocking it would make acceptance depend on history the
+      // controller cannot see.
+      if (isSessionTerminalState(current.state)) {
+        return null;
+      }
       return { runId: runIdFor(seq), state: 'accepted', evidence, terminal: false, at, seq };
     }
     case 'child_busy':
@@ -133,6 +165,21 @@ export function applyTaskEvidence(
 /** Whether no later evidence can move this state (D4). */
 export function isTerminalTaskState(state: TaskRunState): boolean {
   return TERMINAL_STATES.includes(state);
+}
+
+/**
+ * Whether the session that could produce further evidence is gone; no later task
+ * evidence may open a run.
+ *
+ * It is stricter than {@link isTerminalTaskState} on purpose. `completed` and
+ * `aborted` end a task, and a live session that reported either may start the
+ * next one; `process_exited` and `failed` end the session, so a `prompt_accepted`
+ * that arrives afterwards is a command the transport delivered late, never work
+ * beginning. Keeping the two vocabularies separate is what lets
+ * {@link applyTaskEvidence} decline one without ignoring the other.
+ */
+export function isSessionTerminalState(state: TaskRunState): boolean {
+  return SESSION_TERMINAL_STATES.includes(state);
 }
 
 /** One short human sentence for a state, used in later tool output (S11). */

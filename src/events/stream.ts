@@ -43,7 +43,13 @@ import type {
 } from './types.js';
 import { lostWithin, matchesTarget } from './wait.js';
 
-/** How many loss ranges one status keeps; older ranges are merged into the newest. */
+/**
+ * How many loss ranges one status keeps.
+ *
+ * The bound is on memory, not on truth: once the history is full the lowest sequence
+ * ranges are forgotten, `#forgottenThrough` records how far they reached, and the
+ * cumulative counters stay exact (S4, S7).
+ */
 const MAX_LOSS_RANGES = 32;
 /** A logger that does nothing: the module is silent unless a caller opts in. */
 const SILENT_LOG: EventsLog = () => {
@@ -104,7 +110,7 @@ export class SessionEventStream {
   /**
    * The highest sequence number whose loss range the bounded loss history forgot.
    *
-   * `0` until a range is shifted out, and monotone afterwards, so it names the
+   * `0` until a range is discarded, and monotone afterwards, so it names the
    * boundary between what this stream can still describe and what it only counts
    * (`docs/architecture.md` §6.1). A cursor at or after it can be served a complete
    * loss list; a cursor before it cannot, and must never be told otherwise (S4).
@@ -496,14 +502,21 @@ export class SessionEventStream {
    * either kind — beyond the protection quota a dialog sits in an ordinary slot, and
    * losing it is still a dialog nobody can answer (S6) — or when the ring had to
    * give up a protected slot (D3).
+   *
+   * The runs are sorted by sequence number before anything is recorded or reported:
+   * one eviction wave prefers unprotected slots, so a protected dialog can leave after
+   * the newer records around it, and neither the history nor a wait's `lost` list may
+   * inherit that order (S4).
    */
   #recordEviction(evictions: readonly RingEviction[]): void {
-    const ranges = evictions.flatMap((eviction) =>
-      lossRanges(eviction.events).map((range) => ({
-        ...range,
-        critical: range.critical || eviction.critical,
-      })),
-    );
+    const ranges = evictions
+      .flatMap((eviction) =>
+        lossRanges(eviction.events).map((range) => ({
+          ...range,
+          critical: range.critical || eviction.critical,
+        })),
+      )
+      .sort((left, right) => left.from - right.from);
     for (const range of ranges) {
       this.#dropped += range.count;
       if (range.critical) {
@@ -527,27 +540,86 @@ export class SessionEventStream {
     }
   }
 
-  /** Merges one dropped range into the bounded loss history. */
+  /**
+   * Records one dropped range in the sequence-ordered loss history (S7).
+   *
+   * The history is ordered by sequence number, not by arrival: {@link EventRing}
+   * evicts the oldest *unprotected* slot first (D3), so a protected dialog can outlive
+   * newer records and be dropped after them. Inserting the range at its sequence
+   * position is what lets {@link SessionEventStatus.losses} be walked forwards and
+   * {@link SessionEventStatus.lossesFrom} name the earliest sequence range instead of
+   * whichever range happened to arrive first.
+   *
+   * Only the immediate neighbours are merged, and only when they are contiguous and
+   * carry the same weight: a gap means a retained event sat between the two drops, and
+   * a span across it would report a readable event as lost (`docs/architecture.md`
+   * §6.1), while joining a critical and an ordinary range would misdescribe the
+   * dialogs inside it (S6, D3).
+   */
   #recordLoss(range: LossRange): void {
-    const last = this.#losses.at(-1);
-    if (last !== undefined && last.to + 1 === range.from && last.critical === range.critical) {
-      this.#losses.pop();
-      this.#losses.push({
-        from: last.from,
-        to: range.to,
-        count: last.count + range.count,
-        critical: range.critical,
-      });
-      return;
+    const at = this.#losses.findIndex((existing) => existing.from > range.from);
+    if (at === -1) {
+      this.#losses.push(range);
+    } else {
+      this.#losses.splice(at, 0, range);
     }
-    this.#losses.push(range);
-    if (this.#losses.length > MAX_LOSS_RANGES) {
-      // Memory stays bounded; the range that leaves is remembered only as its
-      // boundary, so no later cursor can be told the list is complete for it.
+    this.#mergeNeighbours(at === -1 ? this.#losses.length - 1 : at);
+    this.#forgetOldestRanges();
+  }
+
+  /**
+   * Joins one range with its immediate predecessor and successor where allowed.
+   *
+   * The caller has already placed the range at `index`. Both sides are consulted
+   * because joining the predecessor can make the result contiguous with the
+   * successor: three dropped events whose middle one arrives last describe one run.
+   */
+  #mergeNeighbours(index: number): void {
+    let at = index;
+    const previous = this.#losses[at - 1];
+    const current = this.#losses[at];
+    if (previous !== undefined && current !== undefined && areContiguous(previous, current)) {
+      this.#losses.splice(at - 1, 2, joinRanges(previous, current));
+      at -= 1;
+    }
+    const left = this.#losses[at];
+    const successor = this.#losses[at + 1];
+    if (left !== undefined && successor !== undefined && areContiguous(left, successor)) {
+      this.#losses.splice(at, 2, joinRanges(left, successor));
+    }
+  }
+
+  /**
+   * Drops the lowest sequence ranges while the history is over its bound.
+   *
+   * What leaves is named by its boundary rather than forgotten silently:
+   * `#forgottenThrough` latches the highest sequence it discarded and never decreases,
+   * so a cursor below it is told its loss list is incomplete instead of being offered
+   * the remaining ranges as a complete replay — the H-1 defect. `dropped` and
+   * `droppedCritical` stay exact and cumulative either way (S4, S7).
+   */
+  #forgetOldestRanges(): void {
+    while (this.#losses.length > MAX_LOSS_RANGES) {
       const forgotten = this.#losses.shift();
-      if (forgotten !== undefined) {
-        this.#forgottenThrough = forgotten.to;
+      if (forgotten === undefined) {
+        return;
       }
+      this.#forgottenThrough = Math.max(this.#forgottenThrough, forgotten.to);
+    }
+    // A range can be recorded inside a region the history already declared
+    // forgotten: the ring may evict an old protected dialog only after newer
+    // records, and a merge can first shrink the history below its bound. Keeping
+    // such a range would make `lossesFrom` report a sequence the completeness
+    // flags already call unknowable, so it is absorbed into the forgotten
+    // boundary instead. Its events stay counted in `dropped`/`droppedCritical`,
+    // and the flags remain conservative: nothing below the boundary is ever
+    // claimed to be known (S4, S7).
+    while (this.#losses[0] !== undefined && this.#losses[0].from <= this.#forgottenThrough) {
+      const absorbed = this.#losses.shift();
+      if (absorbed === undefined) {
+        return;
+      }
+      this.#forgottenThrough = Math.max(this.#forgottenThrough, absorbed.to);
     }
   }
 
@@ -691,6 +763,27 @@ export class SessionEventStream {
  */
 function isDialogEvent(event: SessionEvent): boolean {
   return event.kind === 'dialog_requested' || event.kind === 'dialog_retired';
+}
+
+/**
+ * Whether two sequence-ordered ranges describe one unbroken run of the same weight.
+ *
+ * Both conditions matter: `previous.to + 1 === next.from` means no retained event sits
+ * between them, so joining cannot claim an event that is still readable was lost, and
+ * equal `critical` keeps the joined range's severity truthful (S6, D3).
+ */
+function areContiguous(previous: LossRange, next: LossRange): boolean {
+  return previous.to + 1 === next.from && previous.critical === next.critical;
+}
+
+/** Two contiguous ranges of equal weight, as the one range they describe. */
+function joinRanges(previous: LossRange, next: LossRange): LossRange {
+  return {
+    from: previous.from,
+    to: next.to,
+    count: previous.count + next.count,
+    critical: previous.critical,
+  };
 }
 
 /**

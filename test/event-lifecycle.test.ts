@@ -22,6 +22,7 @@ import {
   applyTaskEvidence,
   describeTaskState,
   initialTaskObservation,
+  isSessionTerminalState,
   isTerminalTaskState,
 } from '../src/events/lifecycle.js';
 import {
@@ -828,5 +829,170 @@ describe('terminal lifecycle evidence', () => {
     ]);
 
     detach();
+  });
+});
+
+describe('evidence for a session that already ended', () => {
+  /**
+   * The defect these tests pin: a `prompt` command result resolving after the
+   * child exited (or after the session failed) reached the reducer and started a
+   * fresh, non-terminal run — so a process that is gone appeared to be working
+   * again. Session-terminal and task-terminal states are different facts: no
+   * evidence may open a run when the session that would produce it is gone, while
+   * a live session may still start one after a task ended.
+   */
+  it('keeps the run and the exit when a started prompt resolves after the child exited', () => {
+    const time = clock();
+    const stream = createSessionEventStream({ sessionId: SESSION_ID, now: time.now });
+    const source = new FakeSource(SESSION_ID);
+    const detach = attachSessionEvents(source, stream);
+
+    publishCommandResult(stream, commandResult());
+    source.emit(exitEvent());
+    const settled = stream.status().task;
+    expect(settled).toMatchObject({
+      runId: 'run-1',
+      state: 'process_exited',
+      terminal: true,
+    });
+
+    const before = stream.lastSeq;
+    publishCommandResult(stream, commandResult({ requestId: 'req-late', disposition: 'started' }));
+
+    // No new run, and the observation is the very same one: the previous run id
+    // and the terminal fact survive the late acceptance.
+    expect(stream.status().task).toEqual(settled);
+    expect(taskStates(stream.read({ limit: 100 }).events)).toEqual(['accepted', 'process_exited']);
+    // The command itself is still observed: only the task model declines to move.
+    const late = stream.read({ after: before, limit: 10 }).events;
+    expect(kinds(late)).toEqual(['command']);
+    expect(first(late)).toMatchObject({
+      kind: 'command',
+      command: 'prompt',
+      state: 'accepted',
+      disposition: 'started',
+      requestId: 'req-late',
+    });
+
+    detach();
+  });
+
+  it('keeps the run and the failure when a started prompt resolves after the session failed', () => {
+    const time = clock();
+    const stream = createSessionEventStream({ sessionId: SESSION_ID, now: time.now });
+    const source = new FakeSource(SESSION_ID);
+    const detach = attachSessionEvents(source, stream);
+
+    publishCommandResult(stream, commandResult());
+    source.emit(stateEvent('failed', 'busy'));
+    const settled = stream.status().task;
+    expect(settled).toMatchObject({ runId: 'run-1', state: 'failed', terminal: true });
+
+    const before = stream.lastSeq;
+    publishCommandResult(stream, commandResult({ requestId: 'req-late', disposition: 'started' }));
+
+    expect(stream.status().task).toEqual(settled);
+    expect(taskStates(stream.read({ limit: 100 }).events)).toEqual(['accepted', 'failed']);
+    const late = stream.read({ after: before, limit: 10 }).events;
+    expect(kinds(late)).toEqual(['command']);
+    expect(first(late)).toMatchObject({ state: 'accepted', disposition: 'started' });
+
+    detach();
+  });
+
+  it('does not reopen an ended session for a handled or queued acceptance either', () => {
+    for (const disposition of ['handled', 'queued'] as const) {
+      for (const ended of ['exit', 'failed'] as const) {
+        const time = clock();
+        const stream = createSessionEventStream({ sessionId: SESSION_ID, now: time.now });
+        const source = new FakeSource(SESSION_ID);
+        const detach = attachSessionEvents(source, stream);
+
+        publishCommandResult(stream, commandResult());
+        if (ended === 'exit') {
+          source.emit(exitEvent());
+        } else {
+          source.emit(stateEvent('failed', 'busy'));
+        }
+        const settled = stream.status().task;
+
+        const before = stream.lastSeq;
+        publishCommandResult(stream, commandResult({ requestId: 'req-late', disposition }));
+
+        expect(stream.status().task).toEqual(settled);
+        expect(stream.status().task.terminal).toBe(true);
+        // The arrival is recorded even though the task model ignores it (S11).
+        expect(kinds(stream.read({ after: before, limit: 10 }).events)).toEqual(['command']);
+
+        detach();
+      }
+    }
+  });
+
+  it('still opens a new run when only the task ended and the session is alive', () => {
+    for (const ended of ['completed', 'aborted'] as const) {
+      const time = clock();
+      const stream = createSessionEventStream({ sessionId: SESSION_ID, now: time.now });
+
+      // The derivation cannot reach these states (D4), so the observation arrives
+      // as a payload a caller supplied: the session is alive, only its task is over.
+      stream.publish({
+        kind: 'task',
+        runId: 'run-1',
+        state: ended,
+        evidence: null,
+        terminal: true,
+      });
+      expect(stream.status().task).toMatchObject({ state: ended, terminal: true });
+
+      publishCommandResult(stream, commandResult({ requestId: 'req-2' }));
+
+      // The block is not indiscriminate: a new run starts, named by the sequence
+      // the acceptance's own `command` event carried.
+      expect(stream.status().task).toMatchObject({
+        runId: 'run-2',
+        state: 'accepted',
+        evidence: 'prompt_accepted',
+        terminal: false,
+      });
+      expect(taskStates(stream.read({ limit: 10 }).events)).toEqual([ended, 'accepted']);
+    }
+  });
+
+  it('separates a session that ended from a task that ended', () => {
+    for (const state of ['process_exited', 'failed'] as const) {
+      expect(isSessionTerminalState(state)).toBe(true);
+    }
+    for (const state of [
+      'none',
+      'accepted',
+      'running',
+      'waiting_for_input',
+      'unknown',
+      'completed',
+      'aborted',
+    ] as const) {
+      expect(isSessionTerminalState(state)).toBe(false);
+    }
+  });
+
+  it('declines a prompt acceptance at the reducer once the session ended', () => {
+    const ended: TaskRunObservation = {
+      runId: 'run-1',
+      state: 'process_exited',
+      evidence: 'child_exit',
+      terminal: true,
+      at: AT,
+      seq: 3,
+    };
+    expect(applyTaskEvidence(ended, { evidence: 'prompt_accepted', at: AT, seq: 9 })).toBe(null);
+
+    // A live session whose task merely completed still starts a new run.
+    const done: TaskRunObservation = { ...ended, state: 'completed', evidence: null };
+    expect(applyTaskEvidence(done, { evidence: 'prompt_accepted', at: AT, seq: 9 })).toMatchObject({
+      runId: 'run-9',
+      state: 'accepted',
+      terminal: false,
+    });
   });
 });

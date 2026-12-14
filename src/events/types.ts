@@ -230,7 +230,7 @@ export interface SessionEventPage {
    * case in which the page may be read as a complete replay.
    */
   readonly truncated: boolean;
-  /** The lost ranges the caller's cursor depended on, newest last. */
+  /** The lost ranges the caller's cursor depended on, in ascending sequence order. */
   readonly lost: readonly LossRange[];
   /**
    * Whether {@link SessionEventPage.lost} lists every loss range at or after the
@@ -267,8 +267,14 @@ export interface SessionEventStatus {
    */
   readonly droppedCritical: number;
   /**
-   * The loss ranges this stream still remembers, oldest first, bounded by
-   * `MAX_LOSS_RANGES` so a long overflow cannot grow memory without bound (S7).
+   * The loss ranges this stream still remembers, ascending by sequence number and
+   * bounded by `MAX_LOSS_RANGES` so a long overflow cannot grow memory without bound
+   * (S7).
+   *
+   * The order is by sequence, not by the order the ring evicted the events: eviction
+   * prefers unprotected slots, so a protected dialog can be dropped after the newer
+   * records around it. Ranges never overlap and never span a retained event, so a
+   * caller that walks them forwards is walking the lost parts of the history.
    */
   readonly losses: readonly LossRange[];
   /**
@@ -285,8 +291,8 @@ export interface SessionEventStatus {
    */
   readonly lossesComplete: boolean;
   /**
-   * The `from` of the oldest loss range still remembered, or `null` when nothing was
-   * ever dropped.
+   * The `from` of the lowest-sequence loss range still remembered, or `null` when
+   * nothing was ever dropped.
    *
    * It is the boundary the status can still describe: ranges before it — if any were
    * forgotten, which {@link SessionEventStatus.lossesComplete} reports — are counted
@@ -349,7 +355,10 @@ export interface WaitResult {
    */
   readonly cursor: number;
   readonly status: SessionEventStatus;
-  /** Non-empty only for `cursor_lost`: what the waiter could not observe. */
+  /**
+   * Non-empty only for `cursor_lost`: what the waiter could not observe, in ascending
+   * sequence order, whatever order the stream recorded the ranges in.
+   */
   readonly lost: readonly LossRange[];
   /**
    * Whether {@link WaitResult.lost} lists every loss range at or after the cursor

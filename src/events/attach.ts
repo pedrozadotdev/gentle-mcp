@@ -108,6 +108,14 @@ export function attachSessionEvents(
  * throwing the stream's own typed error: it is a direct call whose result the
  * caller is about to report, so a lost event would be a silent lie, whereas a
  * frame that arrives while a bridge is attached has no caller to tell.
+ *
+ * A result can also settle after the session ended: a `prompt` accepted just
+ * before the child exited, or one that a failed session answers late. Publishing
+ * order is what keeps that honest — the `command` event is already retained by
+ * the time the evidence reaches `stream.trackTask`, and the reducer returns
+ * `null` for an observation the session already ended, which publishes no `task`
+ * event. So the late arrival is reported as the command it is, and the task
+ * model keeps the run that really ended.
  */
 export function publishCommandResult(stream: SessionEventStream, result: CommandResult): void {
   const event = stream.publish(normalizeCommandResult(result));

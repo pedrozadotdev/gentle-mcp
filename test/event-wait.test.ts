@@ -29,9 +29,10 @@ function dialog(dialogId: string): SessionEventPayload {
 /**
  * Drives the loss history past its bound: capacity 8 with every dialog protected,
  * alternating one dialog with one record so each eviction drops a single event and
- * every drop becomes its own range. 80 events drop 72 events as 72 ranges, of which
- * the bounded loss history remembers the newest 32, so loss metadata through seq 33
- * has been forgotten.
+ * every drop becomes its own range. Dropped sequence numbers alternate weight, so no
+ * two ranges merge: 80 events drop 72 events as 72 ranges, of which the bounded loss
+ * history keeps the 32 highest sequence ones, so loss metadata through seq 40 has been
+ * forgotten.
  */
 function overrunLossHistory(): SessionEventStream {
   const stream = new SessionEventStream({
@@ -393,6 +394,30 @@ describe('cursor loss is explicit', () => {
     expect(result.status.pendingDialogs).toEqual([]);
   });
 
+  it('reports an old wait cursor as incomplete once the forgotten region passes it', async () => {
+    const stream = overrunLossHistory();
+    for (let index = 40; index < 240; index += 1) {
+      if (!stream.read({ after: 40 }).lostComplete) {
+        break;
+      }
+      stream.publish(dialog(`dialog-${String(index)}`));
+      stream.publish(record(index));
+    }
+
+    const result = await stream.wait({
+      since: 40,
+      target: { kind: 'process_exit' },
+      timeoutMs: 0,
+    });
+
+    expect(result.outcome).toBe('cursor_lost');
+    expect(result.lostComplete).toBe(false);
+    expect(result.status.lossesComplete).toBe(false);
+    const froms = result.lost.map((range) => range.from);
+    expect(froms).toEqual([...froms].sort((left, right) => left - right));
+    expect(result.lost[0]?.from ?? 0).toBeGreaterThan(41);
+  });
+
   it('answers cursor_lost when the range a wait depended on is evicted', async () => {
     const stream = new SessionEventStream({
       sessionId: SESSION_ID,
@@ -476,6 +501,39 @@ describe('cursor loss is explicit', () => {
     expect(upToDate.outcome).toBe('timeout');
     expect(upToDate.lost).toEqual([]);
     expect(upToDate.lostComplete).toBe(true);
+  });
+
+  it('reports the ranges behind a forgotten boundary in sequence order', async () => {
+    const stream = overrunLossHistory();
+
+    // 10 sits inside the region the bounded loss history gave up on (seq 1 through 40),
+    // so the wait must not present its remaining ranges as the whole gap. 40 is that
+    // boundary's highest forgotten sequence number, which the caller has already seen.
+    for (const [since, lostComplete] of [
+      [10, false],
+      [40, true],
+    ] as const) {
+      const result = await stream.wait({
+        since,
+        target: { kind: 'process_exit' },
+        timeoutMs: 50,
+      });
+
+      expect(result.outcome).toBe('cursor_lost');
+      expect(result.cursor).toBe(since);
+      expect(result.lostComplete).toBe(lostComplete);
+      expect(result.lost.length).toBeGreaterThan(0);
+      // Ascending by construction: the wait orders `lost` itself rather than trusting
+      // the eviction order the history was recorded in (S4, S7).
+      expect(result.lost).toEqual([...result.lost].sort((left, right) => left.from - right.from));
+      for (const [index, range] of result.lost.entries()) {
+        expect(range.count).toBe(range.to - range.from + 1);
+        const previous = index === 0 ? null : (result.lost[index - 1] ?? null);
+        if (previous !== null) {
+          expect(range.from).toBeGreaterThan(previous.to);
+        }
+      }
+    }
   });
 });
 

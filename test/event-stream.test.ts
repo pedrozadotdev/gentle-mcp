@@ -47,11 +47,11 @@ function dialog(dialogId: string): SessionEventPayload {
  * Drives the loss history past its bound.
  *
  * Capacity 8 with every dialog protected: one dialog alternating with one record
- * fills the ring, and after that every publish drops exactly one event. A dropped
- * record is followed by a retained dialog, so each drop is its own range rather
- * than part of a longer run. 80 events therefore drop 72 events as 72 distinct
- * ranges, and the bounded loss history can only remember the newest
- * {@link LOSS_RANGE_LIMIT} of them.
+ * fills the ring, and after that every publish drops exactly one event. Dropped
+ * sequence numbers alternate between a critical dialog and an ordinary record, so
+ * no two neighbours share a weight and none can be merged: 80 events drop 72 events
+ * as 72 distinct single-sequence ranges, and the bounded loss history keeps only the
+ * {@link LOSS_RANGE_LIMIT} highest sequence ones — from seq 41 through seq 78.
  */
 function overrunLossHistory(): SessionEventStream {
   const stream = new SessionEventStream({
@@ -74,6 +74,27 @@ function retainedSeqs(stream: SessionEventStream): readonly number[] {
 /** Whether a range the caller is told is lost still covers a readable event (S4, S7). */
 function lostCoversRetained(lost: readonly LossRange[], retained: readonly number[]): boolean {
   return lost.some((range) => retained.some((seq) => seq >= range.from && seq <= range.to));
+}
+
+/**
+ * Pins the shape of a reported loss history (S4, S7).
+ *
+ * Three properties are asserted together because a caller replays a gap by walking
+ * the list forwards: the ranges are ordered by sequence number (independent of the
+ * order the ring evicted them), they never overlap or nest, and each range's `count`
+ * describes exactly the sequence numbers it spans, so `dropped` stays checkable.
+ */
+function expectOrderedLosses(losses: readonly LossRange[]): void {
+  expect(losses).toEqual([...losses].sort((left, right) => left.from - right.from));
+  for (const range of losses) {
+    expect(range.count).toBe(range.to - range.from + 1);
+  }
+  for (const [index, range] of losses.entries()) {
+    const previous = index === 0 ? null : (losses[index - 1] ?? null);
+    if (previous !== null) {
+      expect(range.from).toBeGreaterThan(previous.to);
+    }
+  }
 }
 
 describe('session event stream ordering', () => {
@@ -274,9 +295,140 @@ describe('loss accounting survives a bounded loss history', () => {
     expect(remembered).toBe(LOSS_RANGE_LIMIT);
 
     expect(status.lossesComplete).toBe(false);
-    // The oldest remembered range is the 41st of 72, so the first 40 are forgotten.
+    // Ranges alternate weight, so the history is 72 single-sequence ranges. The 40
+    // lowest sequence numbers are forgotten, so the remembered list begins at 41 and
+    // `lossesFrom` is the earliest range this status can still describe (S4, H-1).
+    expectOrderedLosses(status.losses);
+    expect(status.losses.map((range) => range.from)).not.toContain(40);
     expect(status.lossesFrom).toBe(status.losses[0]?.from);
-    expect(status.lossesFrom).toBe(48);
+    expect(status.lossesFrom).toBe(41);
+  });
+
+  it('keeps the forgotten boundary monotone across the whole overrun', () => {
+    const stream = new SessionEventStream({
+      sessionId: SESSION_ID,
+      capacity: 8,
+      protectedDialogs: 8,
+    });
+    const samples: { lossesFrom: number | null; lossesComplete: boolean }[] = [];
+    for (let index = 0; index < 40; index += 1) {
+      stream.publish(dialog(`dialog-${String(index)}`));
+      stream.publish(record(index));
+      const status = stream.status();
+      expectOrderedLosses(status.losses);
+      samples.push({ lossesFrom: status.lossesFrom, lossesComplete: status.lossesComplete });
+    }
+
+    const firstForgotten = samples.findIndex((sample) => !sample.lossesComplete);
+    expect(firstForgotten).toBeGreaterThanOrEqual(0);
+    // A forgotten range can never be recovered, so completeness never returns and the
+    // boundary never moves backwards into history the stream already gave up on
+    // (S4, H-1).
+    const forgotten = samples.slice(firstForgotten);
+    expect(forgotten.every((sample) => !sample.lossesComplete)).toBe(true);
+    for (let index = 1; index < forgotten.length; index += 1) {
+      const previous = forgotten[index - 1]?.lossesFrom ?? null;
+      const current = forgotten[index]?.lossesFrom ?? null;
+      expect(current).not.toBe(null);
+      if (previous !== null && current !== null) {
+        expect(current).toBeGreaterThanOrEqual(previous);
+      }
+    }
+  });
+
+  it('separates a cursor inside the forgotten region from one past it', () => {
+    const stream = overrunLossHistory();
+    const status = stream.status();
+    // The highest sequence number the bounded history forgot, given 72 single-sequence
+    // ranges and a bound of 32: the forgotten ranges are seq 1 through seq 40.
+    const forgottenThrough = 40;
+
+    const inside = stream.read({ after: 10, limit: 100 });
+    expect(inside.truncated).toBe(true);
+    expect(inside.lostComplete).toBe(false);
+    expect(inside.lost.length).toBeGreaterThan(0);
+    expectOrderedLosses(inside.lost);
+    // The list starts after the gap the page can no longer describe.
+    expect(inside.lost[0]?.from ?? 0).toBeGreaterThan(11);
+
+    const past = stream.read({ after: forgottenThrough, limit: 100 });
+    expect(past.truncated).toBe(true);
+    expect(past.lostComplete).toBe(true);
+    expectOrderedLosses(past.lost);
+    expect(past.lost).toEqual(status.losses.filter((range) => range.to > forgottenThrough));
+
+    const upToDate = stream.read({ after: stream.lastSeq, limit: 100 });
+    expect(upToDate.truncated).toBe(false);
+    expect(upToDate.lostComplete).toBe(true);
+    expect(upToDate.lost).toEqual([]);
+  });
+
+  it('merges an out-of-order protected loss with both neighbours', () => {
+    const stream = new SessionEventStream({
+      sessionId: SESSION_ID,
+      capacity: 17,
+      protectedDialogs: 17,
+    });
+
+    stream.publish(dialog('older-x')); // seq 1
+    stream.publish(record(2)); // seq 2
+    stream.publish(dialog('middle-q')); // seq 3
+    stream.publish(record(4)); // seq 4
+    for (let index = 5; index <= 17; index += 1) {
+      stream.publish(dialog(`filler-${String(index)}`));
+    }
+    stream.publish(record(18)); // seq 18
+
+    expect(stream.status().losses).toEqual([
+      { from: 1, to: 2, count: 2, critical: true },
+      { from: 4, to: 4, count: 1, critical: true },
+    ]);
+
+    stream.publish(dialog('filler-19'));
+    stream.publish(dialog('filler-20'));
+    stream.publish(record(21));
+
+    // The middle protected dialog is evicted last, so the range it leaves fills the
+    // gap between two recorded ranges instead of being appended after them (P1-1).
+    expect(stream.status().losses).toEqual([
+      { from: 1, to: 5, count: 5, critical: true },
+      { from: 18, to: 18, count: 1, critical: true },
+    ]);
+    expect(stream.status().dropped).toBe(6);
+    expect(stream.status().lossesFrom).toBe(1);
+  });
+
+  it('reports an old cursor as incomplete once the forgotten region passes it', () => {
+    const stream = overrunLossHistory();
+    // The base fixture forgets ranges through exactly seq 40, so cursor 40 is still
+    // complete there. Extend the overrun until the forgotten region covers it, which
+    // is the case the documentation has to be right about.
+    for (let index = 40; index < 240; index += 1) {
+      if (!stream.read({ after: 40 }).lostComplete) {
+        break;
+      }
+      stream.publish(dialog(`dialog-${String(index)}`));
+      stream.publish(record(index));
+    }
+
+    const status = stream.status();
+    expect(status.lossesComplete).toBe(false);
+    expectOrderedLosses(status.losses);
+
+    const page = stream.read({ after: 40, limit: 100 });
+    expect(page.lostComplete).toBe(false);
+    expect(page.truncated).toBe(true);
+    expectOrderedLosses(page.lost);
+    // The list cannot describe what was forgotten before its first entry, and it
+    // says so rather than presenting an apparently complete replay.
+    expect(page.lost[0]?.from ?? 0).toBeGreaterThan(41);
+
+    // Past the forgotten region the same read is complete and exact.
+    const boundary = status.losses[0]?.from ?? 0;
+    const complete = stream.read({ after: boundary, limit: 100 });
+    expect(complete.lostComplete).toBe(true);
+    expect(complete.lost).toEqual(status.losses.filter((range) => range.to > boundary));
+    expectOrderedLosses(complete.lost);
   });
 
   it('reports a recent cursor as complete and lists exactly the ranges it lost', () => {
@@ -320,6 +472,56 @@ describe('loss accounting survives a bounded loss history', () => {
   it('never lists a dropped range that still contains a retained event', () => {
     const stream = overrunLossHistory();
     expect(lostCoversRetained(stream.status().losses, retainedSeqs(stream))).toBe(false);
+  });
+
+  it('keeps sequence order when a protected dialog is evicted after newer records', () => {
+    const stream = new SessionEventStream({
+      sessionId: SESSION_ID,
+      capacity: 8,
+      protectedDialogs: 8,
+    });
+
+    // Eviction takes the oldest *unprotected* slot, so a protected dialog outlives the
+    // records published after it and is dropped last, once the later dialogs have spent
+    // the whole protection quota. Its range therefore arrives out of sequence order.
+    stream.publish(dialog('dialog-old'));
+    for (let index = 0; index < 20; index += 1) {
+      stream.publish(record(index));
+    }
+    for (let index = 0; index < 20; index += 1) {
+      stream.publish(dialog(`dialog-late-${String(index)}`));
+    }
+
+    const status = stream.status();
+    expect(status.lastSeq).toBe(41);
+    expect(status.retained).toBe(8);
+    // 20 records drop behind the old dialog (seq 2 through seq 21), then the dialog
+    // itself, then 12 of the 20 later dialogs (seq 22 through seq 33): 33 drops among
+    // the 41 assigned sequence numbers, which retain the tail seq 34 through seq 41.
+    expect(status.dropped).toBe(33);
+    expect(status.dropped + status.retained).toBe(status.lastSeq);
+    expectOrderedLosses(status.losses);
+    expect(status.losses).toEqual([
+      { from: 1, to: 1, count: 1, critical: true },
+      { from: 2, to: 21, count: 20, critical: false },
+      { from: 22, to: 33, count: 12, critical: true },
+    ]);
+    // The out-of-order arrival neither hides the earliest sequence range nor reorders it.
+    expect(status.losses[0]?.from).toBe(1);
+    expect(status.lossesFrom).toBe(1);
+    expect(status.lossesComplete).toBe(true);
+    // A dialog is critical wherever it was dropped; a record range stays ordinary.
+    expect(status.losses.find((range) => range.from === 1)?.critical).toBe(true);
+    expect(status.losses.find((range) => range.from === 2)?.critical).toBe(false);
+    expect(status.losses.find((range) => range.from === 22)?.critical).toBe(true);
+    expect(status.droppedCritical).toBe(13);
+
+    const page = stream.read({ after: 0, limit: 100 });
+    expect(page.lost).toEqual(status.losses);
+    expect(page.truncated).toBe(true);
+    expect(page.lostComplete).toBe(true);
+    // The replayable window is the tail: seq 34 through seq 41.
+    expect(page.events.map((event) => event.seq)).toEqual([34, 35, 36, 37, 38, 39, 40, 41]);
   });
 
   it('reports complete loss metadata when nothing was dropped', () => {

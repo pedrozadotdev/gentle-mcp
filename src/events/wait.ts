@@ -33,12 +33,18 @@ export function matchesTarget(target: WaitTarget, event: SessionEvent): boolean 
 }
 
 /**
- * The lost ranges a caller's cursor depends on.
+ * The lost ranges a caller's cursor depends on, oldest sequence first.
  *
  * `window` is the half-open range of sequence numbers the caller cannot observe
  * any more: everything after its cursor that is no longer retained. A wait can
  * only answer `cursor_lost` when this is non-empty, so a wait is never reported
  * as "nothing happened" when in fact something was dropped (S7).
+ *
+ * The order is guaranteed by this function, not by the caller: a loss history may
+ * record its ranges in eviction order (a protected dialog can leave after the newer
+ * records around it), and a caller replaying a gap has to walk `lost` forwards, so the
+ * list is sorted here even though it holds at most `MAX_LOSS_RANGES` entries
+ * (`docs/architecture.md` §6.1).
  */
 export function lostWithin(
   losses: readonly LossRange[],
@@ -48,5 +54,7 @@ export function lostWithin(
   if (lastSeq <= since) {
     return [];
   }
-  return losses.filter((loss) => loss.to > since && loss.from <= lastSeq);
+  return losses
+    .filter((loss) => loss.to > since && loss.from <= lastSeq)
+    .sort((left, right) => left.from - right.from);
 }
