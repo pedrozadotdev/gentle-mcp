@@ -1,13 +1,15 @@
 # gentle-mcp architecture
 
-> **Status: Wave 1 — transport and sessions implemented.** `src/transport/` is implemented as a
-> library module by issue #2: the managed child-process transport that owns spawning, JSONL framing,
-> request correlation, event routing, and shutdown. `src/sessions/` is implemented as a library
-> module by issue #3: the registry that mints session ids, enforces the workspace allow-list, gates
-> every spawn on the version probe, and owns per-session lifecycle. Every other runtime component
-> described here is still planned. Issue #1 delivered the design, the supported Gentle Shell
-> contract, and the package skeleton (a bare stdio MCP server plus configuration and compatibility
-> parsing).
+> **Status: Wave 2 — transport, sessions, and the Pi RPC command plane implemented.**
+> `src/transport/` is implemented as a library module by issue #2: the managed child-process
+> transport that owns spawning, JSONL framing, request correlation, event routing, and shutdown.
+> `src/sessions/` is implemented as a library module by issue #3: the registry that mints session
+> ids, enforces the workspace allow-list, gates every spawn on the version probe, and owns
+> per-session lifecycle. `src/rpc/` is implemented as a library module by issue #4: the Pi RPC
+> command client that submits `prompt`, `steer`, and `abort`, reads `get_state`, and reports
+> acceptance rather than completion. Every other runtime component described here is still planned.
+> Issue #1 delivered the design, the supported Gentle Shell contract, and the package skeleton (a
+> bare stdio MCP server plus configuration and compatibility parsing).
 >
 > Status labels used in this document:
 >
@@ -17,6 +19,9 @@
 >   not wire that module up yet.
 > - `shipped (Wave 1, #3)` — present in this repository under `src/sessions/`; the binary does not
 >   wire it up yet, and the MCP surface that drives it is #8.
+> - `shipped (Wave 2, #4)` — present in this repository under `src/rpc/` as the Pi RPC command
+>   client; the Desktop RPC half and its capability discovery are still #5, and the binary does not
+>   wire it up yet.
 > - `planned (#N)` — not implemented; the named roadmap issue delivers it.
 >
 > Related documents: [`./protocols.md`](./protocols.md) owns wire-level detail (frames,
@@ -84,9 +89,10 @@ until the release issue #13.
 ## 3. Component boundaries
 
 The module layout mirrors the roadmap waves. Wave 0 delivered exactly three source modules —
-`src/index.ts`, `src/config.ts`, `src/compat.ts` — plus the package and tooling configuration, and
-Wave 1 (#2) adds `src/transport/` as a library module. The remaining directory rows below are
-**planned and do not exist yet**; nothing may import them until the named issue lands.
+`src/index.ts`, `src/config.ts`, `src/compat.ts` — plus the package and tooling configuration;
+Wave 1 (#2) adds `src/transport/` and (#3) `src/sessions/` as library modules, and Wave 2 (#4) adds
+the Pi RPC half of `src/rpc/`. The remaining directory rows below are **planned and do not exist
+yet**; nothing may import them until the named issue lands.
 
 | Module           | Single responsibility                                                                                                                                                                                                                               | MUST NOT                                                                                                                                                          | Delivered by                                                        |
 | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
@@ -94,7 +100,7 @@ Wave 1 (#2) adds `src/transport/` as a library module. The remaining directory r
 | `src/config.ts`  | Parse and validate the environment-driven configuration: Wave 0 covers `GENTLE_SHELL_BIN`, `GENTLE_MCP_LOG_LEVEL`, and `GENTLE_MCP_WORKSPACE_ROOTS`; resource limits and the child environment allow-list arrive with the issues that consume them. | Spawn processes; read protocol or session state; default a security-relevant setting to a permissive value.                                                       | shipped (Wave 0)                                                    |
 | `src/compat.ts`  | Parse the `gentle-shell --version --json` probe (`gentle-shell.version/v1`) and produce a compatibility verdict with an actionable diagnostic.                                                                                                      | Spawn a session; interpret protocol frames; guess when the probe output is missing or unparseable.                                                                | shipped (Wave 0)                                                    |
 | `src/transport/` | Own exactly one child process: spawn, JSONL framing on stdin/stdout, stderr capture, write queue, exit and error observation.                                                                                                                       | Correlate the wire-level `id` ↔ `response` pairing and own the §4.2 process state; it MUST NOT interpret command semantics, derive task state, or answer dialogs. | `shipped (Wave 1, #2)`                                              |
-| `src/rpc/`       | Pi RPC client (outer id correlation) and Desktop RPC client (server-minted inner `requestId`, asynchronous widget replies), plus runtime capability discovery.                                                                                      | Spawn or kill children; mint session ids; answer dialogs; assume a Desktop RPC method exists.                                                                     | `planned (#4, #5)`                                                  |
+| `src/rpc/`       | Pi RPC command client (outer `id` correlation): validate `prompt`/`steer`/`abort`/`get_state`, build the documented frames, and project each answer into an acceptance result. Desktop RPC client and runtime capability discovery join it in #5.   | Spawn or kill children; mint session ids; answer dialogs; turn acceptance into completion; assume a Desktop RPC method exists.                                    | `shipped (Wave 2, #4)` Pi client; Desktop RPC `planned (#5)`        |
 | `src/sessions/`  | Session registry and workspace lifecycle: mint ids, bind workspace root + child + lifecycle token, derive the per-session state from transport evidence, tear down.                                                                                 | Decide dialog answers; infer task completion; share one child between sessions.                                                                                   | `shipped (Wave 1, #3)`                                              |
 | `src/tools/`     | One thin MCP tool per operation: zod input schema, session resolution, delegation to sessions/rpc/events, typed result.                                                                                                                             | Turn `unknown` into success; hide retries; fabricate consent or completion.                                                                                       | `planned (#8, #9)`                                                  |
 | `src/events/`    | Per-session ordered event stream with sequence numbers, bounded buffers and loss accounting, pending-dialog table, wait primitives, status snapshots.                                                                                               | Block the child stdout reader on a slow MCP client; drop a dialog silently; buffer without a bound.                                                               | `planned (#7; dialog transport #6)`                                 |
@@ -375,14 +381,14 @@ Binding rules:
 
 Tool categories (the catalogue itself belongs to #8 and #9; names and schemas are not fixed here):
 
-| Category                   | Covers                                                           | Delivered by |
-| -------------------------- | ---------------------------------------------------------------- | ------------ |
-| Session management         | create, list, inspect, terminate a managed session               | #3, #8       |
-| Task control               | prompt, steer, abort through native Pi RPC                       | #4, #8       |
-| Status and snapshots       | status reads and Desktop RPC `get_snapshot` where advertised     | #5, #8       |
-| Events and waits           | read events by cursor, wait for a condition without busy polling | #7, #8       |
-| Dialogs                    | list pending dialog requests, submit a supplied answer           | #6, #8       |
-| Inspection and supervision | agents, jobs, session/change/diff inspection where advertised    | #9           |
+| Category                   | Covers                                                           | Delivered by     |
+| -------------------------- | ---------------------------------------------------------------- | ---------------- |
+| Session management         | create, list, inspect, terminate a managed session               | #3, #8           |
+| Task control               | prompt, steer, abort through native Pi RPC                       | #4 (shipped), #8 |
+| Status and snapshots       | status reads and Desktop RPC `get_snapshot` where advertised     | #5, #8           |
+| Events and waits           | read events by cursor, wait for a condition without busy polling | #7, #8           |
+| Dialogs                    | list pending dialog requests, submit a supplied answer           | #6, #8           |
+| Inspection and supervision | agents, jobs, session/change/diff inspection where advertised    | #9               |
 
 ### 7.1 One MCP call end to end
 
@@ -451,7 +457,8 @@ The shipped transport defaults (paths relative to `src/transport/`):
 - Aborting a **wait** cancels only the observation. It does not abort the Gentle Shell task, and
   the server MUST NOT report that it did.
 - Aborting a **task** requires the native Pi RPC `abort` command (#4). Its effect is also observed
-  later; the response to `abort` is acceptance, not proof that work stopped.
+  later; the response to `abort` is acceptance, not proof that work stopped. The command plane that
+  issues it ships in `src/rpc/` (#4) and returns `accepted` for exactly that reason.
 - When a transport write is aborted or times out and the transport is unhealthy, the server may
   escalate to session termination: close stdin, wait a bounded grace period, send `SIGTERM`, wait a
   second bounded grace period, then `SIGKILL`. The child handle is then closed and its exit status

@@ -161,6 +161,11 @@ Every command may carry an optional string `id`; the matching `response` repeats
 Sources: prompt `pi-coding-agent/docs/rpc-commands.md:7-44`; steer `:46-65`; abort
 `:94-100`.
 
+Shipped by #4 in `src/rpc/`: the client builds exactly these frames with a server-minted
+outer `id`, refuses undocumented fields instead of forwarding them, and projects the answer
+into an acceptance result. Only the dispositions listed for the submitted command are
+reported, and an `abort` answer is never read as proof that work stopped (§3.3).
+
 Failure uses the same `response` family with `success: false` and an `error` string
 (`pi-coding-agent/dist/modes/rpc/rpc-types.d.ts:398-403`).
 
