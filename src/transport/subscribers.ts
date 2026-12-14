@@ -27,6 +27,24 @@
  * lifecycle facts, desyncs, and dialog requests are critical; ordinary records
  * are not.
  *
+ * ## Subscriber contract
+ *
+ * A handler runs on the event loop, so it owns a slice of the whole process:
+ *
+ * - **Do lightweight, non-blocking work** — hand the event to whatever owns the
+ *   real work and return.
+ * - **Do not perform CPU-intensive synchronous work.** It delays every later turn,
+ *   including the reader that would otherwise parse the child's next record.
+ * - **Asynchronous work is fine and is never awaited** by the transport; the
+ *   returned promise is watched only to report its rejection.
+ * - **Handle the promises you create.** The transport reports the one promise a
+ *   handler returns; anything else you start is yours.
+ * - **CPU-bound work belongs in a worker** or another isolated execution
+ *   mechanism, never in a handler.
+ *
+ * Deferral buys ordering and a clean boundary, **not** CPU isolation: this is one
+ * thread, and no scheduling primitive changes that.
+ *
  * ## Handlers
  *
  * Handlers are invoked in emit order, inline in one dispatch turn, and never

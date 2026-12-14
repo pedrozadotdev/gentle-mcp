@@ -849,6 +849,77 @@ describe('ProcessTransport subscriber isolation', () => {
     expect(response).toMatchObject({ id: 'after-event', data: { echo: 'go' } });
   });
 
+  it('keeps processing later stdout chunks while an async subscriber is unresolved', async () => {
+    const fake = new FakeChild();
+    const { transport } = createHarness({ spawn: () => asChild(fake), processGroup: false });
+
+    const started = transport.start();
+    fake.reportSpawn();
+    await started;
+
+    let resumed = false;
+    transport.subscribe(async () => {
+      // Never resolves: awaiting this would stall every later record.
+      await new Promise<void>(() => {});
+      resumed = true;
+    });
+
+    const pending = transport.request({ id: 'cross-chunk', type: 'prompt', message: 'go' });
+
+    // The unsolicited event arrives in one stdout write, the response in a later
+    // one, so the second chunk is parsed after the subscriber was invoked.
+    fake.stdout.write(`${JSON.stringify({ type: 'event', name: 'agent_start' })}\n`);
+    await settleStreams();
+    fake.stdout.write(
+      `${JSON.stringify({
+        id: 'cross-chunk',
+        type: 'response',
+        command: 'prompt',
+        success: true,
+        data: { disposition: 'started' },
+      })}\n`,
+    );
+
+    await expect(pending).resolves.toMatchObject({ id: 'cross-chunk', success: true });
+    expect(resumed).toBe(false);
+  });
+
+  it('fails closed when a dialog cannot be delivered at all', async () => {
+    const fake = new FakeChild();
+    const { transport, logs } = createHarness({
+      spawn: () => asChild(fake),
+      processGroup: false,
+      maxBufferedEvents: 1,
+    });
+
+    const started = transport.start();
+    fake.reportSpawn();
+    await started;
+
+    let captured: unknown = null;
+    const inFlight = transport.request({ id: 'dialog-wait', type: 'silent' }).catch((error) => {
+      captured = error;
+      return null;
+    });
+    // The frame is written and `busy` has been dispatched, so the queue is empty
+    // and nothing else is in flight when the dialogs arrive.
+    await settleStreams();
+
+    // Two dialogs in one stdout write with a buffer of one: neither is evictable
+    // as an ordinary record, so the transport cannot keep both and must not
+    // pretend it did.
+    fake.stdout.write(
+      `${JSON.stringify({ type: 'extension_ui_request', id: 'dialog-a', method: 'confirm', title: 'A' })}\n${JSON.stringify({ type: 'extension_ui_request', id: 'dialog-b', method: 'confirm', title: 'B' })}\n`,
+    );
+
+    await inFlight;
+    expect(captured).toMatchObject({ code: 'event_overflow', outcome: 'unknown' });
+    expect(transport.state).toBe('failed');
+    expect(logs.some((line) => line.includes('a critical transport event was discarded'))).toBe(
+      true,
+    );
+  });
+
   it('keeps a dialog when a burst of records overflows the handoff buffer', async () => {
     const { transport, events, logs } = createHarness({ maxBufferedEvents: 1 });
     await transport.start();

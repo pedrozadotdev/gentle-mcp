@@ -278,6 +278,8 @@ export class ProcessTransport {
   #shutdownPromise: Promise<ShutdownResult> | null = null;
   /** Set synchronously when shutdown is asked for, before its body runs. */
   #shutdownRequested = false;
+  /** Reported once, so an overflow cascade cannot log itself in circles. */
+  #overflowed = false;
   #startupTimer: NodeJS.Timeout | null = null;
   #exitInfo: ExitInfo | null = null;
 
@@ -348,13 +350,15 @@ export class ProcessTransport {
         this.#log('error', `a transport subscriber failed: ${describeCause(error)}`);
       },
       onDropped: (dropped) => {
-        // Never silent: a lost dialog or lifecycle fact is an error, a lost
-        // ordinary record a warning, and both are counted by the fan-out.
+        if (dropped.critical) {
+          this.#failOnCriticalOverflow(dropped.count);
+          return;
+        }
+
+        // Ordinary records stay bounded and reported, never silent.
         this.#log(
-          dropped.critical ? 'error' : 'warn',
-          dropped.critical
-            ? `dropped ${dropped.count} critical transport event(s): a buffered dialog or lifecycle fact never reached a subscriber`
-            : `dropped ${dropped.count} buffered transport event(s): no subscriber kept up with the child`,
+          'warn',
+          `dropped ${dropped.count} buffered transport event(s): no subscriber kept up with the child`,
         );
       },
     });
@@ -814,6 +818,32 @@ export class ProcessTransport {
         this.#emit({ kind: 'truncated', bytes: event.bytes });
         return;
     }
+  }
+
+  /**
+   * Fails the transport when a critical event was discarded before delivery.
+   *
+   * A dropped dialog is not a missing log line: the child is waiting for an answer
+   * that will never arrive, and every later `busy`/`idle` fact about that child is
+   * suspect. Rather than let a session wait indefinitely on a question nobody can
+   * see, the transport fails closed with `event_overflow` so the loss is
+   * actionable. The child is deliberately left alive — its stream is intact — and
+   * `shutdown()` still runs the full cascade, so this does not orphan anything.
+   */
+  #failOnCriticalOverflow(count: number): void {
+    if (this.#overflowed) {
+      return;
+    }
+    this.#overflowed = true;
+
+    const failure = new TransportError({
+      code: 'event_overflow',
+      message: `a critical transport event was discarded (${count} lost) because no subscriber kept up; a pending dialog or lifecycle fact may never arrive, so the session cannot continue`,
+    });
+    this.#log('error', failure.message);
+    this.#correlator.failAll(failure);
+    this.#queue?.close(failure);
+    this.#transition('failed');
   }
 
   /**

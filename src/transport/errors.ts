@@ -15,6 +15,16 @@
  *
  * A `cancelled` command is `unknown` because cancellation races an in-flight
  * write: the transport cannot prove the child never saw the frame.
+ *
+ * `shutting_down` and `shutdown_abandoned` split a shutdown along the same line:
+ * the first is a refusal raised before anything was written (`not-sent`), the
+ * second settles a command whose frame was already queued or written, which a
+ * session layer must never retry.
+ *
+ * `event_overflow` means delivery itself failed: the bounded subscriber queue had
+ * to discard a critical event (a dialog, a desync, a lifecycle fact), so the
+ * session's view of its child is incomplete. It is `unknown`, not a refusal — the
+ * child may be waiting for an answer nobody will send.
  */
 
 /** Every failure the transport reports, grouped by the layer that raises it. */
@@ -38,7 +48,9 @@ export type TransportErrorCode =
   | 'request_timeout'
   | 'cancelled'
   // A shutdown whose frames were already handed to the child.
-  | 'shutdown_abandoned';
+  | 'shutdown_abandoned'
+  // Delivery itself failed: a critical event was discarded before a subscriber saw it.
+  | 'event_overflow';
 
 /** Whether a command could have reached the child. */
 export type TransportErrorOutcome = 'not-sent' | 'unknown';
@@ -60,6 +72,7 @@ export const TRANSPORT_ERROR_OUTCOMES: Readonly<Record<TransportErrorCode, Trans
     request_timeout: 'unknown',
     cancelled: 'unknown',
     shutdown_abandoned: 'unknown',
+    event_overflow: 'unknown',
   };
 
 /** Construction input for {@link TransportError}. */
