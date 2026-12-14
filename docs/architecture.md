@@ -135,15 +135,16 @@ Dependency direction (binding, not a suggestion):
 - `src/tools/` may import `sessions`, `events`, and `rpc`; it MUST NOT touch `src/transport/`
   directly.
 - `src/sessions/` may import `transport`, `rpc`, `events`, and `config`.
-- `src/events/` may import `transport` only. It MUST NOT import `sessions`, `rpc`, or `tools`, and
-  it writes to a child solely through the transport handle it is given.
+- `src/events/` may import `transport`, the `rpc` type surface, and the `desktop` client's event
+  and error contract — including the `DesktopRpcError` value, because `instanceof` needs a runtime
+  binding (`desktop-sync.ts`). Those are the three planes whose observations it normalizes. It MUST
+  NOT import `sessions`, `tools`, `index`, or `config`, and it writes to a child solely through the
+  transport handle it is given. The `sessions` prohibition is load-bearing: `src/sessions/` imports
+  `src/events/` (`session.ts` exposes the per-session dialog table), so an `events → sessions` edge
+  would close a cycle.
 - `src/rpc/` may import `transport`; it MUST NOT import `sessions`.
 - `src/transport/` imports neither `rpc`, `sessions`, `tools`, nor `events`; it emits parsed frames,
   raw stderr chunks, and lifecycle signals upward.
-- `src/events/` imports the `transport` and `rpc` type surfaces plus the `desktop` client's event
-  and error contract — including the `DesktopRpcError` value, which `instanceof` requires — and it
-  MUST NOT import
-  `sessions`, `tools`, or `index`, so the stream stays usable by the session plane without a cycle.
 - `src/config.ts` and `src/compat.ts` are leaves: they import nothing from the runtime graph and are
   unit-testable without a child process.
 

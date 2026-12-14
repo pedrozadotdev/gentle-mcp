@@ -509,14 +509,11 @@ export class SessionEventStream {
    * inherit that order (S4).
    */
   #recordEviction(evictions: readonly RingEviction[]): void {
-    const ranges = evictions
-      .flatMap((eviction) =>
-        lossRanges(eviction.events).map((range) => ({
-          ...range,
-          critical: range.critical || eviction.critical,
-        })),
-      )
-      .sort((left, right) => left.from - right.from);
+    // One wave, one classification: the runs are computed over every evicted event at
+    // once, so two waves that take neighbours become one range, and each range is
+    // critical only for the dialog events it actually contains. A protected dialog
+    // taken alongside ordinary records must not lend its weight to them (S7, D3).
+    const ranges = lossRanges(evictions.flatMap((eviction) => eviction.events));
     for (const range of ranges) {
       this.#dropped += range.count;
       if (range.critical) {
@@ -578,13 +575,13 @@ export class SessionEventStream {
     let at = index;
     const previous = this.#losses[at - 1];
     const current = this.#losses[at];
-    if (previous !== undefined && current !== undefined && areContiguous(previous, current)) {
+    if (previous !== undefined && current !== undefined && canMerge(previous, current)) {
       this.#losses.splice(at - 1, 2, joinRanges(previous, current));
       at -= 1;
     }
     const left = this.#losses[at];
     const successor = this.#losses[at + 1];
-    if (left !== undefined && successor !== undefined && areContiguous(left, successor)) {
+    if (left !== undefined && successor !== undefined && canMerge(left, successor)) {
       this.#losses.splice(at, 2, joinRanges(left, successor));
     }
   }
@@ -787,7 +784,20 @@ function joinRanges(previous: LossRange, next: LossRange): LossRange {
 }
 
 /**
- * Groups dropped events into one {@link LossRange} per contiguous sequence run.
+ * Whether two neighbouring ranges may become one.
+ *
+ * Contiguity is necessary but not sufficient: ranges carry one classification, so a
+ * run of dialog losses and a run of ordinary losses must stay apart even when their
+ * sequence numbers touch. Joining them would lend the dialog's weight to records that
+ * were not dialogs (S7, D3) and make `droppedCritical` count events that were never
+ * critical.
+ */
+function canMerge(left: LossRange, right: LossRange): boolean {
+  return areContiguous(left, right) && left.critical === right.critical;
+}
+
+/**
+ * Groups dropped events into one {@link LossRange} per contiguous run of one weight.
  *
  * Eviction can take seqs 2 and 4 while seq 3 stays retained, because seq 3 is a
  * protected dialog; one `2..4` range would then report an event the caller can still
@@ -801,13 +811,16 @@ function lossRanges(events: readonly SessionEvent[]): readonly LossRange[] {
   for (const event of sorted) {
     const critical = isDialogEvent(event);
     const previous = ranges.at(-1);
-    if (previous !== undefined && previous.to + 1 === event.seq) {
+    // A run continues only while the classification holds: a dialog and the ordinary
+    // record beside it are lost together but they are not the same kind of loss, and
+    // joining them would report the record as a dialog loss (P2, S7, D3).
+    if (previous !== undefined && previous.to + 1 === event.seq && previous.critical === critical) {
       ranges.pop();
       ranges.push({
         from: previous.from,
         to: event.seq,
         count: previous.count + 1,
-        critical: previous.critical || critical,
+        critical,
       });
       continue;
     }

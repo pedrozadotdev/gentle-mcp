@@ -262,8 +262,11 @@ export interface SessionEventStatus {
   /** Every event the ring ever dropped, ordinary and critical. */
   readonly dropped: number;
   /**
-   * The subset of `dropped` whose ranges were critical: a dialog of either kind was
-   * among them, or a protected slot had to be given up (S6, D3).
+   * How many of the dropped events were dialogs of either kind (S6, D3).
+   *
+   * Ranges never merge across a differing classification, so every critical range is
+   * a dialog run and this counter never absorbs an ordinary record that merely sat
+   * next to a lost dialog.
    */
   readonly droppedCritical: number;
   /**

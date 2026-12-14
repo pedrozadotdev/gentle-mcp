@@ -18,11 +18,17 @@ interface RingSlot {
   readonly protectedSlot: boolean;
 }
 
-/** What one {@link EventRing.reserve} call removed. */
+/**
+ * What one {@link EventRing.reserve} call removed.
+ *
+ * It carries no criticality flag on purpose. Whether losing an event is critical is
+ * a fact about the event itself — a dialog of either kind is, an ordinary record is
+ * not — so the stream classifies each contiguous run from its members. A batch-level
+ * flag would make one protected dialog taken with ordinary records report the
+ * records as dialog losses too (S7, D3).
+ */
 export interface RingEviction {
   readonly events: readonly SessionEvent[];
-  /** True when at least one protected dialog event was among them (D3). */
-  readonly critical: boolean;
 }
 
 /**
@@ -120,7 +126,6 @@ export class EventRing {
   /** Removes one batch, unprotected slots first, and reports what it took. */
   #evict(count: number): RingEviction {
     const events: SessionEvent[] = [];
-    let critical = false;
     for (let index = 0; index < count; index += 1) {
       const victim = this.#pickVictim();
       if (victim < 0) {
@@ -132,11 +137,10 @@ export class EventRing {
       }
       if (slot.protectedSlot) {
         this.#protectedCount -= 1;
-        critical = true;
       }
       events.push(slot.event);
     }
-    return { events, critical };
+    return { events };
   }
 
   /** The oldest unprotected index, falling back to the oldest slot. */

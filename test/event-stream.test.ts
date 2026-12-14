@@ -363,39 +363,36 @@ describe('loss accounting survives a bounded loss history', () => {
     expect(upToDate.lost).toEqual([]);
   });
 
-  it('merges an out-of-order protected loss with both neighbours', () => {
+  it('keeps an out-of-order dialog range apart from the ordinary ranges around it', () => {
     const stream = new SessionEventStream({
       sessionId: SESSION_ID,
       capacity: 17,
       protectedDialogs: 17,
     });
 
-    stream.publish(dialog('older-x')); // seq 1
+    stream.publish(dialog('older-x')); // seq 1, protected
     stream.publish(record(2)); // seq 2
-    stream.publish(dialog('middle-q')); // seq 3
+    stream.publish(dialog('middle-q')); // seq 3, protected
     stream.publish(record(4)); // seq 4
     for (let index = 5; index <= 17; index += 1) {
-      stream.publish(dialog(`filler-${String(index)}`));
+      stream.publish(dialog(`filler-${String(index)}`)); // seq 5..17, protected
     }
     stream.publish(record(18)); // seq 18
 
-    expect(stream.status().losses).toEqual([
-      { from: 1, to: 2, count: 2, critical: true },
-      { from: 4, to: 4, count: 1, critical: true },
+    // One wave takes the two records and then the protected dialog that outlived
+    // them, so the dialog's range arrives last — out of sequence order. It is stored
+    // at its sequence position, and it is never merged with the records beside it:
+    // only the run that holds a dialog is critical (P2, S7).
+    const status = stream.status();
+    expect(status.dropped).toBe(3);
+    expect(status.droppedCritical).toBe(1);
+    expect(status.losses).toEqual([
+      { from: 1, to: 1, count: 1, critical: true },
+      { from: 2, to: 2, count: 1, critical: false },
+      { from: 4, to: 4, count: 1, critical: false },
     ]);
-
-    stream.publish(dialog('filler-19'));
-    stream.publish(dialog('filler-20'));
-    stream.publish(record(21));
-
-    // The middle protected dialog is evicted last, so the range it leaves fills the
-    // gap between two recorded ranges instead of being appended after them (P1-1).
-    expect(stream.status().losses).toEqual([
-      { from: 1, to: 5, count: 5, critical: true },
-      { from: 18, to: 18, count: 1, critical: true },
-    ]);
-    expect(stream.status().dropped).toBe(6);
-    expect(stream.status().lossesFrom).toBe(1);
+    expect(status.lossesFrom).toBe(1);
+    expect(stream.read().lost).toEqual(status.losses);
   });
 
   it('reports an old cursor as incomplete once the forgotten region passes it', () => {
@@ -700,6 +697,55 @@ describe('dialogs are never dropped for ordinary events', () => {
 });
 
 describe('closing the stream', () => {
+  it('classifies each range of a mixed eviction batch by its own members', () => {
+    const stream = new SessionEventStream({
+      sessionId: SESSION_ID,
+      capacity: 16,
+      protectedDialogs: 15,
+    });
+    for (let index = 0; index < 15; index += 1) {
+      stream.publish(dialog(`dialog-${String(index)}`));
+    }
+    stream.publish(record(0)); // seq 16
+    stream.publish(record(1)); // seq 17
+
+    // One wave takes the ordinary record at seq 16 and then the protected dialog at
+    // seq 1. The dialog is a dialog loss; the record beside it is not (S7, D3).
+    const status = stream.status();
+    expect(status.dropped).toBe(2);
+    expect(status.droppedCritical).toBe(1);
+    expect(status.losses).toEqual([
+      { from: 1, to: 1, count: 1, critical: true },
+      { from: 16, to: 16, count: 1, critical: false },
+    ]);
+    expect(status.pendingDialogs.map((pending) => pending.dialogId)).not.toContain('dialog-0');
+    expect(stream.read().lost).toEqual(status.losses);
+  });
+
+  it('keeps a retirement critical when it shares a batch with an ordinary record', () => {
+    const stream = new SessionEventStream({
+      sessionId: SESSION_ID,
+      capacity: 16,
+      protectedDialogs: 15,
+    });
+    stream.publish(dialog('dialog-a')); // seq 1, protected
+    stream.retireDialog('dialog-a'); // seq 2, unprotected
+    stream.publish(record(0)); // seq 3, unprotected
+    for (let index = 0; index < 13; index += 1) {
+      stream.publish(dialog(`filler-${String(index)}`)); // seq 4..16, protected
+    }
+    stream.publish(dialog('dialog-b')); // seq 17
+
+    // The retirement and the record leave together; only the dialog kind is critical.
+    const status = stream.status();
+    expect(status.dropped).toBe(2);
+    expect(status.droppedCritical).toBe(1);
+    expect(status.losses).toEqual([
+      { from: 2, to: 2, count: 1, critical: true },
+      { from: 3, to: 3, count: 1, critical: false },
+    ]);
+  });
+
   it('keeps history readable but refuses new events', () => {
     const stream = new SessionEventStream({ sessionId: SESSION_ID });
     stream.publish(record(1));
