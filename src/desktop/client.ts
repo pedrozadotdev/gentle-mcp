@@ -31,7 +31,6 @@ import { Subscribers } from '../transport/index.js';
 import { isSupportedMethod, parseCapabilities, type DesktopCapabilities } from './capabilities.js';
 import {
   encodeDesktopCall,
-  isDesktopWidgetRecord,
   parseDesktopEnvelope,
   readWidgetLines,
   type DesktopEventEnvelope,
@@ -128,6 +127,12 @@ interface PendingEntry {
   readonly signal: AbortSignalLike | undefined;
   onAbort: (() => void) | undefined;
   timer: NodeJS.Timeout | null;
+  /**
+   * True once the prompt frame was handed to the transport. It is the only fact
+   * that can tell a cancellation that provably never left this process
+   * (`not-sent`) from one that may already have executed (`unknown`).
+   */
+  writeStarted: boolean;
   settled: boolean;
 }
 
@@ -296,11 +301,41 @@ export class DesktopRpcClient {
     }
 
     const piId = `pi-${requestId}`;
+    const signal = options.signal;
+
+    // A cancellation that already happened never registers and never writes:
+    // a mutating method must not run after its caller was told it was cancelled.
+    // It is provably `not-sent` because this branch is the only path that
+    // returns before the frame reaches the transport.
+    if (signal !== undefined && signal.aborted) {
+      throw new DesktopRpcError({
+        code: 'cancelled',
+        message: `the caller cancelled ${method} (${requestId}) before it was written`,
+        outcome: 'not-sent',
+        requestId,
+        method,
+      });
+    }
+
     const promise = this.#register(requestId, piId, method, options);
 
+    // Registration can settle synchronously from a signal that aborted between
+    // the check above and the listener installation. If it did, the entry is
+    // already gone and this call writes nothing.
+    if (signal !== undefined && signal.aborted) {
+      return promise;
+    }
+
     // The outer frame is relayed, not correlated: its outcome never decides the
-    // domain call, but a refused write must settle the pending entry.
+    // domain call, but a refused write must settle the pending entry. The write
+    // is started synchronously below, so an abort delivered after `call()`
+    // returns always sees `writeStarted` and stays `unknown`.
     void (async () => {
+      const pending = this.#pending.get(requestId);
+      if (pending === undefined) {
+        return;
+      }
+      pending.writeStarted = true;
       try {
         await this.#transport.send({ id: piId, type: 'prompt', message: encoded.prompt });
       } catch (error) {
@@ -376,7 +411,10 @@ export class DesktopRpcClient {
         entry,
         new DesktopRpcError({
           code: 'cancelled',
-          message: 'the client closed before the desktop reply arrived',
+          outcome: entry.writeStarted ? 'unknown' : 'not-sent',
+          message: entry.writeStarted
+            ? 'the client closed after the desktop prompt was written; its outcome is unknown'
+            : 'the client closed before the desktop prompt was written',
           requestId: entry.requestId,
           method: entry.method,
         }),
@@ -504,6 +542,7 @@ export class DesktopRpcClient {
         signal: options.signal,
         onAbort: undefined,
         timer: null,
+        writeStarted: false,
         settled: false,
       };
       // Registered before the timer and the abort listener so a synchronous
@@ -530,7 +569,12 @@ export class DesktopRpcClient {
             entry,
             new DesktopRpcError({
               code: 'cancelled',
-              message: `the caller cancelled ${method} (${requestId}) before its reply arrived`,
+              // The frame may already be in the child's stdin, so a cancellation
+              // after the write can never claim the method did not run.
+              outcome: entry.writeStarted ? 'unknown' : 'not-sent',
+              message: entry.writeStarted
+                ? `the caller cancelled ${method} (${requestId}) after its prompt was written; its outcome is unknown`
+                : `the caller cancelled ${method} (${requestId}) before it was written`,
               requestId,
               method,
             }),
@@ -611,8 +655,15 @@ export class DesktopRpcClient {
   }
 
   #onRecord(record: Record<string, unknown>): void {
-    if (isDesktopWidgetRecord(record)) {
-      for (const line of readWidgetLines(record) ?? []) {
+    const widget = readWidgetLines(record);
+    if (widget !== null) {
+      if (widget.kind === 'malformed') {
+        // A structurally invalid record is a child defect, never a payload: it
+        // is reported and dropped so it cannot settle a pending call.
+        this.#diagnose('malformed_payload', widget.reason);
+        return;
+      }
+      for (const line of widget.lines) {
         this.#onWidgetLine(line);
       }
       return;

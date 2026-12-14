@@ -11,6 +11,7 @@ import {
 } from '../src/desktop/index.js';
 import {
   ProcessTransport,
+  type AbortSignalLike,
   type TransportEvent,
   type TransportOptions,
 } from '../src/transport/index.js';
@@ -117,7 +118,7 @@ async function waitFor<T>(read: () => T | undefined, label: string, timeoutMs = 
 }
 
 /** Uploads a widget line the client never asked for. */
-function rawWidget(lines: unknown[]): Record<string, unknown> {
+function rawWidget(lines: unknown): Record<string, unknown> {
   return { type: 'desktop_raw', lines };
 }
 
@@ -185,6 +186,55 @@ function createWriteFailureTransport(
       return () => {
         subscriber = undefined;
       };
+    },
+  };
+}
+
+function eventLine(seq: number, event: string, data: unknown = {}): string {
+  return JSON.stringify({ schema: DESKTOP_RPC_SCHEMA, kind: 'event', seq, event, data });
+}
+
+/**
+ * A structural `AbortSignalLike` whose `aborted` answer is scripted and whose
+ * listeners are observable, so the cancellation ordering can be driven
+ * deterministically instead of raced with a real timer.
+ */
+interface TrackedSignal {
+  readonly signal: AbortSignalLike;
+  readonly listeners: Set<() => void>;
+  readonly reads: number;
+  abort(): void;
+}
+
+function createTrackedSignal(script?: (readIndex: number) => boolean): TrackedSignal {
+  const listeners = new Set<() => void>();
+  let reads = 0;
+  let aborted = false;
+
+  const signal: AbortSignalLike = {
+    get aborted(): boolean {
+      reads += 1;
+      return script === undefined ? aborted : script(reads);
+    },
+    addEventListener(_type: 'abort', listener: () => void): void {
+      listeners.add(listener);
+    },
+    removeEventListener(_type: 'abort', listener: () => void): void {
+      listeners.delete(listener);
+    },
+  };
+
+  return {
+    signal,
+    listeners,
+    get reads(): number {
+      return reads;
+    },
+    abort(): void {
+      aborted = true;
+      for (const listener of [...listeners]) {
+        listener();
+      }
     },
   };
 }
@@ -845,5 +895,209 @@ describe('DesktopRpcClient event stream', () => {
     expect(outOfOrder).toEqual({ kind: 'out_of_order_event', expected: 10, received: 4 });
     expect(client.sequence.lastSeq).toBe(9);
     expect(client.desynced).toBe(true);
+  });
+});
+
+describe('DesktopRpcClient cancellation before the write', () => {
+  it('refuses an already-aborted signal without writing anything', async () => {
+    const { client } = await createHarness();
+    await client.probeCapabilities();
+    const controller = new AbortController();
+    controller.abort();
+
+    const refused = await outcome(client.call('list_jobs', {}, { signal: controller.signal }));
+
+    expect((refused as DesktopRpcError).code).toBe('cancelled');
+    expect((refused as DesktopRpcError).outcome).toBe('not-sent');
+    expect(client.pendingRequests).toBe(0);
+
+    // The fixture counts every desktop prompt it received: the refused call was
+    // never written, so the next one is the second prompt of the session.
+    const after = await client.call('list_jobs');
+    expect(after).toMatchObject({ method: 'list_jobs', received: 2 });
+  });
+
+  it('never writes when the signal aborts between the pre-check and the write', async () => {
+    const { client, events } = await createHarness();
+    await client.probeCapabilities();
+    const tracked = createTrackedSignal((readIndex) => readIndex >= 2);
+
+    const refused = await outcome(client.call('list_jobs', {}, { signal: tracked.signal }));
+
+    expect((refused as DesktopRpcError).code).toBe('cancelled');
+    expect((refused as DesktopRpcError).outcome).toBe('not-sent');
+    expect(client.pendingRequests).toBe(0);
+    expect(tracked.listeners.size).toBe(0);
+
+    const after = await client.call('list_jobs');
+    expect(after).toMatchObject({ method: 'list_jobs', received: 2 });
+    // Nothing was written, so no late reply and no unknown_response diagnostic.
+    expect(events.filter((event) => event.kind === 'unknown_response')).toEqual([]);
+  });
+
+  it('reports cancellation after the write as unknown, never as not-sent', async () => {
+    const { transport, client, events } = await createHarness();
+    await client.probeCapabilities();
+    await control(transport, { type: 'desktop_plan', method: 'list_jobs', delayMs: 120 });
+
+    const controller = new AbortController();
+    const call = client.call('list_jobs', {}, { signal: controller.signal });
+    controller.abort();
+
+    const cancelled = await outcome(call);
+    expect((cancelled as DesktopRpcError).code).toBe('cancelled');
+    expect((cancelled as DesktopRpcError).outcome).toBe('unknown');
+    expect(client.pendingRequests).toBe(0);
+
+    // The prompt did reach the child, so the late reply is discarded as unknown.
+    const late = await waitFor(
+      () => events.find((event) => event.kind === 'unknown_response'),
+      'the late reply diagnostic',
+    );
+    expect(late).toEqual({ kind: 'unknown_response', requestId: 'desktop-2' });
+
+    const after = await client.call('list_jobs');
+    expect(after).toMatchObject({ method: 'list_jobs', received: 3 });
+  });
+
+  it('removes the abort listener and the pending entry on both paths', async () => {
+    const { transport, client } = await createHarness();
+    await client.probeCapabilities();
+
+    // Path 1: the call settles normally.
+    const settled = createTrackedSignal();
+    await client.call('list_jobs', {}, { signal: settled.signal });
+    expect(settled.listeners.size).toBe(0);
+    expect(client.pendingRequests).toBe(0);
+
+    // Path 2: the call is cancelled in flight.
+    await control(transport, { type: 'desktop_plan', method: 'list_jobs', delayMs: 200 });
+    const cancelled = createTrackedSignal();
+    const call = client.call('list_jobs', {}, { signal: cancelled.signal });
+    expect(cancelled.listeners.size).toBe(1);
+    cancelled.abort();
+    await outcome(call);
+    expect(cancelled.listeners.size).toBe(0);
+    expect(client.pendingRequests).toBe(0);
+
+    // Path 3: the call is refused before registration.
+    const refused = createTrackedSignal(() => true);
+    const refusedOutcome = await outcome(client.call('list_jobs', {}, { signal: refused.signal }));
+    expect((refusedOutcome as DesktopRpcError).outcome).toBe('not-sent');
+    expect(refused.listeners.size).toBe(0);
+    expect(client.pendingRequests).toBe(0);
+
+    // The client still works after all three paths.
+    const after = await client.call('list_jobs');
+    expect(after).toMatchObject({ method: 'list_jobs' });
+  });
+});
+
+describe('DesktopRpcClient strict widgetLines', () => {
+  it('settles a call from a one-entry widgetLines array', async () => {
+    const { transport, client } = await createHarness();
+    await client.probeCapabilities();
+    await control(transport, { type: 'desktop_plan', method: 'list_jobs', omitWidget: true });
+
+    const call = client.call('list_jobs');
+    await control(transport, rawWidget([responseLine('desktop-2', { oneEntry: true })]));
+
+    await expect(call).resolves.toEqual({ oneEntry: true });
+  });
+
+  it('processes every entry of a multi-entry widgetLines array', async () => {
+    const { transport, client, events } = await createHarness();
+    await client.probeCapabilities();
+    await control(transport, { type: 'desktop_plan', method: 'list_jobs', omitWidget: true });
+
+    const call = client.call('list_jobs');
+    await control(
+      transport,
+      rawWidget([
+        eventLine(1, 'session_snapshot', { seqInfo: 1 }),
+        responseLine('desktop-2', { multi: true }),
+      ]),
+    );
+
+    await expect(call).resolves.toEqual({ multi: true });
+    const delivered = await waitFor(
+      () => events.find((event) => event.kind === 'event' && event.event.seq === 1),
+      'the event carried beside the response',
+    );
+    expect(delivered).toMatchObject({ kind: 'event' });
+  });
+
+  it('does not settle a call from a scalar widgetLines, even when it holds a valid reply', async () => {
+    const { transport, client, events, logs } = await createHarness();
+    await client.probeCapabilities();
+    await control(transport, { type: 'desktop_plan', method: 'list_jobs', delayMs: 80 });
+
+    const call = client.call('list_jobs');
+    await control(transport, rawWidget(responseLine('desktop-2', { forged: true })));
+
+    const result = await call;
+    expect(result).not.toMatchObject({ forged: true });
+    expect(result).toMatchObject({ method: 'list_jobs' });
+
+    const diagnostic = await waitFor(
+      () => events.find((event) => event.kind === 'malformed_payload'),
+      'the malformed_payload diagnostic',
+    );
+    expect(diagnostic).toMatchObject({ kind: 'malformed_payload' });
+    expect(logs.some((line) => line.includes('widgetLines must be an array'))).toBe(true);
+  });
+
+  it('reports a number or an object widgetLines as malformed and keeps serving calls', async () => {
+    const { transport, client, events } = await createHarness();
+    await client.probeCapabilities();
+
+    await control(transport, rawWidget(42));
+    await control(transport, rawWidget({ line: '{}' }));
+
+    await waitFor(
+      () =>
+        events.filter((event) => event.kind === 'malformed_payload').length >= 2 ? true : undefined,
+      'two malformed_payload diagnostics',
+    );
+
+    const after = await client.call('list_jobs');
+    expect(after).toMatchObject({ method: 'list_jobs' });
+  });
+
+  it('treats a record without widgetLines as an empty widget', async () => {
+    const { transport, client, events } = await createHarness();
+    await client.probeCapabilities();
+    await control(transport, { type: 'desktop_plan', method: 'list_jobs', omitWidget: true });
+
+    const call = client.call('list_jobs');
+    await control(transport, rawWidget(undefined));
+    await control(transport, rawWidget([responseLine('desktop-2', { afterEmpty: true })]));
+
+    await expect(call).resolves.toEqual({ afterEmpty: true });
+    expect(events.filter((event) => event.kind === 'malformed_payload')).toEqual([]);
+  });
+
+  it('leaves an unrelated pending call intact when a malformed record arrives', async () => {
+    const { transport, client, events } = await createHarness();
+    await client.probeCapabilities();
+    await control(transport, { type: 'desktop_plan', method: 'list_jobs', delayMs: 100 });
+
+    const call = client.call('list_jobs');
+    await control(
+      transport,
+      rawWidget(
+        '{"schema":"gentle-shell.desktop-rpc/v1","kind":"response","requestId":"desktop-2","ok":true,"data":{"forged":true}}',
+      ),
+    );
+
+    expect(client.pendingRequests).toBe(1);
+    const result = await call;
+    expect(result).toMatchObject({ method: 'list_jobs' });
+    expect(result).not.toMatchObject({ forged: true });
+    expect(client.pendingRequests).toBe(0);
+    await waitFor(
+      () => events.find((event) => event.kind === 'malformed_payload'),
+      'the malformed diagnostic',
+    );
   });
 });

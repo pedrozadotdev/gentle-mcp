@@ -309,20 +309,42 @@ export function isDesktopWidgetRecord(record: Record<string, unknown>): boolean 
   );
 }
 
+/** The `widgetLines` payload of a Desktop RPC record, or the reason it is unreadable. */
+export type DesktopWidgetLines =
+  | { readonly kind: 'lines'; readonly lines: readonly unknown[] }
+  | { readonly kind: 'malformed'; readonly reason: string };
+
+function describeWidgetValue(value: unknown): string {
+  if (value === null) {
+    return 'null';
+  }
+  return Array.isArray(value) ? 'array' : typeof value;
+}
+
 /**
- * Every raw widget line of a Desktop RPC record, or `null` when the record is not
- * one.
+ * The widget lines of a Desktop RPC record, `null` when the record is not one.
  *
- * Entries are returned verbatim, malformed ones included: discarding a bad line
- * here would hide the defect the caller must report.
+ * The protocol types `widgetLines` as `string[] | undefined`, so a missing field
+ * is a valid empty widget and every other shape is a defect. A scalar is
+ * reported as `malformed` and never wrapped into a list: silently normalizing a
+ * broken record would let one malformed frame settle a real call
+ * (`docs/protocols.md:448`). The entries of a real array are returned verbatim,
+ * malformed ones included, because discarding a bad line here would hide the
+ * defect the caller must report.
  */
-export function readWidgetLines(record: Record<string, unknown>): unknown[] | null {
+export function readWidgetLines(record: Record<string, unknown>): DesktopWidgetLines | null {
   if (!isDesktopWidgetRecord(record)) {
     return null;
   }
   const lines = record['widgetLines'];
-  if (lines === undefined || lines === null) {
-    return [];
+  if (lines === undefined) {
+    return { kind: 'lines', lines: [] };
   }
-  return Array.isArray(lines) ? lines : [lines];
+  if (!Array.isArray(lines)) {
+    return {
+      kind: 'malformed',
+      reason: `widgetLines must be an array of strings, received ${describeWidgetValue(lines)}`,
+    };
+  }
+  return { kind: 'lines', lines };
 }

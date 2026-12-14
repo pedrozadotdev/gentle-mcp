@@ -307,7 +307,10 @@ describe('widget record reading', () => {
       widgetLines: ['{"ok":true}', 42, ''],
     };
 
-    expect(readWidgetLines(record)).toEqual(['{"ok":true}', 42, '']);
+    expect(readWidgetLines(record)).toEqual({
+      kind: 'lines',
+      lines: ['{"ok":true}', 42, ''],
+    });
     expect(
       readWidgetLines({ type: 'extension_ui_request', method: 'setWidget', widgetKey: 'other' }),
     ).toBeNull();
@@ -321,6 +324,22 @@ describe('widget record reading', () => {
       widgetKey: DESKTOP_RPC_WIDGET,
     };
 
-    expect(readWidgetLines(record)).toEqual([]);
+    expect(readWidgetLines(record)).toEqual({ kind: 'lines', lines: [] });
+    expect(readWidgetLines({ ...record, widgetLines: [] })).toEqual({ kind: 'lines', lines: [] });
+  });
+
+  it('refuses a widgetLines value that is not an array instead of normalizing it', () => {
+    const base = {
+      type: 'extension_ui_request',
+      id: 'ui-9',
+      method: 'setWidget',
+      widgetKey: DESKTOP_RPC_WIDGET,
+    };
+
+    for (const widgetLines of ['{"ok":true}', 42, { line: '{}' }, null, true]) {
+      const widget = readWidgetLines({ ...base, widgetLines });
+      expect(widget?.kind).toBe('malformed');
+      expect((widget as { reason: string }).reason).toContain('widgetLines');
+    }
   });
 });
