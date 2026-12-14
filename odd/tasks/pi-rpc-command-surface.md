@@ -160,3 +160,35 @@ plane, plus the documentation that stops describing `src/rpc/` as planned.
   tree `HEAD` = the commit that holds this record, exactly the 11 files listed in L9's diff. Both
   judges receive the same target criteria, the same 2-sweep budget (>400 changed lines), and the
   same skill paths; actor output is untrusted.
+- L11 (Judgment Day, verdict `JUDGMENT: APPROVED`): two blind judges (`jd-judge-a` task
+  `mxn9myyf-2-wdcg`, `jd-judge-b` task `mxn9myyk-3-ogvl`) ran independently against the frozen tree
+  `aa9ffc8cc0c6a4bd3d1bf60178419d56144ade9f` (base `775cc48`, 11 files, 1465 changed lines, two-sweep
+  budget, identical criteria and the same injected skill path). Zero refuters, zero fix rounds.
+  Severity distribution: 0 BLOCKER, 0 CRITICAL, 5 WARNING, 5 SUGGESTION. No severe row survived, so
+  no scoped fix batch and no re-judgment round were authorized. Frozen rows and dispositions:
+  - `JD-A-001` WARNING · `odd/tasks/pi-rpc-command-surface.md:62` · D2 promises three states while the
+    client also returns `observed` + `status` (duplicate of `JD-B-004`) · canonical `D-1`.
+  - `JD-B-004` SUGGESTION · `src/rpc/commands.ts:56` · same defect as `JD-A-001` · canonical `D-1`.
+  - `JD-A-002` WARNING · `odd/tasks/pi-rpc-command-surface.md:95` · D9 lists a pre-aborted `cancelled`
+    among the rejected causes, but the transport classifies `cancelled` as `unknown` (duplicate of
+    `JD-B-003`) · canonical `D-2`.
+  - `JD-B-003` WARNING · `odd/tasks/pi-rpc-command-surface.md:93` · same defect as `JD-A-002` ·
+    canonical `D-2`.
+  - `JD-A-003` SUGGESTION · `src/rpc/commands.ts:141` · a documented `images` field gets the generic
+    "not part of the documented command" refusal, and the new protocols note says the client builds
+    "exactly these frames" · canonical `D-3`.
+  - `JD-A-004` SUGGESTION · `src/rpc/client.ts:122` · an unvalidated `timeoutMs` escapes as a raw
+    `TypeError` from the correlator instead of a typed result or `RpcError` · canonical `D-4`.
+  - `JD-A-005` SUGGESTION · `src/rpc/commands.ts:352` · a structured child `error` projects as
+    `[object Object]` · canonical `D-5`.
+  - `JD-A-006` SUGGESTION · `test/rpc-client.test.ts:102` · no test proves invalid input never reaches
+    `transport.request` · canonical `D-6`.
+  - `JD-B-001` WARNING · `src/rpc/commands.ts:277` · a bounded child `error` string is republished
+    into the caller result, which `docs/security.md:233` restricts · canonical `D-7`.
+  - `JD-B-002` WARNING · `odd/tasks/pi-rpc-command-surface.md:28` · S15's MCP-level wording is not
+    met by a library module and no shipped test claims it directly · canonical `D-8`.
+  Final verification at the frozen tree: `pnpm format:check` ok · `pnpm lint` no issues ·
+  `pnpm typecheck` ok · `pnpm test` 240/240 in 13 files · `pnpm build` ok · `git status` clean.
+- L12 (parent, after the verdict; not a Judgment Day fix round): every informational row was closed
+  as ordinary maintenance on the same feature branch, and the dispositions are recorded per canonical
+  row below. The Judgment Day transaction itself stayed frozen at `aa9ffc8` with no re-judgment.
