@@ -66,6 +66,25 @@ function requireSessionId(value: unknown): string {
   return value;
 }
 
+/**
+ * A bound must bound something.
+ *
+ * The correlator validates too, but it throws a `TypeError`; a caller of this
+ * plane gets a typed refusal instead of a raw runtime error (issue #4, D11).
+ */
+function optionalPositiveInteger(value: unknown, name: string): number | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+    throw new RpcError({
+      code: 'invalid_command_input',
+      message: `${name} must be a positive integer, received ${JSON.stringify(value)}`,
+    });
+  }
+  return value;
+}
+
 function requireTransport(value: unknown): CommandTransport {
   const transport = value as CommandTransport | undefined;
   if (transport === undefined || typeof transport.request !== 'function') {
@@ -86,7 +105,7 @@ export class PiRpcCommandClient {
   constructor(options: PiRpcCommandClientOptions) {
     this.#sessionId = requireSessionId(options.sessionId);
     this.#transport = requireTransport(options.transport);
-    this.#timeoutMs = options.timeoutMs;
+    this.#timeoutMs = optionalPositiveInteger(options.timeoutMs, 'timeoutMs');
     this.#now = options.now ?? ((): Date => new Date());
   }
 
@@ -113,6 +132,7 @@ export class PiRpcCommandClient {
   async #run(request: CommandRequest, options: CommandCallOptions): Promise<CommandResult> {
     // Minted here, never supplied: the id in the result is always the id that
     // was written, and two controllers can never collide (issue #4, S7).
+    const callTimeoutMs = optionalPositiveInteger(options.timeoutMs, 'timeoutMs');
     const requestId = randomUUID();
     const submittedAt = this.#now().toISOString();
     // Validation happens before the transport sees anything, so a refused
@@ -120,7 +140,7 @@ export class PiRpcCommandClient {
     const frame = buildCommandFrame(request, requestId);
     const pendingOptions: PendingRequestOptions = {
       ...(this.#timeoutMs === undefined ? {} : { timeoutMs: this.#timeoutMs }),
-      ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+      ...(callTimeoutMs === undefined ? {} : { timeoutMs: callTimeoutMs }),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     };
 

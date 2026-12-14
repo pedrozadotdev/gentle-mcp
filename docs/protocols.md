@@ -164,7 +164,9 @@ Sources: prompt `pi-coding-agent/docs/rpc-commands.md:7-44`; steer `:46-65`; abo
 Shipped by #4 in `src/rpc/`: the client builds exactly these frames with a server-minted
 outer `id`, refuses undocumented fields instead of forwarding them, and projects the answer
 into an acceptance result. Only the dispositions listed for the submitted command are
-reported, and an `abort` answer is never read as proof that work stopped (§3.3).
+reported, and an `abort` answer is never read as proof that work stopped (§3.3). The optional
+`images` array is documented here but not accepted by this layer yet: it is refused with a
+capability error, never forwarded or dropped silently.
 
 Failure uses the same `response` family with `success: false` and an `error` string
 (`pi-coding-agent/dist/modes/rpc/rpc-types.d.ts:398-403`).

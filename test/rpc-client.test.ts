@@ -275,6 +275,41 @@ describe('PiRpcCommandClient status', () => {
     expect(JSON.stringify(result)).not.toContain('fake-session.jsonl');
   });
 
+  it('never writes an invalid command to the transport', async () => {
+    const frames: Record<string, unknown>[] = [];
+    const seam: CommandTransport = {
+      request: (frame) => {
+        frames.push(frame);
+        return Promise.resolve({});
+      },
+    };
+    const client = new PiRpcCommandClient({ sessionId: 'session-seam', transport: seam });
+
+    for (const invalid of [
+      client.prompt({ message: '' }),
+      client.prompt({ message: 42 as unknown as string }),
+      client.steer({ message: 'go', rewrite: true } as unknown as { message: string }),
+    ]) {
+      await expect(invalid).rejects.toBeInstanceOf(RpcError);
+    }
+
+    expect(frames).toEqual([]);
+  });
+
+  it('refuses a non-positive timeout with a typed error instead of a raw TypeError', async () => {
+    const seam: CommandTransport = { request: () => Promise.resolve({}) };
+
+    expect(
+      () => new PiRpcCommandClient({ sessionId: 's', transport: seam, timeoutMs: 0 }),
+    ).toThrowError(RpcError);
+
+    const client = new PiRpcCommandClient({ sessionId: 's', transport: seam });
+    await expect(client.prompt({ message: 'hi' }, { timeoutMs: -5 })).rejects.toBeInstanceOf(
+      RpcError,
+    );
+    await expect(client.getState({ timeoutMs: 1.5 })).rejects.toBeInstanceOf(RpcError);
+  });
+
   it('refuses an empty session id instead of holding no target', () => {
     const seam: CommandTransport = { request: () => Promise.resolve({}) };
 

@@ -109,6 +109,27 @@ describe('command frame builders', () => {
     );
   });
 
+  it('names a documented-but-unsupported field as a capability limit, not an invention', () => {
+    let caught: RpcError | null = null;
+    try {
+      buildCommandFrame(
+        {
+          command: 'prompt',
+          input: { message: 'hi', images: [] } as unknown as { message: string },
+        },
+        'req-7',
+      );
+    } catch (error) {
+      caught = error as RpcError;
+    }
+
+    expect(caught).toBeInstanceOf(RpcError);
+    expect(caught?.code).toBe('invalid_command_input');
+    expect(caught?.message).toContain('images');
+    expect(caught?.message).toContain('not accepted');
+    expect(caught?.message).not.toContain('not part of the documented command');
+  });
+
   it('builds steer and abort frames with the documented shapes', () => {
     expect(buildCommandFrame({ command: 'steer', input: { message: 'go left' } }, 'req-8')).toEqual(
       {
@@ -288,6 +309,30 @@ describe('command response projection', () => {
       pendingMessageCount: 2,
     });
     expect(JSON.stringify(result)).not.toContain('secret');
+  });
+
+  it('does not republish a structured child error as an object string', () => {
+    const structured = projectCommandResponse(
+      { command: 'prompt', input: { message: 'hi' } },
+      context,
+      response({
+        command: 'prompt',
+        success: false,
+        error: { code: 'streaming', message: 'a run is in progress' },
+      }),
+    );
+    const missing = projectCommandResponse(
+      { command: 'prompt', input: { message: 'hi' } },
+      context,
+      response({ command: 'prompt', success: false }),
+    );
+
+    for (const result of [structured, missing]) {
+      expect(result.state).toBe('rejected');
+      expect(result.error?.code).toBe('command_rejected');
+      expect(result.error?.message).toBe('the child rejected the command');
+      expect(result.error?.message).not.toContain('[object Object]');
+    }
   });
 
   it('refuses a get_state answer that lacks documented fields instead of observing it', () => {

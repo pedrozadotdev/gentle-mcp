@@ -113,6 +113,18 @@ const REQUEST_KEYS: Readonly<Record<CommandName, readonly string[]>> = {
   get_state: ['command'],
 };
 
+/**
+ * Documented request fields this plane deliberately does not accept yet.
+ *
+ * They are refused with a capability message rather than the generic
+ * "undocumented" one, because telling a controller that `images` is not part of
+ * the protocol would be false (`docs/protocols.md:157`).
+ */
+const UNSUPPORTED_DOCUMENTED_KEYS: Readonly<Record<'prompt' | 'steer', readonly string[]>> = {
+  prompt: ['images'],
+  steer: [],
+};
+
 /** The input keys each message-bearing command accepts. */
 const INPUT_KEYS: Readonly<Record<'prompt' | 'steer', readonly string[]>> = {
   prompt: ['message', 'streamingBehavior'],
@@ -130,6 +142,19 @@ function refuse(message: string): never {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function refuseUnsupportedDocumented(
+  record: Readonly<Record<string, unknown>>,
+  command: 'prompt' | 'steer',
+): void {
+  for (const key of UNSUPPORTED_DOCUMENTED_KEYS[command]) {
+    if (Object.hasOwn(record, key)) {
+      refuse(
+        `the field ${JSON.stringify(key)} is documented by the Pi RPC reference but not accepted by this command plane yet`,
+      );
+    }
+  }
 }
 
 function refuseUnknownKeys(
@@ -174,6 +199,7 @@ function validateInput(request: CommandRequest): void {
   if (!isRecord(input)) {
     refuse(`${request.command} needs an input object, received ${describeValue(input)}`);
   }
+  refuseUnsupportedDocumented(input, request.command);
   refuseUnknownKeys(input, INPUT_KEYS[request.command]);
 
   // Validation runs for its effect; the frame builder reads the same values.
@@ -349,7 +375,8 @@ export function projectCommandResponse(
     return invalidResponseResult(request, context, 'the response has no boolean success field');
   }
   if (!success) {
-    return rejectedResult(request, context, String(record['error'] ?? ''));
+    const reason = record['error'];
+    return rejectedResult(request, context, typeof reason === 'string' ? reason : '');
   }
 
   if (request.command === 'get_state') {

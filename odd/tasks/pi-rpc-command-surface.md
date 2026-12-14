@@ -59,14 +59,18 @@ plane, plus the documentation that stops describing `src/rpc/` as planned.
   kills (S28, S29). `#5` adds the Desktop RPC client to the same directory.
 - **D2 — The command result has one shape, and its `state` cannot mean "done".** Every call returns
   `{ sessionId, requestId, command, state, submittedAt, settledAt, disposition?, error? }` with
-  `state` one of `accepted | rejected | unknown` (S7). `accepted` means the child answered
+  `state` one of `accepted | rejected | observed | unknown` (S7), where `observed` is reserved for a
+  `get_state` answer and means a moment was read — never that a task finished. `accepted` means the
+  child answered
   `success: true` — an accepted, queued, or handled command (S20, S21, S24). A transport timeout,
   a lost response, or a child exit after the write is `unknown`, never `accepted` and never a
   completion (S8, S25).
 - **D3 — Validation rejects, it never rewrites.** `prompt` and `steer` accept a non-empty string
   `message` and forward it byte-for-byte: no trimming, no whitespace normalization, no template
-  expansion, no rewriting of any kind (S9, S5). Everything the caller did not ask for — `images`,
-  `streamingBehavior` — is either forwarded exactly as validated or refused, never invented.
+  expansion, no rewriting of any kind (S9, S5). A documented `streamingBehavior` is forwarded
+  exactly when the caller sets it. A documented `images` array is refused with a capability message
+  rather than a protocol claim, because this plane does not accept images yet (#8 wires the MCP
+  surface that will decide whether it does).
 - **D4 — `get_state` is the only status command, and its result is a bounded projection.** S4 asks
   for the status/session commands the target Pi RPC supports; the supported floor documents
   `get_state` (S32) and nothing in this issue needs another. Its result is an observation:
@@ -92,11 +96,14 @@ plane, plus the documentation that stops describing `src/rpc/` as planned.
   reported as `rejected`, not converted into a silent `steer`.
 - **D9 — Rejection labels come from the transport's outcome table, not from a second copy of it.**
   `TransportError.outcome` already separates `not-sent` from `unknown` (`src/transport/errors.ts:59`),
-  so a refused write (`not_ready`, `shutting_down`, `queue_full`, pre-aborted `cancelled`) becomes
-  `state: 'rejected'`, and every cause that could have reached the child (`request_timeout`,
-  `process_exit`, `shutdown_abandoned`, `write_timeout`, `stdin_closed`, `protocol_desync`,
-  `record_too_large`, `event_overflow`) becomes `state: 'unknown'`. A `success: false` response is
-  `rejected` with the stable code `command_rejected` and a bounded child message; a response that
+  so a refused write (`not_ready`, `shutting_down`, `queue_full`) becomes `state: 'rejected'`, and
+  every cause that could have reached the child (`request_timeout`, `process_exit`,
+  `shutdown_abandoned`, `write_timeout`, `stdin_closed`, `protocol_desync`, `record_too_large`,
+  `event_overflow`) becomes `state: 'unknown'`. The table also classifies `cancelled` as `unknown`,
+  even for a signal that was already aborted; this plane does not re-classify a transport code, so
+  such a command is reported as ambiguous rather than as provably unsent. A `success: false`
+  response is `rejected` with the stable code `command_rejected` and a bounded child message — only
+  when that field is a string; a structured error becomes the fixed fallback text. A response that
   is not a decodable `response` record is `unknown` with `invalid_response`, never `accepted`.
 - **D10 — `abort` accepts any success payload.** The documented wire answer carries no `data`
   (S31) while the shared test double answers `disposition: "none"`; disposition is therefore
@@ -106,6 +113,13 @@ plane, plus the documentation that stops describing `src/rpc/` as planned.
   Empty, non-string, or unknown-keyed input throws `RpcError` (`invalid_command_input`), which is
   provably `not-sent`; the command result type therefore only describes commands the transport
   actually received. Message text is never trimmed or normalized on the way (S9).
+
+- **D12 — S15–S17 are verified at the library boundary, and the document says so.** "MCP can submit
+  a task to a managed Gentle Shell session and return promptly" describes the #8 tool surface, which
+  does not exist yet (the binary registers zero tools). This issue proves the rule it depends on: a
+  client bound to one session's transport returns `accepted` before any later event, the accepted
+  result is never rewritten by those events, and a steer or abort can only reach its own transport.
+  The Tasks section records that boundary instead of claiming an MCP call this tree cannot make.
 
 ## Tasks
 
@@ -192,3 +206,23 @@ plane, plus the documentation that stops describing `src/rpc/` as planned.
 - L12 (parent, after the verdict; not a Judgment Day fix round): every informational row was closed
   as ordinary maintenance on the same feature branch, and the dispositions are recorded per canonical
   row below. The Judgment Day transaction itself stayed frozen at `aa9ffc8` with no re-judgment.
+- L13 (dispositions of L11's informational rows, closed as parent maintenance after the verdict):
+  `D-1`/`JD-A-001`/`JD-B-004` — D2 now names `observed` and its `get_state` meaning. `D-2`/`JD-A-002`/
+  `JD-B-003` — D9 no longer lists `cancelled` as `not-sent` and explains why the plane does not
+  re-classify it. `D-3`/`JD-A-003` — a documented-but-unsupported `images` field now gets a capability
+  message instead of the "undocumented" one, `docs/protocols.md` says so, and D3 records it; RED was
+  `names a documented-but-unsupported field as a capability limit`, GREEN after
+  `UNSUPPORTED_DOCUMENTED_KEYS`. `D-4`/`JD-A-004` — `timeoutMs` is validated in the constructor and per
+  call as a typed `RpcError`; RED was `refuses a non-positive timeout with a typed error instead of a
+  raw TypeError` (the constructor did not throw, and a `TypeError` escaped from the correlator),
+  GREEN after `optionalPositiveInteger` in `src/rpc/client.ts`. `D-5`/`JD-A-005` — a structured child
+  `error` no longer projects as `[object Object]`; RED
+  `does not republish a structured child error as an object string`, GREEN when only a string is
+  republished. `D-6`/`JD-A-006` — `never writes an invalid command to the transport` guards D11's
+  ordering; it passed on first run because the behaviour was already correct, so it is a coverage
+  guard, not a behaviour change. `D-7`/`JD-B-001` — kept as protocol data, not a stdout copy: the
+  rejection reason is one documented `response` field, bounded to 200 characters, never routed through
+  stderr, and D9 records the string-only rule; `docs/security.md:233` forbids verbatim child
+  stdout/stderr in tool output, and redaction policy stays with #11. `D-8`/`JD-B-002` — recorded by D12.
+  Maintenance verification: `pnpm format:check` ok · `pnpm lint` no issues · `pnpm typecheck` ok ·
+  `pnpm test` 34/34 in the two rpc suites (243/243 overall) · `pnpm build` ok.
