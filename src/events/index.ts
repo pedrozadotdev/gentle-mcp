@@ -1,11 +1,18 @@
 /**
  * The events plane (issue #6 slice).
  *
- * Today it exports the headless dialog support: Pi RPC `extension_ui_request`
- * parsing, the per-session pending-dialog table, the bounded dialog event queue
- * and the controller that answers exactly once. The general per-session stream,
- * retention, task waiters and status snapshots are #7 and compose these pieces;
- * `docs/architecture.md:113` keeps the module boundary here on purpose.
+ * It exports two composable halves of the same plane:
+ *
+ * - the headless dialog support of issue #6: Pi RPC `extension_ui_request`
+ *   parsing, the per-session pending-dialog table, the bounded dialog event
+ *   queue and the controller that answers exactly once;
+ * - the per-session stream of issue #7: ordering and retention, loss accounting,
+ *   task waiters, status snapshots, and Desktop RPC sequence recovery.
+ *
+ * They compose: the stream observes dialog arrivals and retirements as events,
+ * the registry owns answering, and neither owns the other. The ring and the wait
+ * matchers stay internal, and `docs/architecture.md` §3 keeps the module
+ * boundary here on purpose.
  */
 
 export {
@@ -77,3 +84,11 @@ export {
   type DialogDeliveryOutcome,
   type DialogErrorCode,
 } from './errors.js';
+
+export * from './attach.js';
+export * from './desktop-sync.js';
+export * from './errors.js';
+export * from './lifecycle.js';
+export * from './normalize.js';
+export * from './stream.js';
+export * from './types.js';
