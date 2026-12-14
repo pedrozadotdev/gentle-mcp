@@ -218,6 +218,47 @@ export const changePathSchema = z
   )
   .describe('A `path` from gentle_get_changes, relative to its root and using / separators.');
 
+/** The config stores `gentle_get_config` may read. */
+export const CONFIG_STORES = [
+  'profiles',
+  'models',
+  'profile_fallbacks',
+  'subagents',
+  'pins',
+  'managed_assets',
+  'persona',
+  'banner',
+  'notifications',
+  'mcp',
+  'pi_settings',
+  'claude_bridge',
+] as const;
+
+/** A documented config store for `gentle_get_config`. */
+export const configStoreSchema = z
+  .enum(CONFIG_STORES)
+  .describe('The configuration store to read; only read-only stores are exposed.');
+
+/** The usage-stat window `gentle_get_usage_stats` may ask for. */
+export const usageRangeSchema = z
+  .enum(['7d', '30d', 'all'])
+  .optional()
+  .describe('The usage window to read. Omit to use the child default.');
+
+/** The usage-stat scope `gentle_get_usage_stats` may ask for. */
+export const usageScopeSchema = z
+  .enum(['project', 'all'])
+  .optional()
+  .describe('The usage scope to read. Omit to use the child default.');
+
+/** An optional subscription provider id for `gentle_get_subscription_usage`. */
+export const providerSchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .optional()
+  .describe('A non-empty provider id to read. Omit to read every provider.');
+
 /**
  * The dialog incarnation the caller read.
  *

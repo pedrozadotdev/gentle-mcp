@@ -6,6 +6,10 @@
  * polled by this server, and no empty list is invented when the child has no jobs
  * owner — that case reaches the caller as `jobs_unavailable`.
  *
+ * `cancel_job` asks the child to cancel one job and reports the post-action state
+ * the child returned; it never fabricates a cancellation the child did not
+ * confirm.
+ *
  * `output` can legitimately contain anything the job printed, including secrets.
  * It is returned because the controller asked for that job by id; this server
  * neither logs it nor adds it to any other result.
@@ -16,7 +20,7 @@ import type { ToolContext } from '../context.js';
 import { jobIdSchema, sessionIdSchema } from '../schemas.js';
 import { forwardDesktop } from './forward.js';
 
-/** Registers `gentle_list_jobs` and `gentle_get_job_output`. */
+/** Registers `gentle_list_jobs`, `gentle_get_job_output`, and `gentle_cancel_job`. */
 export function registerJobTools(server: McpServer, context: ToolContext): void {
   server.registerTool(
     'gentle_list_jobs',
@@ -45,6 +49,24 @@ export function registerJobTools(server: McpServer, context: ToolContext): void 
         'get_job_output',
         { id: jobId },
         `Read the output tail of job ${jobId}.`,
+      ),
+  );
+
+  server.registerTool(
+    'gentle_cancel_job',
+    {
+      title: 'Cancel one background job',
+      description:
+        'Ask the child to cancel one of its background jobs. The answer is the job state the child returned after the attempt, not a cancellation this server assumes; read the job again with gentle_list_jobs or gentle_get_job_output for its settled state. Desktop RPC method `cancel_job`.',
+      inputSchema: { sessionId: sessionIdSchema, jobId: jobIdSchema },
+    },
+    async ({ sessionId, jobId }) =>
+      forwardDesktop(
+        context,
+        sessionId,
+        'cancel_job',
+        { id: jobId },
+        `Requested cancellation of job ${jobId}.`,
       ),
   );
 }

@@ -1,10 +1,11 @@
 /**
- * The tool registry (issue #8, S1, S4).
+ * The tool registry (issue #8, S1, S4; issue #9, T3).
  *
  * One place registers every tool, grouped by capability, so the surface is
  * checkable at a glance: four session tools, three task tools, one status tool,
- * two event tools, four dialog tools, three subagent tools, two job tools, and
- * two change tools — the exact list the issue names, and nothing beyond it.
+ * two event tools, four dialog tools, three subagent tools, three job tools,
+ * two change tools, and six read-only inspection tools — the exact list the
+ * issue names, and nothing beyond it.
  *
  * `TOOL_NAMES` is the documented surface, not the registration order: it is what
  * `--help` renders and what the discovery test compares against, so it must be
@@ -17,6 +18,7 @@ import { registerAgentTools } from './agents.js';
 import { registerChangeTools } from './changes.js';
 import { registerDialogTools } from './dialogs.js';
 import { registerEventTools } from './events.js';
+import { registerInspectionTools } from './inspection.js';
 import { registerJobTools } from './jobs.js';
 import { registerSessionTools } from './sessions.js';
 import { registerStatusTool } from './status.js';
@@ -43,6 +45,13 @@ export const TOOL_NAMES = [
   'gentle_cancel_agent',
   'gentle_list_jobs',
   'gentle_get_job_output',
+  'gentle_cancel_job',
+  'gentle_get_config',
+  'gentle_get_permission_mode',
+  'gentle_get_review_mode',
+  'gentle_get_usage_stats',
+  'gentle_get_subscription_usage',
+  'gentle_get_profile_binding',
   'gentle_get_changes',
   'gentle_get_diff',
 ] as const;
@@ -56,5 +65,6 @@ export function registerTools(server: McpServer, context: ToolContext): void {
   registerDialogTools(server, context);
   registerAgentTools(server, context);
   registerJobTools(server, context);
+  registerInspectionTools(server, context);
   registerChangeTools(server, context);
 }
