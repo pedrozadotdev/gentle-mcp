@@ -95,6 +95,28 @@ function handle(command) {
       write({ type: 'event', name: command.name ?? 'agent_start' });
       return;
 
+    case 'burst': {
+      // Several records in one write, which is how a handoff buffer overflows
+      // for real: the reader emits them all in a single turn.
+      const count = Number(command.count ?? 3);
+      const lines = [];
+      for (let index = 0; index < count; index += 1) {
+        lines.push(JSON.stringify({ type: 'event', name: `burst-${index}` }));
+      }
+      if (command.dialog === true) {
+        lines.push(
+          JSON.stringify({
+            type: 'extension_ui_request',
+            id: command.dialogId ?? 'dialog-1',
+            method: 'confirm',
+            title: 'Proceed?',
+          }),
+        );
+      }
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+
     case 'dialog':
       write({
         type: 'extension_ui_request',

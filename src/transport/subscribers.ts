@@ -1,34 +1,136 @@
 /**
- * Ordered, failure-isolated fan-out for transport events.
+ * Bounded, ordered, failure-isolated handoff between the stdout reader and the
+ * transport's subscribers.
  *
- * The child's stdout reader must never be stopped by a subscriber
- * (`docs/architecture.md:298`: "The reader keeps draining"). A subscriber that
- * throws is therefore reported to the caller's error reporter and skipped, and
- * the next subscriber still receives the event.
+ * ## Why dispatch is deferred (S16)
  *
- * Handlers are synchronous `void` calls made inline on the stdout path: the
- * transport never awaits them, so an *asynchronous* subscriber cannot create
- * backpressure, but a handler that blocks the event loop does delay the reader.
- * Buffering, bounding and dropping belong to the event stream that holds events
- * for an MCP client (`src/events/`, #7) — this fan-out buffers nothing.
+ * The reader must never wait for a subscriber. Parsing, correlation and state
+ * transitions are the transport's job; fan-out is not. {@link Subscribers.emit}
+ * therefore only appends to a bounded queue and schedules a drain in the **check
+ * phase** (`setImmediate`), so every record already delivered by the child is
+ * parsed and correlated before any handler runs. That also means a response that
+ * arrives in the same chunk as an unsolicited event is correlated first, whatever
+ * the subscriber is doing.
  *
- * Removal during an emit is honored: a handler unsubscribed while the fan-out
- * is in progress does not run for that event.
+ * This is not CPU isolation, and it does not pretend to be: Node is
+ * single-threaded, so a handler that blocks the event loop still blocks
+ * everything. What the deferral buys is that the blocking happens *after* the
+ * bytes we already have are parsed, and never inside the stdout data handler.
+ *
+ * ## Bounds and overflow
+ *
+ * The queue is bounded. When it is full, the oldest **non-critical** entry is
+ * evicted; if every buffered entry is critical, the oldest critical entry is
+ * evicted instead. Every eviction is counted and reported through
+ * `onDropped` (and a dropped critical event is reported at error level by the
+ * transport), so a loss is never silent. Criticality is the caller's knowledge:
+ * lifecycle facts, desyncs, and dialog requests are critical; ordinary records
+ * are not.
+ *
+ * ## Handlers
+ *
+ * Handlers are invoked in emit order, inline in one dispatch turn, and never
+ * awaited. A handler may return a promise: the dispatcher attaches a rejection
+ * handler, so an asynchronous failure reaches `onError` instead of becoming an
+ * unhandled rejection, and it cannot affect other subscribers or any pending RPC
+ * request. Removal during a drain is honored.
+ *
+ * Session event history, sequence numbers, retention and MCP client retrieval are
+ * **not** here; they belong to the events layer (#7). This is a handoff buffer,
+ * not a store.
  */
 
-/** Receives one emitted event. Must not throw; throwing is isolated anyway. */
-export type Subscriber<T> = (event: T) => void;
+/**
+ * Receives one dispatched event.
+ *
+ * The return value is ignored, so any expression-bodied handler works — including
+ * `array.push(event)`, which returns a number. A returned promise is watched for
+ * rejection; a returned value is not awaited.
+ */
+export type Subscriber<T> = (event: T) => unknown;
 
-/** Records a subscriber failure. */
+/** Records a subscriber failure, synchronous or asynchronous. */
 export type SubscriberErrorReporter = (error: unknown) => void;
 
-/** A fan-out list of subscribers, in subscription order. */
+/** Records that buffered events were discarded instead of delivered. */
+export type SubscriberDropReporter = (dropped: {
+  readonly count: number;
+  readonly critical: boolean;
+}) => void;
+
+/** How many events may wait for dispatch by default. */
+export const DEFAULT_MAX_BUFFERED_EVENTS = 1024;
+
+/** Construction options for {@link Subscribers}. */
+export interface SubscribersOptions {
+  readonly maxBufferedEvents?: number;
+  readonly onError?: SubscriberErrorReporter;
+  readonly onDropped?: SubscriberDropReporter;
+}
+
+/** Per-event options for {@link Subscribers.emit}. */
+export interface EmitOptions {
+  /**
+   * Marks the event as one that must not be evicted while a non-critical event
+   * is still buffered (a dialog, a desync, a lifecycle fact).
+   */
+  readonly critical?: boolean;
+}
+
+interface BufferedEvent<T> {
+  readonly event: T;
+  readonly critical: boolean;
+}
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as { then?: unknown }).then === 'function'
+  );
+}
+
+/** A bounded fan-out that parses first and delivers after. */
 export class Subscribers<T> {
   readonly #handlers = new Set<Subscriber<T>>();
+  readonly #maxBufferedEvents: number;
+  readonly #onError: SubscriberErrorReporter | undefined;
+  readonly #onDropped: SubscriberDropReporter | undefined;
+  readonly #queue: BufferedEvent<T>[] = [];
+  #scheduled: NodeJS.Immediate | null = null;
+  #dropped = 0;
+  #droppedCritical = 0;
+
+  constructor(options: SubscribersOptions = {}) {
+    const max = options.maxBufferedEvents ?? DEFAULT_MAX_BUFFERED_EVENTS;
+    if (!Number.isSafeInteger(max) || max < 1) {
+      throw new TypeError(
+        `maxBufferedEvents must be a positive integer, received ${JSON.stringify(max)}`,
+      );
+    }
+    this.#maxBufferedEvents = max;
+    this.#onError = options.onError;
+    this.#onDropped = options.onDropped;
+  }
 
   /** Number of active subscribers. */
   get size(): number {
     return this.#handlers.size;
+  }
+
+  /** Events waiting for the next dispatch turn. */
+  get pending(): number {
+    return this.#queue.length;
+  }
+
+  /** Events discarded because the queue was full. */
+  get dropped(): number {
+    return this.#dropped + this.#droppedCritical;
+  }
+
+  /** Discarded events that were marked critical (a dropped dialog is serious). */
+  get droppedCritical(): number {
+    return this.#droppedCritical;
   }
 
   /**
@@ -45,23 +147,94 @@ export class Subscribers<T> {
   }
 
   /**
-   * Delivers `event` to every subscriber that is still subscribed.
+   * Queues `event` for the next dispatch turn and returns immediately.
    *
-   * Never throws: a subscriber failure goes to `onError` when given, and is
-   * otherwise dropped, because this runs on the stdout path where an escaping
-   * exception would end the process.
+   * Never throws, never invokes a handler, and never waits: the stdout reader
+   * calls this and moves on to the next record.
    */
-  emit(event: T, onError?: SubscriberErrorReporter): void {
-    for (const handler of [...this.#handlers]) {
-      if (!this.#handlers.has(handler)) {
-        continue;
+  emit(event: T, options: EmitOptions = {}): void {
+    const critical = options.critical === true;
+
+    if (this.#queue.length >= this.#maxBufferedEvents) {
+      this.#evict();
+    }
+
+    this.#queue.push({ event, critical });
+    this.#schedule();
+  }
+
+  /**
+   * Drains the queue now instead of waiting for the check phase.
+   *
+   * Exists for deterministic teardown and tests. It awaits nothing: async
+   * handler results stay unattached to the caller, exactly as in a normal turn.
+   */
+  async flush(): Promise<void> {
+    if (this.#scheduled !== null) {
+      clearImmediate(this.#scheduled);
+      this.#scheduled = null;
+    }
+    this.#drain();
+    // One turn, so an async handler reaches its first await before the caller
+    // asserts.
+    await new Promise<void>((resolve) => {
+      setImmediate(resolve);
+    });
+    this.#drain();
+  }
+
+  #schedule(): void {
+    if (this.#scheduled !== null) {
+      return;
+    }
+    this.#scheduled = setImmediate(() => {
+      this.#scheduled = null;
+      this.#drain();
+    });
+  }
+
+  #drain(): void {
+    for (;;) {
+      const next = this.#queue.shift();
+      if (next === undefined) {
+        return;
       }
 
-      try {
-        handler(event);
-      } catch (error) {
-        onError?.(error);
+      for (const handler of [...this.#handlers]) {
+        if (!this.#handlers.has(handler)) {
+          // Unsubscribed by an earlier handler in this same turn.
+          continue;
+        }
+
+        try {
+          const result = handler(next.event);
+          if (isPromiseLike(result)) {
+            void Promise.resolve(result).then(undefined, (error: unknown) => {
+              this.#onError?.(error);
+            });
+          }
+        } catch (error) {
+          this.#onError?.(error);
+        }
       }
     }
+  }
+
+  /** Evicts the oldest non-critical entry, or the oldest entry if all are critical. */
+  #evict(): void {
+    const evictable = this.#queue.findIndex((entry) => !entry.critical);
+    const index = evictable === -1 ? 0 : evictable;
+    const removed = this.#queue.splice(index, 1)[0];
+    if (removed === undefined) {
+      return;
+    }
+
+    if (removed.critical) {
+      this.#droppedCritical += 1;
+    } else {
+      this.#dropped += 1;
+    }
+
+    this.#onDropped?.({ count: 1, critical: removed.critical });
   }
 }

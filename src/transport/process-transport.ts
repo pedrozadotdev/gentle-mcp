@@ -152,6 +152,12 @@ export interface TransportOptions {
   /** Forwarded to {@link StderrTail} when defined (`docs/security.md:246`). */
   readonly stderrTailBytes?: number;
   /**
+   * How many transport events may wait for a subscriber before the oldest
+   * non-critical one is dropped (and reported). Session history and retention are
+   * the events layer's job (#7); this is only the handoff buffer.
+   */
+  readonly maxBufferedEvents?: number;
+  /**
    * Signal the child's process group instead of the direct handle.
    *
    * Defaults to POSIX only: a negative pid does not exist on Windows.
@@ -187,6 +193,25 @@ const defaultSpawn: SpawnFunction = (executable, args, options) =>
   });
 
 /** Rejects a number that cannot bound anything, quoting it like the sibling modules. */
+/**
+ * Lifecycle facts, desyncs and dialog requests are never evicted while an
+ * ordinary record can be; losing one of them silently would hide a question the
+ * controller still has to answer.
+ */
+function isCriticalEvent(event: TransportEvent): boolean {
+  switch (event.kind) {
+    case 'state':
+    case 'desync':
+    case 'exit':
+      return true;
+    case 'record':
+      return event.record['type'] === 'extension_ui_request';
+    case 'stderr':
+    case 'truncated':
+      return false;
+  }
+}
+
 function requirePositiveInteger(value: number, name: string): number {
   if (!Number.isSafeInteger(value) || value < 1) {
     throw new TypeError(`${name} must be a positive integer, received ${JSON.stringify(value)}`);
@@ -239,7 +264,7 @@ export class ProcessTransport {
   readonly #correlator: RequestCorrelator;
   readonly #reader: JsonlReader;
   readonly #stderr: StderrTail;
-  readonly #subscribers = new Subscribers<TransportEvent>();
+  readonly #subscribers: Subscribers<TransportEvent>;
   /** Signals sent over the transport's whole lifetime, in order. */
   readonly #signals: NodeJS.Signals[] = [];
   /** Callbacks waiting for an exit observation, used by shutdown only. */
@@ -299,6 +324,10 @@ export class ProcessTransport {
     );
     const maxRecordBytes = optionalPositiveInteger(options.maxRecordBytes, 'maxRecordBytes');
     const stderrTailBytes = optionalPositiveInteger(options.stderrTailBytes, 'stderrTailBytes');
+    const maxBufferedEvents = optionalPositiveInteger(
+      options.maxBufferedEvents,
+      'maxBufferedEvents',
+    );
 
     // Conditional spreads keep an absent option absent, so the collaborator's own
     // documented default applies instead of a second copy of it living here.
@@ -311,6 +340,24 @@ export class ProcessTransport {
     this.#stderr = new StderrTail(
       stderrTailBytes === undefined ? {} : { maxBytes: stderrTailBytes },
     );
+
+    // Built last, because its reporters log through `#log`.
+    this.#subscribers = new Subscribers<TransportEvent>({
+      ...(maxBufferedEvents === undefined ? {} : { maxBufferedEvents }),
+      onError: (error) => {
+        this.#log('error', `a transport subscriber failed: ${describeCause(error)}`);
+      },
+      onDropped: (dropped) => {
+        // Never silent: a lost dialog or lifecycle fact is an error, a lost
+        // ordinary record a warning, and both are counted by the fan-out.
+        this.#log(
+          dropped.critical ? 'error' : 'warn',
+          dropped.critical
+            ? `dropped ${dropped.count} critical transport event(s): a buffered dialog or lifecycle fact never reached a subscriber`
+            : `dropped ${dropped.count} buffered transport event(s): no subscriber kept up with the child`,
+        );
+      },
+    });
   }
 
   /** Where the child is right now (`docs/architecture.md:153`). */
@@ -866,11 +913,9 @@ export class ProcessTransport {
   }
 
   #emit(event: TransportEvent): void {
-    this.#subscribers.emit(event, (error) => {
-      // `docs/architecture.md:298`: the reader keeps draining, so a throwing
-      // subscriber is reported here and skipped by the fan-out.
-      this.#log('error', `a transport subscriber threw: ${describeCause(error)}`);
-    });
+    // Queued, not invoked: parsing and correlation for this chunk are already
+    // done, and the dispatch turn belongs to the check phase (S16).
+    this.#subscribers.emit(event, { critical: isCriticalEvent(event) });
   }
 
   #refusal(): TransportError | null {

@@ -237,6 +237,8 @@ describe('ProcessTransport command exchange', () => {
 
     expect(transport.state).toBe('idle');
     expect(transport.pendingRequests).toBe(0);
+    // State events reach subscribers on the dispatch turn, a macrotask later.
+    await settleStreams();
     expect(states(events)).toEqual(['ready', 'busy', 'idle']);
     expect(events).toContainEqual({ kind: 'state', state: 'busy', previous: 'ready' });
     expect(events).toContainEqual({ kind: 'state', state: 'idle', previous: 'busy' });
@@ -390,7 +392,8 @@ describe('ProcessTransport record routing', () => {
 
     expect(response).toMatchObject({ id: 'after-throw', success: true, data: { echo: 'ok' } });
     expect(transport.state).toBe('idle');
-    expect(logs.some((line) => line.startsWith('error: a transport subscriber threw'))).toBe(true);
+    await settleStreams();
+    expect(logs.some((line) => line.startsWith('error: a transport subscriber failed'))).toBe(true);
   });
 });
 
@@ -415,6 +418,7 @@ describe('ProcessTransport protocol failures', () => {
     expect(transport.exitInfo).toMatchObject({ code: 9, signal: null });
     expect(transport.pendingRequests).toBe(0);
 
+    await settleStreams();
     const exitEvents = events.filter((event) => event.kind === 'exit');
     expect(exitEvents).toHaveLength(1);
     expect(exitEvents[0]).toMatchObject({
@@ -465,6 +469,7 @@ describe('ProcessTransport protocol failures', () => {
 
     await failure;
 
+    await settleStreams();
     expect(events.filter((event) => event.kind === 'desync')).toEqual([
       { kind: 'desync', cause: 'record_too_large', detail: expect.any(String), raw: null },
     ]);
@@ -609,6 +614,7 @@ describe('ProcessTransport shutdown', () => {
     });
     expect(transport.state).toBe('stopped');
     expect(transport.pendingRequests).toBe(0);
+    await settleStreams();
     expect(states(events).at(-1)).toBe('stopped');
     expect(events.filter((event) => event.kind === 'exit')).toHaveLength(1);
     await expect(transport.shutdown()).resolves.toEqual(result);
@@ -793,6 +799,74 @@ describe('ProcessTransport shutdown', () => {
     expect(childKill.mock.calls.map(([signal]) => signal)).toEqual(['SIGTERM', 'SIGKILL']);
     expect(result).toEqual({ exit: null, signals: [], state: 'failed' });
     expect(transport.state).toBe('failed');
+  });
+});
+
+describe('ProcessTransport subscriber isolation', () => {
+  it('correlates a response that shares a chunk with an event while a subscriber blocks', async () => {
+    const { transport, events } = createHarness();
+    await transport.start();
+
+    const delivered: string[] = [];
+    transport.subscribe((event) => {
+      if (event.kind !== 'record') {
+        return;
+      }
+      // A synchronous handler that blocks the dispatch turn. Parsing and
+      // correlation of the chunk it came from are already finished by then.
+      const until = Date.now() + 40;
+      while (Date.now() < until) {
+        // deliberately busy
+      }
+      delivered.push(String(event.record['name'] ?? ''));
+    });
+
+    // The fixture writes the event and its response in a single write, so both
+    // records are parsed in one turn.
+    const response = await transport.request({
+      id: 'coalesced-1',
+      type: 'prompt',
+      message: 'go',
+      coalesce: true,
+    });
+
+    expect(response).toMatchObject({ id: 'coalesced-1', success: true });
+    await waitForRecord(events, (record) => record['name'] === 'agent_start');
+    expect(delivered).toContain('agent_start');
+  });
+
+  it('correlates a response that arrives after an unsolicited event', async () => {
+    const { transport } = createHarness();
+    await transport.start();
+
+    await transport.send({ type: 'event', name: 'agent_start' });
+    const response = await transport.request({
+      id: 'after-event',
+      type: 'prompt',
+      message: 'go',
+    });
+
+    expect(response).toMatchObject({ id: 'after-event', data: { echo: 'go' } });
+  });
+
+  it('keeps a dialog when a burst of records overflows the handoff buffer', async () => {
+    const { transport, events, logs } = createHarness({ maxBufferedEvents: 1 });
+    await transport.start();
+
+    // Four ordinary events and a dialog arrive in one write. With a buffer of
+    // one, every ordinary record is evictable and the dialog is not.
+    await transport.send({ type: 'burst', count: 4, dialog: true, dialogId: 'dialog-1' });
+
+    const dialog = await waitForRecord(
+      events,
+      (record) => record['type'] === 'extension_ui_request',
+    );
+    expect(dialog['id']).toBe('dialog-1');
+    expect(
+      records(events).some((record) => String(record['name'] ?? '').startsWith('burst-')),
+    ).toBe(false);
+    // Overflow is reported, never silent.
+    expect(logs.some((line) => line.startsWith('warn:') && line.includes('dropped'))).toBe(true);
   });
 });
 
