@@ -210,3 +210,10 @@ owns it. Code and tests only for the transport plane, plus the documentation tha
   transaction: a single transaction cannot hold the whole wave. Splitting them into their own
   chained candidates (`d1acb95`, `7a4f161`, `05e67da`+`469b9ce`, `6e968e6`) is the follow-up, and
   each needs its own review budget.
+- L19 (delivery, user-authorized): the user authorized publishing, so L17's "nothing is pushed, no
+  pull request is opened" no longer holds. Branch `issue-2` was pushed and
+  [#16](https://github.com/pedrozadotdev/gentle-mcp/pull/16) opened against `main` (21 files,
+  +4293/−72, `Closes #2`, `Refs #14`). CI passed on Node 22 (28 s) and Node 24 (36 s). The pull
+  request body states the review limitation openly instead of implying full native coverage: the
+  approved transaction is `6e968e64..7ddd407`. Merge, and therefore the automatic close of #2, stay
+  the user's decision.
