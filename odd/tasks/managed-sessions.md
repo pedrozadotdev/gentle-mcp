@@ -157,4 +157,15 @@ planned.
   includes the 21 workspace, 9 probe, and 17 session tests added here.
 - L13 (decision, parent): `docs/protocols.md` needed no change and T5 dropped it: it owns wire-level
   detail, and `grep -F 'planned (#3'` over `README.md` and `docs/` is empty after T5.
+- L14 (verification, independent): `gentle-ai-verify` on `d3049b7..3361597` passed invariants 2, 3
+  and 5 and named three coverage gaps, all fixed in `cd71ddc`: the `..` test used `join()`, which
+  normalizes the traversal away, so a literal `${root}/../outside` is now exercised; no manager test
+  proved that an *unknown* verdict blocks the spawn, so the real probe fixture now feeds one through
+  the manager; and no test raced two concurrent creations for two workspaces against one free slot.
+  The same review found the README and §11.3 describing the probe as unconditional, so both now name
+  the `probe` seam and the absence of a bypass flag. Suite: 204 passed / 11 files.
+- L15 (verification caveat, honest): the verifier reported that its command runs were rooted at the
+  primary worktree rather than its scratch copy, so its `format:check`/`lint`/`typecheck`/`test`
+  numbers are the same evidence recorded in L12 plus the follow-up re-run in `cd71ddc`, not a second
+  independent execution. Nothing contradicts them, and no claim rests on the isolation.
 
