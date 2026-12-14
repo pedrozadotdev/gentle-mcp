@@ -109,10 +109,10 @@ plane, plus the documentation that stops describing `src/rpc/` as planned.
 
 ## Tasks
 
-- T1 `odd/tasks/pi-rpc-command-surface.md` + Engram mirror + todo list — S1–S33 — parent — commit (this file)
-- T2 `src/rpc/errors.ts`, `src/rpc/commands.ts` + `test/rpc-commands.test.ts` — S1–S5, S9, S18–S21, S30, S31, S33 — parent, test-first — commit
-- T3 `src/rpc/client.ts`, `test/fixtures/fake-rpc-child.mjs` + `test/rpc-client.test.ts` — S1–S8, S11–S17, S22–S29, S32 — parent, test-first — commits
-- T4 `src/rpc/index.ts`, `README.md`, `docs/architecture.md`, `docs/protocols.md` status rows — S10, S29 — parent — commit
+- T1 `odd/tasks/pi-rpc-command-surface.md` + Engram mirror + todo list — S1–S33 — parent — commit 3c67c12
+- T2 `src/rpc/errors.ts`, `src/rpc/commands.ts` + `test/rpc-commands.test.ts` — S1–S5, S9, S18–S21, S30, S31, S33 — parent, test-first — commit 9583fa1
+- T3 `src/rpc/client.ts`, `test/fixtures/fake-rpc-child.mjs` + `test/rpc-client.test.ts` — S1–S8, S11–S17, S22–S29, S32 — parent, test-first — commit 86a3abb
+- T4 `src/rpc/index.ts`, `README.md`, `docs/architecture.md`, `docs/protocols.md` status rows — S10, S29 — parent — commits f05a2c1 + 5d4fad8
 - T5 verification (format, lint, typecheck, test, build) — all — parent — evidence in Log
 - T6 Judgment Day adversarial review: 2 blind judges, at most 2 scoped fix rounds — S6, S8, S17 — parent + `jd-fix-agent` — ledger in Log
 
@@ -140,3 +140,23 @@ plane, plus the documentation that stops describing `src/rpc/` as planned.
   transport's outcome table, `abort` tolerates an absent or extra `data` payload, and local input
   refusals stay typed and provably `not-sent`.
 - L6 (baseline): `pnpm test` 210/210 in 11 files at `3c67c12`, before any `src/rpc/` file exists.
+- L7 (evidence, parent): RED then GREEN per slice. T2: `test/rpc-commands.test.ts` failed to import
+  the missing module, then 15/15 passed. T3: `test/rpc-client.test.ts` failed to import
+  `src/rpc/client.js`, then 14/14 passed. A later rule — only the dispositions a command documents
+  are reported — was added test-first: RED `reports only the dispositions the submitted command
+  documents` (an `abort` answer exposed `disposition: "started"`), GREEN after a per-command table in
+  `src/rpc/commands.ts`.
+- L8 (verification, parent, all green at `5d4fad8`): `pnpm format:check` "All matched files use
+  Prettier code style" · `pnpm lint` "No issues found" · `pnpm typecheck` (src + tests) ok ·
+  `pnpm test` 240/240 in 13 files (baseline was 210/210 in 11 files at `3c67c12`; the shared fixture
+  change kept every pre-existing transport and session suite green) · `pnpm build` emits
+  `dist/rpc/*.js`. Invariants checked by grep: `src/rpc/` imports no `sessions` module
+  (`docs/architecture.md:109`), and no `src/rpc/` file calls `spawn`, `kill`, `start`, or `shutdown`.
+- L9 (commit slice on `issue-4`): 3c67c12 docs(odd) plan · 9583fa1 feat(rpc) vocabulary + tests ·
+  86a3abb feat(rpc) client + fixture + tests · f05a2c1 fix(rpc) per-command dispositions ·
+  5d4fad8 docs shipped command plane. Feature branch diff vs `775cc48`: 11 files, 1426 added,
+  39 removed.
+- L10 (Judgment Day scope, bound by parent before judges launched): base `775cc48`, initial review
+  tree `HEAD` = the commit that holds this record, exactly the 11 files listed in L9's diff. Both
+  judges receive the same target criteria, the same 2-sweep budget (>400 changed lines), and the
+  same skill paths; actor output is untrusted.
