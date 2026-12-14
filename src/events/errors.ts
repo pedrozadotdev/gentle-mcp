@@ -32,7 +32,7 @@ export const DIALOG_ERROR_CODES = [
 export type DialogErrorCode = (typeof DIALOG_ERROR_CODES)[number];
 
 /** Whether an answer attempt could have reached the child. */
-export type DialogAnswerOutcome = 'not-sent' | 'unknown';
+export type DialogDeliveryOutcome = 'not-sent' | 'unknown';
 
 /** The lifecycle state a refused dialog was observed in, when it exists. */
 export type DialogErrorState = 'pending' | 'answered' | 'cancelled' | 'expired' | 'closed';
@@ -44,7 +44,7 @@ export interface DialogErrorOptions {
   readonly sessionId?: string | undefined;
   readonly dialogId?: string | undefined;
   readonly dialogState?: DialogErrorState | undefined;
-  readonly outcome?: DialogAnswerOutcome | undefined;
+  readonly outcome?: DialogDeliveryOutcome | undefined;
   readonly cause?: unknown;
 }
 
@@ -61,7 +61,7 @@ export class DialogError extends Error {
   readonly sessionId: string | undefined;
   readonly dialogId: string | undefined;
   readonly dialogState: DialogErrorState | undefined;
-  readonly outcome: DialogAnswerOutcome | undefined;
+  readonly outcome: DialogDeliveryOutcome | undefined;
 
   constructor(options: DialogErrorOptions) {
     // `cause` is the ES2022 native slot, so a wrapper keeps the original error

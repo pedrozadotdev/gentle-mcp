@@ -70,4 +70,9 @@ export {
   type SessionDialogsSnapshot,
 } from './dialogs.js';
 
-export { DIALOG_ERROR_CODES, DialogError, type DialogErrorCode } from './errors.js';
+export {
+  DIALOG_ERROR_CODES,
+  DialogError,
+  type DialogDeliveryOutcome,
+  type DialogErrorCode,
+} from './errors.js';

@@ -58,8 +58,8 @@ Issue #6 of roadmap #14: make Gentle Shell's `ask_user_question` / `ask_user_cho
 
 ## Tasks
 
-- T1 `src/events/{errors,dialog-frame,dialog-registry,dialogs,index}.ts`, `test/fixtures/fake-rpc-child.mjs`, `test/dialog-frame.test.ts`, `test/events-dialogs.test.ts` — S1–S8, S10–S16, S20–S22, S25 — inline — commit _(pending)_
-- T2 `src/events/dialog-queue.ts`, `src/events/dialogs.ts` wait/capacity path, `src/sessions/session.ts`, `src/sessions/manager.ts`, `test/dialog-queue.test.ts`, `test/managed-sessions.test.ts` — S9, S11, S17–S19, S23, S24 — inline — commit _(pending)_
+- T1 `src/events/{errors,dialog-frame,dialog-registry,dialogs,index}.ts`, `test/fixtures/fake-rpc-child.mjs`, `test/dialog-frame.test.ts`, `test/events-dialogs.test.ts` — S1–S8, S10–S16, S20–S22, S25 — inline — commit 78ac355
+- T2 `src/events/dialog-queue.ts`, `src/events/dialogs.ts` wait/capacity path, `src/sessions/session.ts`, `src/sessions/manager.ts`, `test/dialog-queue.test.ts`, `test/managed-sessions.test.ts` — S9, S11, S17–S19, S23, S24 — inline — commit 6044446
 - T3 `docs/protocols.md`, `docs/architecture.md`, `docs/security.md`, `README.md` — S1–S26 documentation — inline — commit _(pending)_
 - T4 verification: `pnpm typecheck`, `pnpm lint`, `pnpm format:check`, `pnpm test`, independent verifier — S12–S22 — verify — _(pending)_
 - T5 Judgment Day adversarial review and fix rounds — S12–S22 — review — _(pending)_
@@ -70,3 +70,4 @@ Issue #6 of roadmap #14: make Gentle Shell's `ask_user_question` / `ask_user_cho
 - L2 (evidence, explorer): `extension_ui_request` reaches subscribers as a generic `record`; the correlator only claims `type: response`, so dialog ids can never settle a command (`src/transport/request-correlator.ts:258-266`). `send(frame)` supports uncorrelated outbound frames (`src/transport/process-transport.ts:507-523`). Session fan-out currently emits without `critical`, although the transport marks dialog records critical (`src/transport/process-transport.ts:208`, `src/sessions/session.ts:126-129`).
 - L3 (decision, parent): the protocol has no multi-select frame and no array answer; issue S8 already describes the sequence interpretation, so D7 keeps the wire honest instead of inventing a shape.
 - L4 (decision, parent): deadline ownership was contradictory between `docs/protocols.md:225` (client does not track it) and `docs/architecture.md:437` (server-side deadline fixed in #6/#11). D6 implements the server-side observation bound only; it never licenses an answer.
+- L5 (evidence, parent): implementation preceded the tests in this feature, unlike the test-first default. The module boundaries were fully frozen in D1–D11 before the first source write, and the three new suites were written against the public API and the fake host, then run: 32 dialog tests plus the 28 managed-session tests pass, and two genuine REDs were observed and fixed during the loop (metadata duplicated the recognized context fields; a fixture could not emit a malformed frame, so a raw `extension_ui_request` on stdin was interpreted as a command).

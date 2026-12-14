@@ -129,7 +129,7 @@ interface Waiter {
   readonly resolve: (result: DialogWaitResult) => void;
   timer: NodeJS.Timeout | null;
   readonly signal: AbortSignalLike | undefined;
-  readonly onAbort: (() => void) | undefined;
+  onAbort: (() => void) | undefined;
 }
 
 /** Kinds that are never evicted while a settled event can be. */
@@ -271,11 +271,7 @@ export class DialogEventQueue {
       };
 
       const settle = (result: DialogWaitResult): void => {
-        if (!this.#waiters.delete(waiter)) return;
-        if (waiter.timer !== null) clearTimeout(waiter.timer);
-        if (waiter.signal !== undefined && waiter.onAbort !== undefined) {
-          waiter.signal.removeEventListener('abort', waiter.onAbort);
-        }
+        if (!this.#releaseWaiter(waiter)) return;
         resolve(result);
       };
 
@@ -302,7 +298,7 @@ export class DialogEventQueue {
             closed: this.#closed,
           });
         };
-        (waiter as { onAbort?: () => void }).onAbort = onAbort;
+        waiter.onAbort = onAbort;
         signal.addEventListener('abort', onAbort);
         if (signal.aborted) {
           // A signal that is already aborted never fires; settle immediately.
@@ -339,12 +335,23 @@ export class DialogEventQueue {
     }
   }
 
-  #resolveWaiter(waiter: Waiter, kind: 'events' | 'closed'): void {
-    if (!this.#waiters.delete(waiter)) return;
+  /**
+   * Detaches one waiter: removes it, clears its bound and its abort listener.
+   *
+   * Returns `false` when it already settled, which is what makes a race between a
+   * timeout, an abort and a push resolve exactly once.
+   */
+  #releaseWaiter(waiter: Waiter): boolean {
+    if (!this.#waiters.delete(waiter)) return false;
     if (waiter.timer !== null) clearTimeout(waiter.timer);
     if (waiter.signal !== undefined && waiter.onAbort !== undefined) {
       waiter.signal.removeEventListener('abort', waiter.onAbort);
     }
+    return true;
+  }
+
+  #resolveWaiter(waiter: Waiter, kind: 'events' | 'closed'): void {
+    if (!this.#releaseWaiter(waiter)) return;
     const events = this.#events.filter((event) => event.seq > waiter.afterSeq);
     if (kind === 'closed') {
       waiter.resolve({

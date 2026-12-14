@@ -73,6 +73,26 @@ function respond(command, data) {
   emit({ id: command.id, type: 'response', command: command.type, success: true, data }, command);
 }
 
+/** Builds the `extension_ui_request` a `dialog` command asks for. */
+function dialogRequest(command) {
+  const method = command.method ?? 'confirm';
+  const request = {
+    type: 'extension_ui_request',
+    id: command.dialogId ?? 'dialog-1',
+    method,
+    title: command.title ?? 'Proceed?',
+  };
+  if (method === 'select') request.options = command.options ?? ['Allow', 'Deny'];
+  if (method === 'input' && command.placeholder !== undefined) {
+    request.placeholder = command.placeholder;
+  }
+  if (method === 'editor' && command.prefill !== undefined) request.prefill = command.prefill;
+  if (method === 'confirm' && command.message !== undefined) request.message = command.message;
+  if (command.timeout !== undefined) request.timeout = command.timeout;
+  if (command.extra !== undefined) Object.assign(request, command.extra);
+  return request;
+}
+
 function handle(command) {
   const delayMs = Number(command.delayMs ?? globalDelayMs);
 
@@ -188,29 +208,9 @@ function handle(command) {
       return;
     }
 
-    case 'dialog': {
-      const method = command.method ?? 'confirm';
-      const request = {
-        type: 'extension_ui_request',
-        id: command.dialogId ?? 'dialog-1',
-        method,
-        title: command.title ?? 'Proceed?',
-      };
-      if (method === 'select') request.options = command.options ?? ['Allow', 'Deny'];
-      if (method === 'input' && command.placeholder !== undefined) {
-        request.placeholder = command.placeholder;
-      }
-      if (method === 'editor' && command.prefill !== undefined) {
-        request.prefill = command.prefill;
-      }
-      if (method === 'confirm' && command.message !== undefined) {
-        request.message = command.message;
-      }
-      if (command.timeout !== undefined) request.timeout = command.timeout;
-      if (command.extra !== undefined) Object.assign(request, command.extra);
-      write(request);
+    case 'dialog':
+      write(dialogRequest(command));
       return;
-    }
 
     case 'dialogs': {
       // Several requests in one write: a multi-question batch, or two dialogs that

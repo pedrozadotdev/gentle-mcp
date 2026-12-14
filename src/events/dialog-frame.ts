@@ -54,6 +54,9 @@ export type FireAndForgetMethod = (typeof FIRE_AND_FORGET_METHODS)[number];
 const MAX_DESCRIBED_VALUE_CHARS = 200;
 
 /** Renders a value quoted and bounded, so a hostile field cannot inflate a log line. */
+// Deliberately a local copy of `src/sessions/errors.ts:32`: the dependency direction
+// forbids `events` importing `sessions` (`docs/architecture.md:118-127`), and a leaf
+// shared by two planes is not worth a new module for eight lines.
 function describeValue(value: unknown): string {
   const text =
     typeof value === 'string' ? JSON.stringify(value) : (JSON.stringify(value) ?? String(value));
@@ -160,9 +163,78 @@ function isFireAndForgetMethod(value: string): value is FireAndForgetMethod {
   return (FIRE_AND_FORGET_METHODS as readonly string[]).includes(value);
 }
 
-function optionalString(record: Readonly<Record<string, unknown>>, field: string): string | null {
-  const value = record[field];
-  return typeof value === 'string' ? value : null;
+/** One field that made a request untrackable. */
+interface FieldFailure {
+  readonly code: DialogParseFailureCode;
+  readonly reason: string;
+}
+
+type FieldResult<T> =
+  { readonly ok: true; readonly value: T } | { readonly ok: false; readonly failure: FieldFailure };
+
+function fieldFailure<T>(code: DialogParseFailureCode, reason: string): FieldResult<T> {
+  return { ok: false, failure: { code, reason } };
+}
+
+/** Validates the `options` of a select; an empty list can never be answered. */
+function selectOptionsOf(
+  record: Readonly<Record<string, unknown>>,
+): FieldResult<readonly string[]> {
+  const options = record['options'];
+  const isStringArray =
+    Array.isArray(options) &&
+    options.length > 0 &&
+    options.every((option: unknown) => typeof option === 'string');
+  if (!isStringArray) {
+    return fieldFailure(
+      'invalid_options',
+      `options must be a non-empty array of strings, received ${describeValue(options)}`,
+    );
+  }
+  return { ok: true, value: [...(options as string[])] };
+}
+
+function placeholderOf(record: Readonly<Record<string, unknown>>): FieldResult<string | null> {
+  const placeholder = record['placeholder'];
+  if (placeholder === undefined) return { ok: true, value: null };
+  if (typeof placeholder === 'string') return { ok: true, value: placeholder };
+  return fieldFailure(
+    'invalid_placeholder',
+    `placeholder must be a string, received ${describeValue(placeholder)}`,
+  );
+}
+
+function messageOf(record: Readonly<Record<string, unknown>>): FieldResult<string> {
+  const message = record['message'];
+  if (typeof message === 'string') return { ok: true, value: message };
+  return fieldFailure(
+    'invalid_message',
+    `message must be a string, received ${describeValue(message)}`,
+  );
+}
+
+function prefillOf(record: Readonly<Record<string, unknown>>): FieldResult<string | null> {
+  const prefill = record['prefill'];
+  if (prefill === undefined) return { ok: true, value: null };
+  if (typeof prefill === 'string') return { ok: true, value: prefill };
+  return fieldFailure(
+    'invalid_prefill',
+    `prefill must be a string, received ${describeValue(prefill)}`,
+  );
+}
+
+function advertisedTimeoutOf(
+  record: Readonly<Record<string, unknown>>,
+): FieldResult<number | null> {
+  const timeout = record['timeout'];
+  if (timeout === undefined) return { ok: true, value: null };
+  if (typeof timeout === 'number' && Number.isFinite(timeout) && timeout >= 0) {
+    return { ok: true, value: timeout };
+  }
+  return fieldFailure(
+    'invalid_timeout',
+    `timeout must be a non-negative number, received ${describeValue(timeout)}`,
+  );
 }
 
 /** Fields this module reads and therefore never duplicates in `metadata`. */
@@ -281,24 +353,16 @@ export function parseDialogRecord(
     return invalid('invalid_title', `title must be a string, received ${describeValue(title)}`, id);
   }
 
-  const timeout = record['timeout'];
-  let advertisedTimeoutMs: number | null = null;
-  if (timeout !== undefined) {
-    if (typeof timeout !== 'number' || !Number.isFinite(timeout) || timeout < 0) {
-      return invalid(
-        'invalid_timeout',
-        `timeout must be a non-negative number, received ${describeValue(timeout)}`,
-        id,
-      );
-    }
-    advertisedTimeoutMs = timeout;
+  const timeout = advertisedTimeoutOf(record);
+  if (!timeout.ok) {
+    return invalid(timeout.failure.code, timeout.failure.reason, id);
   }
 
   const base = {
     id,
     title,
     receivedAt,
-    advertisedTimeoutMs,
+    advertisedTimeoutMs: timeout.value,
     multiSelect: multiSelectOf(record),
     context: contextOf(record),
     metadata: metadataOf(record, method),
@@ -307,61 +371,27 @@ export function parseDialogRecord(
 
   switch (method) {
     case 'select': {
-      const options = record['options'];
-      const isStringArray =
-        Array.isArray(options) &&
-        options.length > 0 &&
-        options.every((option: unknown) => typeof option === 'string');
-      if (!isStringArray) {
-        return invalid(
-          'invalid_options',
-          `options must be a non-empty array of strings, received ${describeValue(options)}`,
-          id,
-        );
-      }
-      return { kind: 'dialog', request: { ...base, method, options: [...(options as string[])] } };
+      const options = selectOptionsOf(record);
+      if (!options.ok) return invalid(options.failure.code, options.failure.reason, id);
+      return { kind: 'dialog', request: { ...base, method, options: options.value } };
     }
 
     case 'input': {
-      const placeholder = record['placeholder'];
-      if (placeholder !== undefined && typeof placeholder !== 'string') {
-        return invalid(
-          'invalid_placeholder',
-          `placeholder must be a string, received ${describeValue(placeholder)}`,
-          id,
-        );
-      }
-      return {
-        kind: 'dialog',
-        request: { ...base, method, placeholder: optionalString(record, 'placeholder') },
-      };
+      const placeholder = placeholderOf(record);
+      if (!placeholder.ok) return invalid(placeholder.failure.code, placeholder.failure.reason, id);
+      return { kind: 'dialog', request: { ...base, method, placeholder: placeholder.value } };
     }
 
     case 'confirm': {
-      const message = record['message'];
-      if (typeof message !== 'string') {
-        return invalid(
-          'invalid_message',
-          `message must be a string, received ${describeValue(message)}`,
-          id,
-        );
-      }
-      return { kind: 'dialog', request: { ...base, method, message } };
+      const message = messageOf(record);
+      if (!message.ok) return invalid(message.failure.code, message.failure.reason, id);
+      return { kind: 'dialog', request: { ...base, method, message: message.value } };
     }
 
     case 'editor': {
-      const prefill = record['prefill'];
-      if (prefill !== undefined && typeof prefill !== 'string') {
-        return invalid(
-          'invalid_prefill',
-          `prefill must be a string, received ${describeValue(prefill)}`,
-          id,
-        );
-      }
-      return {
-        kind: 'dialog',
-        request: { ...base, method, prefill: optionalString(record, 'prefill') },
-      };
+      const prefill = prefillOf(record);
+      if (!prefill.ok) return invalid(prefill.failure.code, prefill.failure.reason, id);
+      return { kind: 'dialog', request: { ...base, method, prefill: prefill.value } };
     }
   }
 }
