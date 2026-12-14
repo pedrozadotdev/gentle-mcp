@@ -10,6 +10,15 @@
  * - `coalesce` writes an event and its response in a single write.
  * - `delayMs` answers late, which lets two requests resolve out of order.
  * - `malformed`, `oversize`, `crash`, `silent` cover the failure matrix.
+ * - `--reject` answers prompt/steer/abort with `success: false`, the way a CLI
+ *   that does not support the command would.
+ * - `--hang` never answers prompt/steer/abort, which exercises a response
+ *   timeout without a protocol violation.
+ * - `--exit-on-command` dies while a prompt is in flight, so the correlation is
+ *   lost to a process exit rather than to a missing answer.
+ * - `--streaming` makes `get_state` report a running agent with queued input.
+ * - `--delay=N` answers every command N milliseconds late, so a client timeout
+ *   can be observed before its late response arrives.
  * - `--ignore-signals` ignores both stdin EOF and SIGTERM, which is the only way
  *   to reach the forced-termination branch.
  *
@@ -18,6 +27,18 @@
 
 const argv = process.argv.slice(2);
 const ignoreSignals = argv.includes('--ignore-signals');
+const rejectCommands = argv.includes('--reject');
+const hangCommands = argv.includes('--hang');
+const exitOnCommand = argv.includes('--exit-on-command');
+const streaming = argv.includes('--streaming');
+
+/** Reads `--name=value` from the fixture's own argv. */
+function argValue(name) {
+  const hit = argv.find((candidate) => candidate.startsWith(`${name}=`));
+  return hit === undefined ? undefined : hit.slice(name.length + 1);
+}
+
+const globalDelayMs = Number(argValue('--delay') ?? 0);
 
 process.stdin.setEncoding('utf8');
 
@@ -43,7 +64,7 @@ function respond(command, data) {
 }
 
 function handle(command) {
-  const delayMs = Number(command.delayMs ?? 0);
+  const delayMs = Number(command.delayMs ?? globalDelayMs);
 
   switch (command.type) {
     case 'probe':
@@ -58,6 +79,26 @@ function handle(command) {
     case 'prompt':
     case 'steer':
     case 'abort': {
+      if (exitOnCommand) {
+        process.exit(3);
+      }
+      if (hangCommands) {
+        return;
+      }
+      if (rejectCommands) {
+        emit(
+          {
+            id: command.id,
+            type: 'response',
+            command: command.type,
+            success: false,
+            error: 'the command is not supported by this gentle-shell version',
+          },
+          command,
+        );
+        return;
+      }
+
       const data = {
         disposition: command.type === 'abort' ? 'none' : 'started',
         echo: command.message ?? null,
@@ -90,6 +131,17 @@ function handle(command) {
       emit(response, command);
       return;
     }
+
+    case 'get_state':
+      respond(command, {
+        isStreaming: streaming,
+        isCompacting: false,
+        messageCount: streaming ? 5 : 0,
+        pendingMessageCount: streaming ? 2 : 0,
+        model: { provider: 'fake-provider', id: 'fake-model' },
+        sessionFile: '/tmp/fake-session.jsonl',
+      });
+      return;
 
     case 'event':
       write({ type: 'event', name: command.name ?? 'agent_start' });

@@ -6,21 +6,23 @@ The intended design: the client speaks MCP over stdio, while one gentle-mcp proc
 long-lived Gentle Shell runtime per managed session and proxies requests to it. It is a bridge,
 not an orchestrator.
 
-## Status: Wave 1 library modules
+## Status: Wave 1 and Wave 2 library modules
 
 This repository contains the package skeleton, tooling, CI, the two pure modules that later waves
-build on (`src/config.ts`, `src/compat.ts`), the Wave 1 managed child-process transport, and the
-Wave 1 session plane. `src/transport/` spawns `gentle-shell --mode rpc`, frames and reads
-newline-delimited JSON on the child's stdin and stdout, correlates responses by outer request id,
-routes unsolicited records to subscribers, and owns the shutdown cascade. `src/sessions/` sits on
-top of it: it mints opaque session ids, canonicalizes and allow-lists workspace paths, gates every
-spawn on a compat verdict (the `gentle-shell --version --json` probe is the default; the `probe`
-option only replaces it with a verdict the caller already holds), keeps exactly one child per
-session, derives the session state from transport evidence, notifies terminal waiters, and shuts
-down idempotently. The binary
-does **not** wire either module up yet — the MCP tool surface is issue #8 — so there is still **no
-working bridge from this checkout**: the binary starts an MCP server over stdio and registers zero
-tools.
+build on (`src/config.ts`, `src/compat.ts`), the Wave 1 managed child-process transport, the Wave 1
+session plane, and the Wave 2 Pi RPC command plane. `src/transport/` spawns `gentle-shell --mode
+rpc`, frames and reads newline-delimited JSON on the child's stdin and stdout, correlates responses
+by outer request id, routes unsolicited records to subscribers, and owns the shutdown cascade.
+`src/sessions/` sits on top of it: it mints opaque session ids, canonicalizes and allow-lists
+workspace paths, gates every spawn on a compat verdict (the `gentle-shell --version --json` probe is
+the default; the `probe` option only replaces it with a verdict the caller already holds), keeps
+exactly one child per session, derives the session state from transport evidence, notifies terminal
+waiters, and shuts down idempotently. `src/rpc/` turns `prompt`, `steer`, `abort`, and `get_state`
+into the documented Pi RPC frames, validates input without rewriting a single byte of the message,
+mints one request id per command, and reports `accepted`, `rejected`, `observed`, or `unknown` — an
+accepted prompt is acceptance, never completion. The binary does **not** wire any of these modules
+up yet — the MCP tool surface is issue #8 — so there is still **no working bridge from this
+checkout**: the binary starts an MCP server over stdio and registers zero tools.
 
 Design and policy documents live in [`docs/`](docs/): architecture, protocol, and security. They
 describe shipped transport behaviour alongside the target design of the later waves.
@@ -103,16 +105,21 @@ src/
     session.ts             one session: id, workspace, transport, state, waiters
     manager.ts             registry: create, get, list, close, shutdown
     index.ts               barrel: the single import surface of the session plane
-test/         vitest suites: the pure modules, plus transport and session suites that spawn fakes
+  rpc/        the Pi RPC command plane: prompt, steer, abort, get_state over one session transport
+    errors.ts              typed failures for locally refused commands
+    commands.ts            documented frame builders, input validation, response projection
+    client.ts              one client bound to one session id and one transport
+    index.ts               barrel: the single import surface of the command plane
+test/         vitest suites: the pure modules, plus transport, session, and rpc suites that spawn fakes
   fixtures/fake-rpc-child.mjs     test double for `gentle-shell --mode rpc`
   fixtures/fake-version-probe.mjs test double for `gentle-shell --version --json`
 docs/         architecture, protocol, and security documents
 .github/      CI workflow (format, lint, typecheck, test, build on Node 22 and 24)
 ```
 
-Later waves add RPC, event, and tool modules under `src/`, mirroring the roadmap waves;
-`src/transport/` and `src/sessions/` are the Wave 1 modules and nothing imports them from
-`src/index.ts` yet.
+Later waves add event and tool modules under `src/`, mirroring the roadmap waves;
+`src/transport/`, `src/sessions/`, and `src/rpc/` are the Wave 1 and Wave 2 modules and nothing
+imports them from `src/index.ts` yet.
 `src/index.ts` deliberately stays small and prints every diagnostic to stderr, because stdout
 carries the MCP protocol (see spec S10).
 
