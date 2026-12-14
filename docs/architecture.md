@@ -174,13 +174,15 @@ stateDiagram-v2
   [*] --> starting: session create
   starting --> ready: stdin writable, child alive
   starting --> failed: spawn error or readiness timeout
+  starting --> draining: shutdown requested before readiness
+  starting --> stopped: shutdown before spawn
   ready --> busy: command written
   busy --> idle: last outstanding command resolved
   idle --> busy: command written
   ready --> draining: shutdown requested
   idle --> draining: shutdown requested
   busy --> draining: shutdown requested
-  draining --> stopped: child exit observed
+  draining --> stopped: child exit observed with code 0
   draining --> failed: kill required or abnormal exit
   ready --> failed: child exit or protocol desync
   busy --> failed: child exit or protocol desync
@@ -298,6 +300,10 @@ Routing rules:
   the dialog answer deadline and the session limit. If the table itself is exhausted — only
   reachable through pathological child behaviour — the session transitions to `failed` and the
   pending dialog is reported as unanswered. It is not silently discarded or auto-answered.
+- **The transport's fan-out is inline and unbuffered.** Subscribers run synchronously on the stdout
+  path, so a handler that blocks the event loop does delay the reader. Buffering, dropping and loss
+  accounting belong to `src/events/` (#7): "the reader keeps draining" is a property of that buffered
+  layer, not of the transport alone.
 - **The reader keeps draining.** A slow MCP client never applies backpressure to the child's stdout:
   dropping-oldest with an explicit loss record is preferable to stalling the child and losing the
   protocol plane.
@@ -378,12 +384,12 @@ events or a snapshot that shows it.
 Each layer bounds a different wait and fails differently. A timeout at one layer MUST NOT be
 reported as success at another.
 
-| Layer            | What is bounded                                                  | On expiry                                                                                                                                          |
-| ---------------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Transport write  | Handing one frame line to the child's stdin (pipe backpressure). | The command is not sent; the call resolves as `error` with a write-timeout cause; the transport is marked unhealthy and escalated if it repeats.   |
-| Command response | Waiting for the Pi RPC response carrying the matching outer id.  | The call resolves as `unknown` with a timeout cause; the child stays alive; a late response is logged and discarded; the id is never re-matched.   |
-| Dialog answer    | Holding a pending dialog open for a controller answer.           | The dialog is reported as still pending/expired. It MUST NOT be answered, defaulted, or treated as consent; the child is not killed by this alone. |
-| Task observation | A wait or snapshot call observing task progress.                 | The call returns the current snapshot as `unknown`/`in_progress` with the cursor; completion is not inferred.                                      |
+| Layer            | What is bounded                                                  | On expiry                                                                                                                                                                                                                                                |
+| ---------------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Transport write  | Handing one frame line to the child's stdin (pipe backpressure). | A stalled write may have been partially applied, so the command resolves with a write-timeout cause and outcome `unknown`, never `not-sent`; the queue keeps accepting later records, so Wave 1 sets no health flag — repeated stalls are a #11 concern. |
+| Command response | Waiting for the Pi RPC response carrying the matching outer id.  | The call resolves as `unknown` with a timeout cause; the child stays alive; a late response is logged and discarded; the id is never re-matched.                                                                                                         |
+| Dialog answer    | Holding a pending dialog open for a controller answer.           | The dialog is reported as still pending/expired. It MUST NOT be answered, defaulted, or treated as consent; the child is not killed by this alone.                                                                                                       |
+| Task observation | A wait or snapshot call observing task progress.                 | The call returns the current snapshot as `unknown`/`in_progress` with the cursor; completion is not inferred.                                                                                                                                            |
 
 All four are configurable through `src/config.ts`. The transport-plane defaults were fixed by #2
 and ship in `src/transport/`; the dialog-answer and task-observation defaults are still planned

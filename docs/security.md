@@ -234,6 +234,9 @@ Rules:
 - Prompt and dialog payloads are transported because that is the product's function. They may
   contain sensitive content, and the server does not persist them beyond the pending-dialog table.
   Handling and retention on the client side are the controller's responsibility.
+- The one mandated exception is a protocol desync: `docs/protocols.md:451` requires the offending
+  stdout line to be logged truncated and redacted. The transport follows that mandate and redacts
+  credential-named members only, so a real redaction policy for that line stays with #11.
 - Raw payload logging is prohibited at `info` and above. Redaction rules are fixed in #11; Wave 0
   fixes the rule that diagnostics are captured, bounded, and never promoted to protocol data.
 
