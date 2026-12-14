@@ -64,9 +64,11 @@ Trust boundaries and the decisions that cross them:
 
 ## 2. Initial transport is local stdio only
 
-The initial release speaks MCP over stdio only. The Wave 0 skeleton already connects the SDK's
-`StdioServerTransport` and registers no tools `shipped (Wave 0)`; every managed-session capability
-over that transport is `planned (#2–#9)`.
+The initial release speaks MCP over stdio only. The server connects the SDK's
+`StdioServerTransport` and registers the issue #8 tool surface `shipped (Wave 4, #8)`; every
+tool call is bound to one already-validated session id, and no tool accepts a path, a command,
+or an environment value from the client. `planned (#9–#11)` covers the wider inspection tools,
+the autonomous-dialog contract, and the operational limits.
 
 Binding rules:
 
@@ -120,7 +122,9 @@ Rules for `gentle-mcp`:
 The server transports pending questions and the answers it is given. It never decides.
 
 - Pending questions arrive through the RPC dialog channel and are exposed to the MCP tool layer
-  as pending requests `shipped (Wave 3, #6)` (the tool surface itself is #8). `src/events/` keeps
+  as pending requests `shipped (Wave 3, #6)`, and `gentle_get_pending_dialogs`,
+  `gentle_get_dialog`, `gentle_answer_dialog`, and `gentle_cancel_dialog` transport them
+  `shipped (Wave 4, #8)`. `src/events/` keeps
   one pending-dialog table per session, so a dialog id minted by one child is never found by
   another session's table, and an answer is refused **before any write** when the dialog is
   unknown, owned by another session, expired, already consumed, whose `incarnation` does not match

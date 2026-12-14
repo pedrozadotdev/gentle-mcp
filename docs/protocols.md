@@ -14,7 +14,8 @@
 > tracks `select`, `input`, `confirm`, and `editor` requests in one pending table per session,
 > answers each exactly once with the documented `extension_ui_response` shape, and republishes the
 > outcome on a bounded, sequenced dialog event queue with a promise long poll. The general event
-> router (#7) and the tool surface (#8, #9) are not implemented yet. Read `./architecture.md` for
+> router (#7) shipped with the event plane. The tool surface of issue #8 is implemented in
+> `src/mcp/`; the broader inspection tools of #9 are not. Read `./architecture.md` for
 > process ownership and event routing, and `./security.md` for trust boundaries and the stdio
 > transport model.
 
