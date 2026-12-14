@@ -251,6 +251,8 @@ export class ProcessTransport {
   #startPromise: Promise<void> | null = null;
   #settleStart: ((error: TransportError | null) => void) | null = null;
   #shutdownPromise: Promise<ShutdownResult> | null = null;
+  /** Set synchronously when shutdown is asked for, before its body runs. */
+  #shutdownRequested = false;
   #startupTimer: NodeJS.Timeout | null = null;
   #exitInfo: ExitInfo | null = null;
 
@@ -391,7 +393,6 @@ export class ProcessTransport {
       return Promise.reject(error);
     }
 
-    this.#transition('busy');
     const settled = handle.promise;
     // The observer settles state; it never replaces the caller's promise, so a
     // rejection the caller ignores cannot become an unhandled one here.
@@ -420,17 +421,28 @@ export class ProcessTransport {
       return settled;
     }
 
-    void queue.write(line).catch((error: unknown) => {
-      handle.fail(
-        error instanceof TransportError
-          ? error
-          : new TransportError({
-              code: 'stdin_closed',
-              message: 'writing the request frame to the child failed',
-              cause: error,
-            }),
-      );
-    });
+    void queue.write(line).then(
+      () => {
+        // `docs/architecture.md:153`: busy means a command line was written and
+        // its response is still outstanding. An unencodable frame or a refused
+        // write never claims the state, and a response that already arrived makes
+        // it a no-op rather than a stuck busy.
+        if (this.#correlator.size > 0 && (this.#state === 'ready' || this.#state === 'idle')) {
+          this.#transition('busy');
+        }
+      },
+      (error: unknown) => {
+        handle.fail(
+          error instanceof TransportError
+            ? error
+            : new TransportError({
+                code: 'stdin_closed',
+                message: 'writing the request frame to the child failed',
+                cause: error,
+              }),
+        );
+      },
+    );
 
     return settled;
   }
@@ -472,7 +484,14 @@ export class ProcessTransport {
    * reported as `exit: null` with the state it was left in.
    */
   shutdown(): Promise<ShutdownResult> {
-    this.#shutdownPromise ??= this.#shutdown();
+    if (this.#shutdownPromise === null) {
+      // The latch is set before the deferred body runs, so a re-entrant call —
+      // a subscriber reacting to the `draining` state event, for instance — joins
+      // this cascade instead of launching a second one and sending every signal
+      // twice.
+      this.#shutdownRequested = true;
+      this.#shutdownPromise = Promise.resolve().then(() => this.#shutdown());
+    }
     return this.#shutdownPromise;
   }
 
@@ -566,6 +585,16 @@ export class ProcessTransport {
     child.stdout?.on('data', (chunk: Buffer) => {
       this.#onStdout(chunk);
     });
+
+    // The stream, not the process, is what ends the frame sequence: an `exit`
+    // event can precede the pipe's final bytes, and flushing there would discard
+    // the child's last record instead of delivering it.
+    child.stdout?.on('end', () => {
+      this.#flushReader();
+    });
+    child.stdout?.on('close', () => {
+      this.#flushReader();
+    });
     child.stderr?.on('data', (chunk: Buffer) => {
       this.#onStderr(chunk);
     });
@@ -643,14 +672,52 @@ export class ProcessTransport {
       return;
     }
 
-    // After readiness an 'error' means the handle is unusable: the child was
-    // killed or its stdio broke. The status the handle reports is recorded as
-    // observed, and a later 'exit' cannot contradict it.
     this.#log('error', `the child reported an error: ${error.message}`);
-    this.#handleExit(this.#child?.exitCode ?? null, this.#child?.signalCode ?? null);
+
+    // An `error` on the handle is not an exit. The common case is a signal that
+    // could not be delivered, which means the child is still running: recording
+    // an exit here would turn "SIGKILL was refused" into "the child died" and let
+    // shutdown() resolve with a live child. Only a status the handle actually
+    // reports counts as an observation; anything else fails the transport while
+    // leaving `exitInfo` null so the shutdown cascade still runs.
+    const code = this.#child?.exitCode ?? null;
+    const signal = this.#child?.signalCode ?? null;
+    if (code !== null || signal !== null) {
+      this.#handleExit(code, signal);
+      return;
+    }
+
+    const failure = new TransportError({
+      code: 'process_exit',
+      message: `the child handle reported "${error.message}" with no exit status; its liveness is unknown`,
+      cause: error,
+    });
+    // `#settleStart` is provably null here: the guard above returned whenever a
+    // readiness wait was still open, so there is no start() to fail.
+    this.#correlator.failAll(failure);
+    this.#queue?.close(failure);
+    this.#transition('failed');
+  }
+
+  #flushReader(): void {
+    // An unterminated fragment is discarded, never parsed into a frame
+    // (`docs/protocols.md:452`). Idempotent: the reader reports it once.
+    for (const event of this.#reader.flush()) {
+      this.#dispatchReaderEvent(event);
+    }
   }
 
   #onStdout(chunk: Buffer): void {
+    if (this.#reader.finished) {
+      // Reported instead of dropped in silence: the bytes reached us after the
+      // stream ended, so an operator can see that they were discarded.
+      this.#log(
+        'debug',
+        `dropped ${chunk.length} stdout bytes delivered after the frame stream ended`,
+      );
+      return;
+    }
+
     // One reader for the whole stream (S14): chunks are handed to the same
     // instance so a record split across reads is reassembled.
     for (const event of this.#reader.feed(chunk)) {
@@ -756,15 +823,11 @@ export class ProcessTransport {
     this.#correlator.failAll(outcome);
     this.#queue?.close(outcome);
 
-    // An unterminated fragment is discarded, never parsed into a frame
-    // (`docs/protocols.md:452`).
-    for (const event of this.#reader.flush()) {
-      this.#dispatchReaderEvent(event);
-    }
-
-    // `docs/architecture.md:153`: a drained child stopped; anything else —
-    // including a shutdown that needed a signal — failed.
-    if (this.#state === 'draining' && this.#signals.length === 0) {
+    // `docs/architecture.md:153`: a child that ended a drain **normally** stopped;
+    // a nonzero code, an externally delivered signal, or a shutdown that needed a
+    // signal of ours all failed. Only a clean, unsignalled exit during draining
+    // proves the drain worked.
+    if (this.#state === 'draining' && this.#signals.length === 0 && code === 0 && signal === null) {
       this.#transition('stopped');
     } else {
       this.#transition('failed');
@@ -811,6 +874,16 @@ export class ProcessTransport {
   }
 
   #refusal(): TransportError | null {
+    if (this.#shutdownRequested) {
+      // Checked before the state, because shutdown() sets the latch one tick
+      // before it transitions: a command arriving in that window must still be
+      // refused instead of being written to a child that is about to close.
+      return new TransportError({
+        code: 'shutting_down',
+        message: `the transport is shutting down (${this.#state}) and accepts no new commands`,
+      });
+    }
+
     switch (this.#state) {
       case 'ready':
       case 'busy':
@@ -855,12 +928,17 @@ export class ProcessTransport {
     this.#transition('draining');
     this.#clearStartupTimer();
 
-    const closing = new TransportError({
-      code: 'shutting_down',
-      message: 'the transport is shutting down; the command was not accepted',
+    // A command whose frame was queued or written may already be running in the
+    // child, so it settles `unknown` (`shutdown_abandoned`). Reporting it as
+    // `not-sent` would authorise a session layer to retry a prompt the child has
+    // already started.
+    const abandoned = new TransportError({
+      code: 'shutdown_abandoned',
+      message:
+        'the transport shut down before the response arrived; the child may already have run the command',
     });
-    this.#correlator.failAll(closing);
-    this.#closeStdin(closing);
+    this.#correlator.failAll(abandoned);
+    this.#closeStdin(abandoned);
 
     if (await this.#exitedWithin(this.#shutdownGraceMs)) {
       return this.#result();

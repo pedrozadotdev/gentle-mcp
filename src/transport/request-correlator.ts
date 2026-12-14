@@ -26,6 +26,13 @@
  * later request, even if the id were reused, because a late answer describes a
  * command whose effect is already unknown. For that reason a settled id is
  * refused on registration instead of being silently accepted into a second wait.
+ *
+ * ## A timeout does not cancel the write
+ *
+ * The deadline starts at registration, while the frame may still be waiting
+ * behind stdin backpressure. A timed-out frame can therefore still reach the
+ * child: its outcome is `unknown`, never `not-sent`, and a caller must not retry
+ * a timed-out command as if it never ran.
  */
 import { TransportError } from './errors.js';
 

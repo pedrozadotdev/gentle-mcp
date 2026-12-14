@@ -222,7 +222,9 @@ describe('ProcessTransport command exchange', () => {
       message: 'Explain the failing test',
     });
 
-    expect(transport.state).toBe('busy');
+    // Busy means "a command line was written" (`docs/architecture.md:153`), so the
+    // registration alone does not claim it.
+    expect(transport.state).toBe('ready');
     expect(transport.pendingRequests).toBe(1);
 
     await expect(request).resolves.toMatchObject({
@@ -238,6 +240,21 @@ describe('ProcessTransport command exchange', () => {
     expect(states(events)).toEqual(['ready', 'busy', 'idle']);
     expect(events).toContainEqual({ kind: 'state', state: 'busy', previous: 'ready' });
     expect(events).toContainEqual({ kind: 'state', state: 'idle', previous: 'busy' });
+  });
+
+  it('does not claim busy for a frame that was never written', async () => {
+    const { transport, events } = createHarness();
+    await transport.start();
+
+    const cyclic: Record<string, unknown> = { id: 'cyclic-1', type: 'prompt' };
+    cyclic['self'] = cyclic;
+
+    await expect(transport.request(cyclic)).rejects.toMatchObject({ code: 'invalid_record' });
+    await settleStreams();
+
+    expect(states(events)).toEqual(['ready']);
+    expect(transport.state).toBe('ready');
+    expect(transport.pendingRequests).toBe(0);
   });
 
   it('does not treat a prompt response as completion and still routes later events', async () => {
@@ -455,6 +472,28 @@ describe('ProcessTransport protocol failures', () => {
     await expect.poll(() => transport.exitInfo !== null, { timeout: 2_000 }).toBe(true);
   });
 
+  it('still delivers a complete record that arrives after the exit event', async () => {
+    const fake = new FakeChild();
+    const { transport, events } = createHarness({
+      spawn: () => asChild(fake),
+      processGroup: false,
+    });
+
+    const started = transport.start();
+    fake.reportSpawn();
+    await started;
+
+    fake.reportExit(0, null);
+    await settleStreams();
+
+    // Node can deliver a pipe's last bytes after 'exit'; the frame stream ends at
+    // 'end', so the child's final record is not lost.
+    fake.stdout.write(`${JSON.stringify({ type: 'event', name: 'agent_end' })}\n`);
+    await settleStreams();
+
+    expect(records(events)).toContainEqual({ type: 'event', name: 'agent_end' });
+  });
+
   it('reports an unterminated trailing record at EOF instead of parsing it', async () => {
     const fake = new FakeChild();
     const { transport, events, logs } = createHarness({
@@ -469,6 +508,11 @@ describe('ProcessTransport protocol failures', () => {
     const fragment = '{"id":"partial-1","type":"resp';
     fake.stdout.write(fragment);
     await settleStreams();
+
+    // The frame sequence ends when the stream ends, not when the process does.
+    fake.stdout.end();
+    await settleStreams();
+
     fake.reportExit(0, null);
 
     expect(truncations(events)).toEqual([
@@ -589,9 +633,11 @@ describe('ProcessTransport shutdown', () => {
     await transport.start();
 
     const pending = transport.request({ id: 'pending-1', type: 'silent' });
+    // The frame may already be in the child's stdin, so the settlement must not
+    // claim `not-sent`: a session layer retrying that would re-run the command.
     const failure = expect(pending).rejects.toMatchObject({
-      code: 'shutting_down',
-      outcome: 'not-sent',
+      code: 'shutdown_abandoned',
+      outcome: 'unknown',
     });
 
     const result = await transport.shutdown();
@@ -621,12 +667,91 @@ describe('ProcessTransport shutdown', () => {
     expect(fake.signals).toEqual(['SIGTERM', 'SIGKILL']);
   });
 
+  it('fails the drain when the child exits abnormally on its own', async () => {
+    const fake = new FakeChild();
+    const { transport } = createHarness({
+      spawn: () => asChild(fake),
+      processGroup: false,
+      shutdownGraceMs: 50,
+      killGraceMs: 10,
+    });
+
+    const started = transport.start();
+    fake.reportSpawn();
+    await started;
+
+    const stopping = transport.shutdown();
+    await settleStreams();
+    // The child dies by itself, with a status the drain never asked for.
+    fake.reportExit(3, null);
+
+    const result = await stopping;
+
+    expect(result.exit).toMatchObject({ code: 3, signal: null });
+    expect(result.signals).toEqual([]);
+    expect(result.state).toBe('failed');
+  });
+
+  it('joins a re-entrant shutdown instead of escalating twice', async () => {
+    const fake = new FakeChild();
+    const { transport } = createHarness({
+      spawn: () => asChild(fake),
+      processGroup: false,
+      shutdownGraceMs: 10,
+      killGraceMs: 10,
+    });
+
+    const started = transport.start();
+    fake.reportSpawn();
+    await started;
+
+    let reentered = 0;
+    transport.subscribe((event) => {
+      if (event.kind === 'state' && event.state === 'draining' && reentered === 0) {
+        reentered += 1;
+        void transport.shutdown();
+      }
+    });
+
+    const result = await transport.shutdown();
+
+    expect(reentered).toBe(1);
+    // One cascade, not two: the same two signals, never doubled.
+    expect(result.signals).toEqual(['SIGTERM', 'SIGKILL']);
+    expect(fake.signals).toEqual(['SIGTERM', 'SIGKILL']);
+  });
+
   it('refuses the unsafe combination of a custom spawn and process-group signalling', () => {
     const fake = new FakeChild();
 
     expect(() => createHarness({ spawn: () => asChild(fake), processGroup: true })).toThrow(
       TypeError,
     );
+  });
+
+  it('does not invent an exit when the child handle errors without a status', async () => {
+    const fake = new FakeChild();
+    const { transport } = createHarness({
+      spawn: () => asChild(fake),
+      processGroup: false,
+      shutdownGraceMs: 10,
+      killGraceMs: 10,
+    });
+
+    const started = transport.start();
+    fake.reportSpawn();
+    await started;
+
+    const pending = transport.request({ id: 'in-flight', type: 'silent' });
+
+    // What node emits when a signal could not be delivered: no exit code, no
+    // signal code, and a child that may still be alive.
+    fake.emit('error', new Error('kill EPERM'));
+
+    await expect(pending).rejects.toMatchObject({ code: 'process_exit', outcome: 'unknown' });
+    expect(transport.exitInfo).toBeNull();
+    expect(transport.state).toBe('failed');
+    expect(transport.pendingRequests).toBe(0);
   });
 
   it('fails the request when the registered frame never reaches the child', async () => {

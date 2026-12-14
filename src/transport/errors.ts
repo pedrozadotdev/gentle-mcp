@@ -36,7 +36,9 @@ export type TransportErrorCode =
   // Process and request lifetime.
   | 'process_exit'
   | 'request_timeout'
-  | 'cancelled';
+  | 'cancelled'
+  // A shutdown whose frames were already handed to the child.
+  | 'shutdown_abandoned';
 
 /** Whether a command could have reached the child. */
 export type TransportErrorOutcome = 'not-sent' | 'unknown';
@@ -57,6 +59,7 @@ export const TRANSPORT_ERROR_OUTCOMES: Readonly<Record<TransportErrorCode, Trans
     process_exit: 'unknown',
     request_timeout: 'unknown',
     cancelled: 'unknown',
+    shutdown_abandoned: 'unknown',
   };
 
 /** Construction input for {@link TransportError}. */

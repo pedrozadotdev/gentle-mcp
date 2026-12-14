@@ -4,10 +4,13 @@
  * The child's stdout reader must never be stopped by a subscriber
  * (`docs/architecture.md:298`: "The reader keeps draining"). A subscriber that
  * throws is therefore reported to the caller's error reporter and skipped, and
- * the next subscriber still receives the event. Handlers are synchronous on
- * purpose: the transport never awaits a subscriber, so a slow handler cannot
- * create backpressure on the child's stdout — bounding and dropping belongs to
- * the event stream that buffers for an MCP client (`src/events/`, #7).
+ * the next subscriber still receives the event.
+ *
+ * Handlers are synchronous `void` calls made inline on the stdout path: the
+ * transport never awaits them, so an *asynchronous* subscriber cannot create
+ * backpressure, but a handler that blocks the event loop does delay the reader.
+ * Buffering, bounding and dropping belong to the event stream that holds events
+ * for an MCP client (`src/events/`, #7) — this fan-out buffers nothing.
  *
  * Removal during an emit is honored: a handler unsubscribed while the fan-out
  * is in progress does not run for that event.
