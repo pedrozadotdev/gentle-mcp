@@ -77,7 +77,10 @@ owns it. Code and tests only for the transport plane, plus the documentation tha
   are invoked in reader order, never awaited, and a returned promise is watched so an asynchronous
   failure is reported instead of becoming an unhandled rejection. The queue is `maxBufferedEvents`
   (default 1024, constructor option); on overflow the oldest non-critical entry is evicted and every
-  eviction is counted and logged, so a loss is never silent. Lifecycle facts, desyncs and
+  eviction is counted and logged, so a loss is never silent. **Enqueueing never calls back**: `emit`
+  pushes and trims with no user code in between, and losses are reported once per dispatch turn after
+  the queue drains, so a reporting callback that emits again (the transport failing the session emits
+  a state fact) can neither see nor produce a queue past the bound and cannot recurse into itself. Lifecycle facts, desyncs and
   `extension_ui_request` are critical: they are evicted only when every buffered entry is critical,
   and that is logged at `error`. This isolates subscriber *work*, not CPU: a handler that blocks the
   event loop still delays later turns. Session history, sequence numbers, retention and retrieval stay
@@ -317,4 +320,26 @@ owns it. Code and tests only for the transport plane, plus the documentation tha
   `event_overflow`, reject the in-flight request and log the loss. The fixture's temporary
   `dialogCount` knob was removed again once the seam-driven test replaced it.
 - L29 (verification, parent): `pnpm test` 154/154, `pnpm typecheck`, `pnpm lint`,
+  `pnpm exec prettier --check .` and `pnpm build` all exit 0.
+
+- L30 (defect, found in final verification): `emit` evicted and synchronously called `onDropped`
+  *before* pushing the incoming event. For a critical eviction the transport's callback transitions to
+  `failed`, which emits another critical state event through the same instance — so the nested `emit`
+  saw a queue one slot under the bound, filled it, and the outer `emit` then pushed a second entry
+  without re-checking capacity. With `maxBufferedEvents: 1` the queue reached 2. Bounded memory was
+  claimed, not enforced, during exactly the critical-overflow path.
+- L31 (fix round, parent): `emit` now pushes first and trims afterwards, and the trim is
+  callback-free; every eviction accumulates into an unreported counter and `onDropped` is called
+  **once per dispatch turn, after the queue drained**. A callback that emits during reporting only
+  appends to an empty queue, so the bound holds at every observable point and overflow reporting
+  cannot recurse. Counters still account for every discarded event, and the batch report carries the
+  exact count. A `return` in `#drain`'s empty-queue branch also had to become `break`: it skipped the
+  reporting step entirely, which the transport-level test caught as a timeout.
+- L32 (regression test, parent): `never exceeds the bound when a drop callback emits a critical
+  event` uses `maxBufferedEvents: 1` and an `onDropped` that emits another critical event, then
+  asserts the bound **synchronously after `emit` returns and from inside the callback** — the two
+  points where the old code violated it — plus that every reported drop was critical, that
+  `droppedCritical >= 1`, and that the queue is still within bounds after `flush()`. Three existing
+  drop assertions moved after `flush()`, because losses are now reported on the dispatch turn.
+- L33 (verification, parent): `pnpm test` 155/155, `pnpm typecheck`, `pnpm lint`,
   `pnpm exec prettier --check .` and `pnpm build` all exit 0.
