@@ -99,6 +99,8 @@ task/run lifecycle model that never invents a terminal state, and Desktop RPC se
   commits 764c1be, 8735711
 - T8 `docs/architecture.md`, `docs/protocols.md` — S16 — commit 472a936
 - T9 `test/event-stream.test.ts`, `test/event-wait.test.ts` — S1, S3-S10 — commit cf9174e
+- T10 Judgment Day round 1 — `src/events/*`, four test files, docs — S4, S6, S7, S8, S11-S15 —
+  commits 79be8bd (severe batch), 12ecec2 (hardening), 83eaa01 (docs alignment)
 
 ## Judgment Day ledger
 
@@ -184,6 +186,23 @@ in-scope hardening, not as a Judgment Day fix batch:
   contract and never schedule a fix batch. The corroborated defects among them are fixed as
   ordinary in-scope hardening of a module this feature owns, with their own tests, and are listed
   in the ledger above so the record separates the two batches.
+- L10 (evidence, hardening): commit 12ecec2 fixes the corroborated non-severe rows — one
+  `LossRange` per contiguous drop, critical loss for a dialog evicted beyond the quota, a wait that
+  reports the caller's cursor, `dialog_pending` defaulting to the start of retained history, a
+  timeout bound, a stream-owned task observation (`trackTask`), and resync outcomes that separate
+  `applied`, `unsupported_method`, a snapshot without a `seq`, and a local
+  `capabilities_unavailable` refusal. Commit 83eaa01 aligns `docs/architecture.md` §3/§6 and
+  `docs/protocols.md` §5.4 with the shipped behaviour. Checks at the tip: `pnpm typecheck`,
+  `pnpm lint`, `prettier --check .` clean; `pnpm vitest run` → 22 files, 399 tests.
+- L11 (Judgment Day, round 1 re-judgment): scoped re-judgment dispatched against HEAD 83eaa01 for
+  the three frozen severe IDs only, with the fix diff `git diff 472a936..HEAD`; both judges resolve
+  each ID as verified, corroborated, or regression. Round two exists if any ID survives.
+- L12 (Judgment Day, terminal): both judges independently resolved every frozen severe ID
+  `verified` (`JD-A-001`, `JD-A-002`, `JD-A-003`), so no severe row survived round one and no
+  second round exists. Final verification at `83eaa01`: `pnpm typecheck`, `pnpm lint`,
+  `prettier --check .` clean, `pnpm vitest run` → 22 files, 399 tests passed. Terminal judgment:
+  `JUDGMENT: APPROVED`. The judgment creates no delivery authority: push, pull request, and merge
+  remain the user's decisions.
 - L3 (orchestrator, decision): dialog answer transport stays out of scope (#6, parallel workstream).
   The stream observes dialog arrivals and exposes them as protected events plus a `dialog_pending`
   wait target, so acceptance criterion "wait for dialog arrival" is met without inventing a pending
