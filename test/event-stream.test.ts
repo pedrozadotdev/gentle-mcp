@@ -722,6 +722,55 @@ describe('closing the stream', () => {
     expect(stream.read().lost).toEqual(status.losses);
   });
 
+  it('does not merge dialog runs across a dropped record', () => {
+    const stream = new SessionEventStream({
+      sessionId: SESSION_ID,
+      capacity: 17,
+      protectedDialogs: 16,
+    });
+    stream.publish(dialog('first')); // seq 1
+    stream.publish(record(0)); // seq 2
+    stream.publish(dialog('second')); // seq 3
+    for (let seq = 4; seq <= 17; seq += 1) {
+      stream.publish(dialog(`filler-${String(seq)}`));
+    }
+    stream.publish(record(1)); // seq 18
+
+    // The dialog, the record and the dialog all leave together. Two dialog ranges
+    // never merge across the ordinary one between them (P2, S7).
+    expect(stream.status().losses).toEqual([
+      { from: 1, to: 1, count: 1, critical: true },
+      { from: 2, to: 2, count: 1, critical: false },
+      { from: 3, to: 3, count: 1, critical: true },
+    ]);
+    expect(stream.status().dropped).toBe(3);
+    expect(stream.status().droppedCritical).toBe(2);
+  });
+
+  it('classifies a request, retirement, and record in one eviction wave', () => {
+    const stream = new SessionEventStream({
+      sessionId: SESSION_ID,
+      capacity: 24,
+      protectedDialogs: 23,
+    });
+    stream.publish(dialog('retiring')); // seq 1
+    stream.retireDialog('retiring'); // seq 2
+    stream.publish(record(0)); // seq 3
+    for (let seq = 4; seq <= 24; seq += 1) {
+      stream.publish(dialog(`filler-${String(seq)}`));
+    }
+    stream.publish(dialog('new')); // seq 25
+
+    // The request and its retirement are contiguous dialogs, so they are one
+    // critical range; the record beside them is its own ordinary range (P2, S7).
+    expect(stream.status().losses).toEqual([
+      { from: 1, to: 2, count: 2, critical: true },
+      { from: 3, to: 3, count: 1, critical: false },
+    ]);
+    expect(stream.status().dropped).toBe(3);
+    expect(stream.status().droppedCritical).toBe(2);
+  });
+
   it('keeps a retirement critical when it shares a batch with an ordinary record', () => {
     const stream = new SessionEventStream({
       sessionId: SESSION_ID,

@@ -10,6 +10,7 @@
  * room for an ordinary event (S6). When every retained event is protected the
  * ring still stays bounded and reports the eviction as critical.
  */
+import { EventsError } from './errors.js';
 import type { SessionEvent } from './types.js';
 
 /** One retained event plus the reason it may not be evicted. */
@@ -105,16 +106,21 @@ export class EventRing {
   }
 
   /**
-   * Appends one event.
+   * Appends one event, after the caller reserved room with
+   * {@link EventRing.reserve}.
    *
-   * The caller must have reserved room with {@link EventRing.reserve}; pushing
-   * without room would otherwise make the ring exceed its bound silently.
+   * A push into a full ring is a programming error, not a recoverable state: the
+   * ring cannot both keep its bound and take the event, and evicting on its own
+   * would drop an event nobody accounted for — including a protected dialog, which
+   * would then be missing from the loss history. It refuses instead, so the bound
+   * and the accounting can never disagree (S7, D3).
    */
   push(event: SessionEvent, options: { readonly protect?: boolean } = {}): void {
     if (this.#slots.length >= this.capacity) {
-      // Defensive: a caller that skipped `reserve` must not turn the ring
-      // unbounded. The oldest record is the least valuable one.
-      this.#evict(1);
+      throw new EventsError(
+        'invalid_bound',
+        `EventRing.push needs a reserved slot: ${String(this.#slots.length)} events retained at capacity ${String(this.capacity)}`,
+      );
     }
     const protect = options.protect === true && this.#protectedCount < this.maxProtected;
     if (protect) {
