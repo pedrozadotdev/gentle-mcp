@@ -310,6 +310,19 @@ Routing rules:
   evicted only when nothing else can be, which is logged at `error`.
   This is a handoff buffer, not a store: session event history, sequence numbers, retention, loss
   accounting for a slow MCP client and event retrieval stay with `src/events/` (#7).
+- **What a subscriber may do** (`shipped (Wave 1, #2)`). A handler runs on the event loop, so the
+  contract is explicit: do lightweight, non-blocking work; no CPU-intensive synchronous work; the
+  transport never awaits asynchronous work and only watches the single promise a handler returns for
+  rejection; every other promise a handler starts is its own to handle; CPU-bound work belongs in a
+  worker or another isolated execution mechanism. Deferral buys ordering and a clean boundary between
+  parsing and fan-out — **not** CPU isolation. A handler that blocks the loop still delays later
+  turns, and that limitation is stated rather than scheduled away.
+- **A critical event that cannot be delivered fails the transport** (`shipped (Wave 1, #2)`). When
+  the handoff queue is full of critical events, one must still be evicted to keep memory bounded, so
+  the transport reports `event_overflow`, fails the pending requests and transitions to `failed`.
+  A dialog nobody can answer would otherwise leave a session waiting indefinitely; the child is not
+  killed (its stream is intact) and `shutdown()` still runs the full cascade. Ordinary overflow stays
+  bounded and is reported as a warning.
 - **The reader keeps draining.** A slow MCP client never applies backpressure to the child's stdout:
   dropping-oldest with an explicit loss record is preferable to stalling the child and losing the
   protocol plane.

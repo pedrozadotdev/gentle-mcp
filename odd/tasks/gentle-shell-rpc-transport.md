@@ -82,6 +82,16 @@ owns it. Code and tests only for the transport plane, plus the documentation tha
   and that is logged at `error`. This isolates subscriber *work*, not CPU: a handler that blocks the
   event loop still delays later turns. Session history, sequence numbers, retention and retrieval stay
   with `src/events/` (#7); the transport buffer is a handoff, not a store.
+- **Subscriber contract, stated rather than assumed.** Handlers must be lightweight and
+  non-blocking, must not run CPU-intensive synchronous work, are never awaited, must handle every
+  promise they start, and must delegate CPU-bound work to a worker. Deferral buys ordering and a
+  boundary, **not** CPU isolation: one thread, so a blocking handler still delays later turns.
+- **A critical event that cannot be delivered fails the transport.** When the handoff queue is full
+  of critical events, one must still be evicted to keep memory bounded, so the transport reports
+  `event_overflow`, fails the pending requests, and transitions to `failed`. Otherwise a session
+  could wait indefinitely for a dialog nobody can see. The child is left alive — its stream is
+  intact — and `shutdown()` still runs the full cascade, so nothing is orphaned. Ordinary overflow
+  stays bounded and warns.
 - **A late response is discarded, never re-matched** (`docs/architecture.md:386`): timed-out,
   cancelled, or unknown `id`s are logged at `debug` and dropped, not treated as desync.
 - **A refused registration must be known synchronously.** `RequestCorrelator.register` returns a
@@ -287,4 +297,24 @@ owns it. Code and tests only for the transport plane, plus the documentation tha
   dispatch turn (state, exit and desync events now arrive a macrotask later); the event log itself is
   unchanged.
 - L25 (verification, parent): `pnpm test` 152/152, `pnpm typecheck`, `pnpm lint`,
+  `pnpm exec prettier --check .` and `pnpm build` all exit 0.
+
+- L26 (final isolation round): the contract is now explicit in `subscribers.ts` and in
+  `docs/architecture.md` §6 — lightweight non-blocking handlers, no CPU-intensive synchronous work,
+  asynchronous work never awaited, every promise a handler starts is its own to handle, CPU-bound
+  work in a worker. Both documents say plainly that `setImmediate` gives ordering and a boundary, not
+  CPU isolation, so a blocking handler still delays later turns.
+- L27 (decision, parent): a critical event that cannot be delivered now fails the transport instead of
+  being evicted quietly. Bounded memory still wins — one critical event must go when the queue holds
+  only critical ones — but the loss becomes `event_overflow`: pending requests fail, the state goes
+  `failed`, and the log says a dialog may never arrive. Without that, a session could wait forever for
+  a question it cannot see. The child is not killed (the stream is intact) and `shutdown()` still runs
+  the cascade, so this adds no orphan path.
+- L28 (tests, parent): a cross-chunk integration test writes an unsolicited event and then the
+  correlated response in two separate stdout writes, with an async subscriber whose promise never
+  resolves; the response still correlates and the subscriber never resumes. A second test proves the
+  critical-overflow path: two dialogs in one write with a buffer of one fail the transport with
+  `event_overflow`, reject the in-flight request and log the loss. The fixture's temporary
+  `dialogCount` knob was removed again once the seam-driven test replaced it.
+- L29 (verification, parent): `pnpm test` 154/154, `pnpm typecheck`, `pnpm lint`,
   `pnpm exec prettier --check .` and `pnpm build` all exit 0.
