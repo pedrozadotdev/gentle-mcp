@@ -1,0 +1,153 @@
+# Feature: Observation and supervision tools (Issue #9, Roadmap Wave 4)
+
+Complete the practical observation and supervision surface for managed Gentle Shell sessions using
+only Desktop RPC methods the session actually advertises. Issue #8 already shipped the core MCP
+surface, including the first agent, job, change, and diff tools; this feature adds the remaining
+safe read-only adapters, job cancellation, bounded output metadata, capability metadata on errors,
+snapshot/diff normalization, and safe child-session listing/switching.
+
+## Specs
+
+Verbatim issue #9 requirements:
+
+- S1 — "Complete the practical observation/supervision surface using Gentle Shell Desktop RPC capabilities."
+- S2 — "Implement typed adapters for capabilities that are advertised by the current session, such as:"
+- S3 — "list subagents, cancel subagent, retrieve subagent/thread details."
+- S4 — "list jobs, cancel jobs, retrieve job output."
+- S5 — "list/switch sessions where supported by Gentle Shell's own protocol and compatible with the managed process model."
+- S6 — "inspect status snapshots, configuration, profiles, permission mode, review mode, usage/cost/stats, todo, and activity where advertised."
+- S7 — "inspect changed files and diffs where advertised."
+- S8 — "Decide which operations are safe to expose in the first release; do not expose arbitrary configuration mutation by default."
+- S9 — "Handle pagination/large results and bound output sizes."
+- S10 — "Include capability metadata in errors so an external agent can adapt."
+- S11 — "Keep session switching semantics safe: managed MCP session identity must not unexpectedly point to another underlying Gentle Shell session. Explicitly document and test any supported mapping."
+- S12 — "Capability present/absent."
+- S13 — "Large output truncation with explicit metadata."
+- S14 — "Agent/job identity validation."
+- S15 — "Session switch isolation."
+- S16 — "Snapshot and diff response normalization."
+- S17 — "External agent can inspect agents, jobs, status, changes, and supported outputs without shell scraping."
+- S18 — "No unsupported RPC methods are assumed."
+- S19 — "Large outputs are bounded and include enough information to fetch additional content when supported."
+- S20 — "Wave 2 Desktop RPC client and Wave 4 MCP tool registration."
+
+## Locked decisions
+
+- D1 — Issue #8 already ships `gentle_list_agents`, `gentle_get_agent_thread`,
+  `gentle_cancel_agent`, `gentle_list_jobs`, `gentle_get_job_output`, `gentle_get_changes`,
+  `gentle_get_diff`, and `gentle_get_status` (with `sections` snapshot selection). This feature
+  keeps their method forwarding and preserves their tests.
+- D2 — First-release surface is read-only inspection plus two explicitly bounded actions:
+  `cancel_job` and `switch_session`. No configuration, permission, review, profile, credential,
+  telemetry, background-policy, or usage-refresh mutation is exposed by default. `apply_profile`,
+  `clear_profile_binding`, `set_*`, `refresh_*`, and `reload_credentials` stay unexposed.
+- D3 — New tools, one Desktop RPC method each, gated by advertised capabilities:
+  - `gentle_cancel_job({sessionId, jobId})` → `cancel_job {id}`
+  - `gentle_list_child_sessions({sessionId, scope?, limit?, cursor?})` → `list_sessions`
+  - `gentle_switch_child_session({sessionId, targetSessionId, scope?})` → `switch_session {id, scope?}`
+  - `gentle_get_config({sessionId, store})` → `get_config {store}`
+  - `gentle_get_permission_mode({sessionId})` → `get_permission_mode {}`
+  - `gentle_get_review_mode({sessionId})` → `get_review_mode {}`
+  - `gentle_get_usage_stats({sessionId, range?, scope?})` → `get_usage_stats {range?, scope?}`
+  - `gentle_get_subscription_usage({sessionId, provider?})` → `get_subscription_usage {provider?}`
+  - `gentle_get_profile_binding({sessionId})` → `get_profile_binding {}`
+- D4 — Error envelope carries capability metadata. `DesktopRpcError` gains an optional
+  `capabilities` snapshot (`state`, `methods`, `events`) captured from the session's cached
+  contract when the error is raised; `toToolErrorBody` copies it to `ToolErrorBody.capabilities`.
+  A session that does not advertise a method therefore receives `unsupported_method` with the
+  advertised method list, and an undiscovered or failed probe reports its capability state.
+- D5 — Output is bounded at the MCP boundary as well as by the child. `get_job_output` and
+  `get_change_diff` normalize `truncated` and enforce explicit byte/character limits; any other
+  forwarded answer whose serialized JSON exceeds 256 KiB is replaced by an explicit truncated
+  envelope carrying `originalBytes`, `limitBytes`, `returnedBytes`, a safe preview, and a
+  continuation note. `list_child_sessions` forwards `scope`, `limit` (1–50), and `cursor`, and
+  returns the child's `nextCursor` unchanged for pagination.
+- D6 — Snapshot normalization accepts both the legacy flat section payload used by the existing
+  Desktop client tests and the current Gentle Shell payload
+  `{sequence, state: {config, session: {<sections>}}}`. The normalized model keeps `requested`,
+  `sections`, `missing`, `unparsed`, and `seq` (from `sequence` when `seq` is absent).
+- D7 — Diff normalization returns a stable object with `root`, `path`, `diff` (string),
+  `truncated` (boolean), and `bytes` (UTF-8 byte length of the returned diff), preserving child
+  fields; oversized diffs are cut on a UTF-8 character boundary and marked `truncated: true`.
+- D8 — Child-session switching never changes the managed MCP session id or the session manager
+  mapping. `gentle_switch_child_session` returns the unchanged MCP `sessionId`, a `child` block
+  (`targetSessionId`, `currentSessionId`, `changed`, `cancelled`), and the child's `data`. The
+  underlying Gentle Shell session changes; the managed child process, workspace, and MCP handle
+  stay the same. A successful switch resets Desktop event sequence tracking and clears cached
+  Desktop capabilities so the next call re-probes the replacement session's contract. Event
+  history retained before the switch stays under the same managed session id and is documented as
+  pre-switch evidence; `gentle_get_status` with snapshot sections is the refresh path.
+
+## Tasks
+
+- T1 — Feature document, Engram mirror, and visible todo — parent — this commit
+- T2 — Capability metadata on Desktop errors, output bounds, snapshot/diff normalization, and
+  focused tests — worker — commit pending
+- T3 — Job cancellation and read-only inspection tools (config, permission, review, usage,
+  subscription usage, profile binding) with identity/bounds/capability tests — worker — commit
+  pending
+- T4 — Safe child-session list/switch tools with isolation, pagination, and switch-reset tests —
+  worker — commit pending
+- T5 — Documentation update (README, protocols/architecture notes, tool surface), final gates,
+  OCR review evidence, and feature log — parent — commit pending
+
+## Log
+
+- L1 (user, verbatim): "Implement Issue #${1} following the roadmap (Issue #14) in this
+  repository.
+
+  ## Scope and workflow
+
+  1. Follow Organic Driven Development. Explore what already exists before writing. For a large
+     change, create the feature document under `odd/tasks/` with verbatim specs, task rows, and a
+     log. Treat the issue text and its acceptance criteria as the requirements and keep them verbatim.
+  2. Work in reviewable slices. Each slice ends with a conventional commit on the feature branch,
+     with tests and docs alongside the behavior. Never leave a slice uncommitted for review.
+  3. Before any OCR pass, make the cheap gates green: `pnpm format:check`, `pnpm lint`,
+     `pnpm typecheck`, `pnpm test`, `pnpm build`, and `npx fallow audit` when the repo is TypeScript.
+     These strip mechanical findings (dead exports, unused class members, import errors) so the paid
+     review only sees what needs judgment.
+
+  ## Review with the open-code-review skill, per commit and bounded
+
+  - Review each commit slice on its own with `ocr review --commit <sha>`, never the whole workspace
+    and never the whole diff from main. A workspace review re-reviews every uncommitted line on
+    every pass; that is what made a previous run cost 2h40m for one issue.
+  - First pass of a slice, with analysis:
+    `ocr review --commit <sha> --audience agent --analysis --format json --output /tmp/ocr-${1}-<sha>-1.json --background "<what this slice does and the contract it must keep>"`.
+  - Treat every finding as a claim: verify it against the code first, fix what is real, and record why
+    for anything you reject. Fix all verified findings of any severity in one batch, then commit the
+    fixes as their own commit (same slice scope).
+  - Confirmation pass, WITHOUT `--analysis`, on that fix commit only:
+    `ocr review --commit <fix-sha> --audience agent --format json --output /tmp/ocr-${1}-<fix-sha>-2.json`.
+  - Hard limits: at most 2 OCR passes per commit slice, at most 6 passes total for the issue. Never
+    start a third pass on a slice. Never re-run a pass that returned no findings or only low-severity
+    findings.
+  - Stop rule: after a slice's second pass, fix only medium and high findings; record any remaining
+    low findings in the feature document's log as accepted and stop. Report them instead of looping.
+  - Skip OCR for commits that only touch docs, the ODD feature document, or a single test assertion;
+    say so in the report.
+  - If a concern genuinely spans slices, run one whole-branch pass at the very end with
+    `ocr review --from main --to HEAD --audience agent --format json`, at most once.
+  - Record the review evidence in the feature document's log: each pass, its findings, and what
+    changed.
+
+  ## Report at the end, in this order
+
+  1. What shipped per slice, with commit hashes and the test evidence for each.
+  2. Every OCR finding: severity, verified or rejected with the reason, and what changed.
+  3. The OCR passes you ran, their durations, and the total time.
+  4. Any finding left open, and any check that could not run.
+
+  Do not push or open a pull request unless I ask."
+- L2 (evidence, parent): branch `issue-9` at `55e023a` (merge of issue #8), clean tree. Issue #9
+  and roadmap #14 read with `gh issue view`. Existing `src/mcp/tools/` already registers 21 tools;
+  `src/desktop/client.ts` enforces per-method capability gating and resets sequence on
+  `switch_session`; `src/desktop/snapshot.ts` currently reads flat sections and `seq`.
+- L3 (evidence, parent): installed Gentle Shell `gentle-pi@5.3.0` Desktop RPC docs
+  (`docs/desktop-rpc.md`) document the actual method parameter and response shapes used by the new
+  adapters: `list_sessions {scope?, limit?, cursor?}`, `switch_session {id, scope?}`,
+  `get_config {store}`, `get_permission_mode {}`, `get_review_mode {}`,
+  `get_usage_stats {range?, scope?}`, `get_subscription_usage {provider?}`,
+  `get_profile_binding {}`, `cancel_job {id}`, and the current snapshot shape
+  `{sequence, state: {session: {...}}}`.
