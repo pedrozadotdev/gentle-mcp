@@ -105,12 +105,12 @@ planned.
 
 ## Tasks
 
-- T1 `odd/tasks/managed-sessions.md` + Engram mirror + todo list — S1–S31 — parent — commit (folded into the workspace slice)
-- T2 `src/sessions/errors.ts`, `src/sessions/workspace.ts` + `test/workspace.test.ts` — S7, S13, S17, S24–S28 — parent (inline), test-first — commit pending
-- T3 `src/sessions/version-probe.ts`, `test/fixtures/fake-version-probe.mjs` + `test/version-probe.test.ts` — S23 — parent (inline), test-first — commit pending
-- T4 `src/sessions/session.ts`, `src/sessions/manager.ts`, `src/sessions/index.ts` + `test/managed-sessions.test.ts` — S1–S6, S8–S12, S14–S16, S18–S22, S29–S31 — parent (inline), test-first — commit pending
-- T5 `README.md`, `docs/architecture.md`, `docs/security.md`, `docs/protocols.md` status rows for the shipped sessions module — S1, S7, S23, S24–S26 — parent — commit pending
-- T6 verification (format, lint, typecheck, test, build) — all — parent — evidence in Log
+- T1 `odd/tasks/managed-sessions.md` + Engram mirror + todo list — S1–S31 — parent — commit e920a00
+- T2 `src/sessions/errors.ts`, `src/sessions/workspace.ts` + `test/workspace.test.ts` — S7, S13, S17, S24–S28 — parent (inline), test-first — commit cf45da5
+- T3 `src/sessions/version-probe.ts`, `test/fixtures/fake-version-probe.mjs` + `test/version-probe.test.ts` — S23 — parent (inline), test-first — commit 712e91c
+- T4 `src/sessions/session.ts`, `src/sessions/manager.ts`, `src/sessions/index.ts` + `test/managed-sessions.test.ts` — S1–S6, S8–S12, S14–S16, S18–S22, S29–S31 — parent (inline), test-first — commits e55e8ef + 3e6d327
+- T5 `README.md`, `docs/architecture.md`, `docs/security.md` status and behaviour rows for the shipped session plane — S1, S7, S23, S24–S26 — parent (delegated writer, context backstop) — commit 2b94ed5
+- T6 verification (format, lint, typecheck, test, build) + this record — all — parent — evidence in L12
 
 ## Log
 
@@ -132,3 +132,29 @@ planned.
 - L6 (decision, parent): the probe runner lives in `src/sessions/version-probe.ts` and reuses the
   transport's `SpawnFunction` seam, so it is unit-testable without a real `gentle-shell` and can
   never use a shell (`docs/security.md` §5.3).
+- L7 (decision, parent): D1 is honoured in code and in tests: `session.state` is the transport's
+  state, and no test or manager path assigns `waiting_for_input`. Recorded because S4 names it and
+  a reader of the issue alone would expect it.
+- L8 (decision, parent): D5 is implemented as a counted per-workspace reservation plus a reserved
+  slot counter, both claimed in one synchronous turn. A test proves the losing concurrent creation
+  spawns nothing (spawn seam counted) and that `allowSharedWorkspace: true` permits two concurrent
+  creations on one workspace — recorded because the first implementation refused those, which the
+  policy must not do.
+- L9 (decision, parent): the compat gate has no bypass. A `requireCompatibleShell: false` escape was
+  planned in D8 and dropped: every spawn is gated, and tests inject a probe instead of disabling it.
+- L10 (evidence, RED then GREEN): `test/workspace.test.ts` 21/21 (RED: module not found),
+  `test/version-probe.test.ts` 9/9 (RED: module not found, then the missing executable bit was the
+  only real failure), `test/managed-sessions.test.ts` 17/17 (RED: module not found). The probe
+  fixture ships with mode 100755 like `test/fixtures/fake-rpc-child.mjs`.
+- L11 (commit slice): T1 e920a00 (134), T2 cf45da5 (503), T3 712e91c (381), T4 e55e8ef (1 106) +
+  3e6d327 (34, the shared describer), T5 2b94ed5 (131). Total 2 255 authored lines across six
+  commits — past the ~400-line slice. The overrun is concentrated in e55e8ef, where one registry
+  module carries every acceptance criterion of the issue and splitting it would have separated one
+  module's tests from its behaviour. Delivery shape (a single PR or chained slices) stays the
+  human's decision at publish time; nothing was pushed.
+- L12 (evidence, verification): `pnpm format:check` clean, `pnpm lint` no issues, `pnpm typecheck`
+  clean, `pnpm test` 202 passed / 11 files, `pnpm build` emitted `dist/sessions/`. The suite count
+  includes the 21 workspace, 9 probe, and 17 session tests added here.
+- L13 (decision, parent): `docs/protocols.md` needed no change and T5 dropped it: it owns wire-level
+  detail, and `grep -F 'planned (#3'` over `README.md` and `docs/` is empty after T5.
+
