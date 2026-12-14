@@ -1,0 +1,344 @@
+/**
+ * Wait primitives (issue #7, S8-S10).
+ *
+ * A wait must resolve from retained evidence already in the buffer, from a
+ * future event, from a bounded timeout, or from cancellation — and it must say
+ * `cursor_lost` when it cannot honestly answer.
+ */
+import { describe, expect, it } from 'vitest';
+
+import { EventsError } from '../src/events/errors.js';
+import { SessionEventStream } from '../src/events/stream.js';
+import type { SessionEventPayload } from '../src/events/types.js';
+
+const SESSION_ID = 'session-1';
+
+function record(index: number): SessionEventPayload {
+  return { kind: 'child_record', record: { type: 'note', index } };
+}
+
+function exit(): SessionEventPayload {
+  return {
+    kind: 'process_exit',
+    exit: { code: 0, signal: null, at: new Date(0).toISOString() },
+    state: 'stopped',
+  };
+}
+
+describe('wait for a future event', () => {
+  it('resolves when a matching event is published', async () => {
+    const stream = new SessionEventStream({ sessionId: SESSION_ID });
+    const pending = stream.wait({
+      since: 0,
+      target: { kind: 'event_kinds', kinds: ['child_record'] },
+      timeoutMs: 1_000,
+    });
+
+    stream.publish(record(1));
+    const result = await pending;
+
+    expect(result.outcome).toBe('matched');
+    expect(result.events.map((event) => event.seq)).toEqual([1]);
+    expect(result.cursor).toBe(1);
+    expect(result.status.lastSeq).toBe(1);
+    expect(result.lost).toEqual([]);
+  });
+
+  it('collects up to the requested number of matches', async () => {
+    const stream = new SessionEventStream({ sessionId: SESSION_ID });
+    const pending = stream.wait({
+      since: 0,
+      target: { kind: 'event_kinds', kinds: ['child_record'] },
+      limit: 2,
+      timeoutMs: 1_000,
+    });
+
+    stream.publish(record(1));
+    stream.publish(record(2));
+    stream.publish(record(3));
+    const result = await pending;
+
+    expect(result.outcome).toBe('matched');
+    expect(result.events.map((event) => event.seq)).toEqual([1, 2]);
+    expect(result.cursor).toBe(2);
+  });
+
+  it('matches the named lifecycle targets', async () => {
+    const stream = new SessionEventStream({ sessionId: SESSION_ID });
+    const exitWait = stream.wait({
+      since: 0,
+      target: { kind: 'process_exit' },
+      timeoutMs: 1_000,
+    });
+
+    stream.publish(exit());
+    const result = await exitWait;
+
+    expect(result.outcome).toBe('matched');
+    expect(result.events[0]?.kind).toBe('process_exit');
+  });
+
+  it('matches a session state transition', async () => {
+    const stream = new SessionEventStream({ sessionId: SESSION_ID });
+    const stateWait = stream.wait({
+      since: 0,
+      target: { kind: 'session_state', states: ['failed'] },
+      timeoutMs: 1_000,
+    });
+
+    stream.publish({ kind: 'session_state', state: 'idle', previous: 'busy' });
+    stream.publish({ kind: 'session_state', state: 'failed', previous: 'idle' });
+    const result = await stateWait;
+
+    expect(result.outcome).toBe('matched');
+    expect(result.events).toHaveLength(1);
+    expect(result.events[0]?.kind).toBe('session_state');
+  });
+});
+
+describe('wait for an already-pending condition', () => {
+  it('returns immediately for a retained match after the cursor', async () => {
+    const stream = new SessionEventStream({ sessionId: SESSION_ID });
+    stream.publish(record(1));
+
+    const result = await stream.wait({
+      since: 0,
+      target: { kind: 'event_kinds', kinds: ['child_record'] },
+      timeoutMs: 1_000,
+    });
+
+    expect(result.outcome).toBe('matched');
+    expect(result.events.map((event) => event.seq)).toEqual([1]);
+    expect(result.elapsedMs).toBe(0);
+  });
+
+  it('returns immediately for a pending dialog', async () => {
+    const stream = new SessionEventStream({ sessionId: SESSION_ID });
+    stream.publish({
+      kind: 'dialog_requested',
+      dialogId: 'dialog-1',
+      method: 'confirm',
+      record: { type: 'extension_ui_request', id: 'dialog-1', method: 'confirm' },
+    });
+
+    const result = await stream.wait({
+      since: 0,
+      target: { kind: 'dialog_pending' },
+      timeoutMs: 1_000,
+    });
+
+    expect(result.outcome).toBe('matched');
+    expect(result.events).toHaveLength(1);
+    expect(result.events[0]?.kind).toBe('dialog_requested');
+  });
+
+  it('does not resolve for a dialog the caller has already seen', async () => {
+    const stream = new SessionEventStream({ sessionId: SESSION_ID });
+    const dialog = stream.publish({
+      kind: 'dialog_requested',
+      dialogId: 'dialog-1',
+      method: 'confirm',
+      record: { type: 'extension_ui_request', id: 'dialog-1', method: 'confirm' },
+    });
+
+    const result = await stream.wait({
+      since: dialog.seq,
+      target: { kind: 'dialog_pending' },
+      timeoutMs: 25,
+    });
+
+    expect(result.outcome).toBe('timeout');
+    expect(result.events).toEqual([]);
+  });
+
+  it('does not resolve for a retired dialog', async () => {
+    const stream = new SessionEventStream({ sessionId: SESSION_ID });
+    stream.publish({
+      kind: 'dialog_requested',
+      dialogId: 'dialog-1',
+      method: 'confirm',
+      record: { type: 'extension_ui_request', id: 'dialog-1', method: 'confirm' },
+    });
+    stream.retireDialog('dialog-1');
+
+    const result = await stream.wait({
+      since: 0,
+      target: { kind: 'dialog_pending' },
+      timeoutMs: 25,
+    });
+
+    expect(result.outcome).toBe('timeout');
+  });
+});
+
+describe('timeout and cancellation', () => {
+  it('reports a timeout with the status the caller may advance to', async () => {
+    const stream = new SessionEventStream({ sessionId: SESSION_ID });
+    stream.publish(record(1));
+
+    const result = await stream.wait({
+      since: 1,
+      target: { kind: 'process_exit' },
+      timeoutMs: 20,
+    });
+
+    expect(result.outcome).toBe('timeout');
+    expect(result.events).toEqual([]);
+    expect(result.cursor).toBe(1);
+    expect(result.status.lastSeq).toBe(1);
+    expect(stream.status().waiters).toBe(0);
+  });
+
+  it('resolves a zero-timeout wait without registering it', async () => {
+    const stream = new SessionEventStream({ sessionId: SESSION_ID });
+    const result = await stream.wait({
+      since: 0,
+      target: { kind: 'process_exit' },
+      timeoutMs: 0,
+    });
+
+    expect(result.outcome).toBe('timeout');
+    expect(stream.status().waiters).toBe(0);
+  });
+
+  it('cancels only the observation when its signal aborts', async () => {
+    const stream = new SessionEventStream({ sessionId: SESSION_ID });
+    const controller = new AbortController();
+    const pending = stream.wait({
+      since: 0,
+      target: { kind: 'process_exit' },
+      timeoutMs: 1_000,
+      signal: controller.signal,
+    });
+
+    controller.abort();
+    const result = await pending;
+
+    expect(result.outcome).toBe('aborted');
+    expect(stream.status().waiters).toBe(0);
+    // The stream is untouched: the cancelled observation says nothing about work.
+    expect(stream.closed).toBe(false);
+    expect(await stream.wait({ since: 0, target: { kind: 'any' }, timeoutMs: 10 })).toMatchObject({
+      outcome: 'timeout',
+    });
+  });
+
+  it('resolves straight away for an already-aborted signal', async () => {
+    const stream = new SessionEventStream({ sessionId: SESSION_ID });
+    const result = await stream.wait({
+      since: 0,
+      target: { kind: 'process_exit' },
+      timeoutMs: 1_000,
+      signal: AbortSignal.abort(),
+    });
+
+    expect(result.outcome).toBe('aborted');
+  });
+
+  it('retires pending waits when the stream closes', async () => {
+    const stream = new SessionEventStream({ sessionId: SESSION_ID });
+    const pending = stream.wait({
+      since: 0,
+      target: { kind: 'process_exit' },
+      timeoutMs: 1_000,
+    });
+
+    stream.close('session stopped');
+    const result = await pending;
+
+    expect(result.outcome).toBe('closed');
+    expect(result.status.closed).toBe(true);
+  });
+});
+
+describe('cursor loss is explicit', () => {
+  it('answers cursor_lost when the cursor predates retained history', async () => {
+    const stream = new SessionEventStream({
+      sessionId: SESSION_ID,
+      capacity: 8,
+      protectedDialogs: 0,
+    });
+    for (let index = 0; index < 30; index += 1) {
+      stream.publish(record(index));
+    }
+
+    const result = await stream.wait({
+      since: 0,
+      target: { kind: 'process_exit' },
+      timeoutMs: 50,
+    });
+
+    expect(result.outcome).toBe('cursor_lost');
+    expect(result.lost.length).toBeGreaterThan(0);
+    expect(result.events).toEqual([]);
+    expect(stream.status().dropped).toBeGreaterThan(0);
+  });
+
+  it('answers cursor_lost when the range a wait depended on is evicted', async () => {
+    const stream = new SessionEventStream({
+      sessionId: SESSION_ID,
+      capacity: 8,
+      protectedDialogs: 0,
+      now: () => 0,
+    });
+    stream.publish(record(0));
+    const since = stream.lastSeq;
+    const pending = stream.wait({
+      since,
+      target: { kind: 'process_exit' },
+      timeoutMs: 1_000,
+    });
+
+    for (let index = 0; index < 30; index += 1) {
+      stream.publish(record(index));
+    }
+    const result = await pending;
+
+    expect(result.outcome).toBe('cursor_lost');
+    expect(result.lost[0]?.from).toBeLessThanOrEqual(since + 1);
+    expect(stream.status().waiters).toBe(0);
+  });
+
+  it('does not answer cursor_lost when the cursor is inside retained history', async () => {
+    const stream = new SessionEventStream({ sessionId: SESSION_ID });
+    stream.publish(record(1));
+
+    const result = await stream.wait({
+      since: 1,
+      target: { kind: 'process_exit' },
+      timeoutMs: 20,
+    });
+
+    expect(result.outcome).toBe('timeout');
+    expect(result.lost).toEqual([]);
+  });
+});
+
+describe('wait admission', () => {
+  it('refuses an invalid query with a typed error', () => {
+    const stream = new SessionEventStream({ sessionId: SESSION_ID });
+
+    expect(() => stream.wait({ since: -1, target: { kind: 'any' } })).toThrow(EventsError);
+    expect(() => stream.wait({ target: { kind: 'any' }, limit: 0 })).toThrow(EventsError);
+    expect(() => stream.wait({ target: { kind: 'any' }, timeoutMs: Number.NaN })).toThrow(
+      EventsError,
+    );
+  });
+
+  it('refuses more concurrent waits than its bound', async () => {
+    const stream = new SessionEventStream({ sessionId: SESSION_ID, maxWaiters: 1 });
+    const first = stream.wait({
+      since: 0,
+      target: { kind: 'process_exit' },
+      timeoutMs: 1_000,
+    });
+
+    expect(() =>
+      stream.wait({ since: 0, target: { kind: 'process_exit' }, timeoutMs: 1_000 }),
+    ).toThrow(EventsError);
+    expect(stream.status().waiters).toBe(1);
+
+    stream.close('done');
+    await expect(first).resolves.toMatchObject({ outcome: 'closed' });
+  });
+});

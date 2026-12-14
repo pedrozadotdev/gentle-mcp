@@ -1,0 +1,270 @@
+/**
+ * The ordered, bounded event stream (issue #7, S1-S7).
+ *
+ * These tests pin the properties a controller depends on: monotonic local
+ * sequence numbers, explicit loss accounting, bounded memory, and a dialog that
+ * survives an ordinary-event overflow.
+ */
+import { describe, expect, it } from 'vitest';
+
+import { EventsError } from '../src/events/errors.js';
+import { SessionEventStream } from '../src/events/stream.js';
+import type { SessionEventPayload } from '../src/events/types.js';
+
+const SESSION_ID = 'session-1';
+const BASE_MS = 1_700_000_000_000;
+
+function clock(): { now: () => number; tick: (ms?: number) => void } {
+  let current = BASE_MS;
+  return {
+    now: () => current,
+    tick: (ms = 1) => {
+      current += ms;
+    },
+  };
+}
+
+function record(index: number): SessionEventPayload {
+  return { kind: 'child_record', record: { type: 'note', index } };
+}
+
+function sessionState(): SessionEventPayload {
+  return { kind: 'session_state', state: 'busy', previous: 'idle' };
+}
+
+describe('session event stream ordering', () => {
+  it('assigns monotonic local sequence numbers and ISO timestamps', () => {
+    const time = clock();
+    const stream = new SessionEventStream({ sessionId: SESSION_ID, now: time.now });
+
+    const first = stream.publish(record(1));
+    time.tick(250);
+    const second = stream.publish(record(2));
+
+    expect(first.seq).toBe(1);
+    expect(second.seq).toBe(2);
+    expect(first.at).toBe(new Date(BASE_MS).toISOString());
+    expect(second.at).toBe(new Date(BASE_MS + 250).toISOString());
+    expect(stream.lastSeq).toBe(2);
+  });
+
+  it('preserves publish order in every read, even with a kind filter', () => {
+    const stream = new SessionEventStream({ sessionId: SESSION_ID });
+
+    stream.publish(record(1));
+    stream.publish(sessionState());
+    stream.publish(record(2));
+
+    const page = stream.read();
+    expect(page.events.map((event) => event.seq)).toEqual([1, 2, 3]);
+
+    const filtered = stream.read({ kinds: ['child_record'] });
+    expect(filtered.events.map((event) => event.seq)).toEqual([1, 3]);
+    expect(filtered.cursor).toBe(3);
+    expect(filtered.sessionId).toBe(SESSION_ID);
+  });
+
+  it('pages from a cursor with a bound and reports the cursor it reached', () => {
+    const stream = new SessionEventStream({ sessionId: SESSION_ID });
+    stream.publishAll([record(1), record(2), record(3), record(4)]);
+
+    const page = stream.read({ after: 1, limit: 2 });
+
+    expect(page.events.map((event) => event.seq)).toEqual([2, 3]);
+    expect(page.cursor).toBe(3);
+    expect(page.firstSeq).toBe(1);
+    expect(page.lastSeq).toBe(4);
+    expect(page.truncated).toBe(false);
+    expect(page.lost).toEqual([]);
+
+    const empty = stream.read({ after: 4 });
+    expect(empty.events).toEqual([]);
+    expect(empty.cursor).toBe(4);
+  });
+
+  it('refuses an invalid cursor or limit with a typed error', () => {
+    const stream = new SessionEventStream({ sessionId: SESSION_ID });
+
+    expect(() => stream.read({ after: -1 })).toThrow(EventsError);
+    expect(() => stream.read({ limit: 0 })).toThrow(EventsError);
+  });
+
+  it('refuses a capacity that cannot hold an event plus a loss record', () => {
+    expect(() => new SessionEventStream({ sessionId: SESSION_ID, capacity: 3 })).toThrow(
+      EventsError,
+    );
+    expect(() => new SessionEventStream({ sessionId: SESSION_ID, protectedDialogs: -1 })).toThrow(
+      EventsError,
+    );
+    expect(() => new SessionEventStream({ sessionId: SESSION_ID, maxWaiters: 0 })).toThrow(
+      EventsError,
+    );
+  });
+});
+
+describe('bounded replay and loss accounting', () => {
+  it('keeps the ring bounded and reports exactly what it dropped', () => {
+    const stream = new SessionEventStream({
+      sessionId: SESSION_ID,
+      capacity: 8,
+      protectedDialogs: 0,
+    });
+
+    for (let index = 0; index < 20; index += 1) {
+      stream.publish(record(index));
+    }
+
+    const status = stream.status();
+    expect(status.capacity).toBe(8);
+    expect(status.retained).toBe(8);
+    expect(status.lastSeq).toBe(20);
+    expect(status.firstSeq).toBe(13);
+    expect(status.dropped).toBe(12);
+    expect(status.droppedCritical).toBe(0);
+    expect(status.losses).toEqual([{ from: 1, to: 12, count: 12, critical: false }]);
+
+    const page = stream.read();
+    expect(page.truncated).toBe(true);
+    expect(page.events.map((event) => event.seq)).toEqual([13, 14, 15, 16, 17, 18, 19, 20]);
+    expect(page.lost).toEqual([{ from: 1, to: 12, count: 12, critical: false }]);
+  });
+
+  it('never blocks a consumer: a burst is published and bounded, read later', () => {
+    const stream = new SessionEventStream({
+      sessionId: SESSION_ID,
+      capacity: 16,
+      protectedDialogs: 0,
+    });
+
+    for (let index = 0; index < 100; index += 1) {
+      stream.publish(record(index));
+    }
+
+    const status = stream.status();
+    expect(status.retained).toBe(16);
+    expect(status.waiters).toBe(0);
+    // Every sequence number is either retained or accounted for as dropped.
+    expect(status.dropped).toBe(status.lastSeq - status.retained);
+    const page = stream.read({ after: 0, limit: 100 });
+    expect(page.truncated).toBe(true);
+    expect(page.events).toHaveLength(16);
+    expect(page.lost).toEqual([{ from: 1, to: 84, count: 84, critical: false }]);
+  });
+
+  it('merges adjacent dropped ranges instead of growing the loss history', () => {
+    const stream = new SessionEventStream({
+      sessionId: SESSION_ID,
+      capacity: 4,
+      protectedDialogs: 0,
+    });
+    for (let index = 0; index < 40; index += 1) {
+      stream.publish(record(index));
+    }
+
+    const status = stream.status();
+    expect(status.losses.length).toBe(1);
+    expect(status.losses[0]).toEqual({
+      from: 1,
+      to: 36,
+      count: 36,
+      critical: false,
+    });
+  });
+});
+
+describe('dialogs are never dropped for ordinary events', () => {
+  it('keeps a dialog request retained while ordinary events overflow', () => {
+    const stream = new SessionEventStream({
+      sessionId: SESSION_ID,
+      capacity: 8,
+      protectedDialogs: 8,
+    });
+
+    const dialog = stream.publish({
+      kind: 'dialog_requested',
+      dialogId: 'dialog-1',
+      method: 'confirm',
+      record: { type: 'extension_ui_request', id: 'dialog-1', method: 'confirm' },
+    });
+    for (let index = 0; index < 20; index += 1) {
+      stream.publish(record(index));
+    }
+
+    const page = stream.read();
+    expect(page.events.some((event) => event.seq === dialog.seq)).toBe(true);
+    expect(page.firstSeq).toBe(dialog.seq);
+    expect(stream.status().pendingDialogs).toEqual([
+      {
+        dialogId: 'dialog-1',
+        method: 'confirm',
+        seq: dialog.seq,
+        at: dialog.at,
+      },
+    ]);
+    expect(stream.status().droppedCritical).toBe(0);
+  });
+
+  it('retires a dialog from the pending set and keeps the history', () => {
+    const stream = new SessionEventStream({ sessionId: SESSION_ID });
+    stream.publish({
+      kind: 'dialog_requested',
+      dialogId: 'dialog-2',
+      method: 'select',
+      record: { type: 'extension_ui_request', id: 'dialog-2', method: 'select' },
+    });
+
+    stream.retireDialog('dialog-2');
+
+    expect(stream.status().pendingDialogs).toEqual([]);
+    expect(stream.read().events.map((event) => event.kind)).toEqual([
+      'dialog_requested',
+      'dialog_retired',
+    ]);
+  });
+
+  it('stays bounded when every retained event is a protected dialog', () => {
+    const stream = new SessionEventStream({
+      sessionId: SESSION_ID,
+      capacity: 4,
+      protectedDialogs: 4,
+    });
+
+    for (let index = 0; index < 6; index += 1) {
+      stream.publish({
+        kind: 'dialog_requested',
+        dialogId: `dialog-${String(index)}`,
+        method: 'confirm',
+        record: { type: 'extension_ui_request', id: `dialog-${String(index)}` },
+      });
+    }
+
+    const status = stream.status();
+    expect(status.retained).toBe(4);
+    expect(status.dropped).toBe(2);
+    expect(status.droppedCritical).toBe(2);
+    expect(status.losses).toEqual([{ from: 1, to: 2, count: 2, critical: true }]);
+    expect(status.firstSeq).toBe(3);
+    expect(stream.read().lost).toEqual([{ from: 1, to: 2, count: 2, critical: true }]);
+  });
+});
+
+describe('closing the stream', () => {
+  it('keeps history readable but refuses new events', () => {
+    const stream = new SessionEventStream({ sessionId: SESSION_ID });
+    stream.publish(record(1));
+
+    stream.close('session stopped');
+
+    expect(stream.closed).toBe(true);
+    expect(stream.status().closeReason).toBe('session stopped');
+    expect(stream.read().events).toHaveLength(1);
+    expect(() => stream.publish(record(2))).toThrow(EventsError);
+  });
+
+  it('is idempotent', () => {
+    const stream = new SessionEventStream({ sessionId: SESSION_ID });
+    stream.close('first');
+    stream.close('second');
+    expect(stream.status().closeReason).toBe('first');
+  });
+});
