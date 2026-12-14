@@ -163,7 +163,10 @@ describe('wait for an already-pending condition', () => {
 
     expect(result.outcome).toBe('matched');
     expect(result.events.map((event) => event.seq)).toEqual([1]);
-    expect(result.elapsedMs).toBe(0);
+    // "Immediately" means the wait did not run for its timeout, not that the clock
+    // did not tick: a millisecond boundary can fall between the publish and the
+    // wait when the suite is under load.
+    expect(result.elapsedMs).toBeLessThan(50);
   });
 
   it('returns immediately for a pending dialog', async () => {

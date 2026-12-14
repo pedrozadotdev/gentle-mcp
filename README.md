@@ -6,7 +6,14 @@ The intended design: the client speaks MCP over stdio, while one gentle-mcp proc
 long-lived Gentle Shell runtime per managed session and proxies requests to it. It is a bridge,
 not an orchestrator.
 
-## Status: Wave 1, Wave 2, and Wave 3 library modules
+## Status: Waves 1–4 shipped
+
+Wave 4 (issue #8) added `src/mcp/`: the composition layer that binds one event stream,
+one Pi RPC command client, and one Desktop RPC client to each live session, and registers
+the MCP tool surface over them. The binary now starts a server with all 21 tools
+registered; `--help` and `--version` answer before the transport connects, and a startup
+health check refuses to start when the configured Gentle Shell executable is not
+resolvable. The tool surface is documented in [MCP tools](#mcp-tools).
 
 This repository contains the package skeleton, tooling, CI, the two pure modules that later waves
 build on (`src/config.ts`, `src/compat.ts`), the Wave 1 managed child-process transport, the Wave 1
@@ -33,13 +40,45 @@ records, keeps one pending-dialog table per session, answers `select`, `input`, 
 foreign, expired, already-answered, closed-session or stale-incarnation answer before writing
 anything, and
 republishes each settlement on a bounded dialog event queue with a promise long poll. Its general
-per-session event stream, retention, and task waiters are still issue #7, and it registers no MCP
-tool. The binary does **not** wire any of these modules up yet — the MCP tool surface is issue #8 —
-so there is still **no working bridge from this checkout**: the binary starts an MCP server over
-stdio and registers zero tools.
+per-session event stream, retention, and task waiters are issue #7.
 
 Design and policy documents live in [`docs/`](docs/): architecture, protocol, and security. They
 describe shipped transport behaviour alongside the target design of the later waves.
+
+## MCP tools
+
+The server registers exactly the issue #8 surface, grouped by capability. Inputs are typed and
+bounded: an id is an opaque bounded string, a cursor is a non-negative integer, a page holds at
+most 200 events, and one wait is capped at 600 000 ms. Every session id is validated against the
+session manager before a handler runs, so a tool call can never act on another session.
+
+| Capability      | Tools                                                                                             |
+| --------------- | ------------------------------------------------------------------------------------------------- |
+| Session         | `gentle_create_session`, `gentle_list_sessions`, `gentle_get_session`, `gentle_close_session`     |
+| Task            | `gentle_start_task`, `gentle_steer_task`, `gentle_abort_task`                                     |
+| Status          | `gentle_get_status`                                                                               |
+| Events          | `gentle_wait_for_event`, `gentle_get_events`                                                      |
+| Dialogs         | `gentle_get_pending_dialogs`, `gentle_get_dialog`, `gentle_answer_dialog`, `gentle_cancel_dialog` |
+| Subagents       | `gentle_list_agents`, `gentle_get_agent_thread`, `gentle_cancel_agent`                            |
+| Background jobs | `gentle_list_jobs`, `gentle_get_job_output`                                                       |
+| Changes         | `gentle_get_changes`, `gentle_get_diff`                                                           |
+
+Every result carries `structuredContent` with stable field names, and `content` repeats the
+same payload as JSON text. A failing call returns `isError: true` with
+`structuredContent.error = {code, message, ...}`; the mapper copies no stack trace, no child
+payload, and no environment value, and an unrecognized failure is reported as `internal_error`
+with a fixed sentence.
+
+`gentle_start_task` returns as soon as the child accepts or rejects the prompt. Acceptance is
+not completion: progress, dialogs, and task state come from `gentle_wait_for_event`,
+`gentle_get_events`, and `gentle_get_status`. The server never decides anything — it
+transports commands and observations, and the external agent answers questions.
+
+The subagent, job, and change tools are capability-aware: they forward the documented Desktop
+RPC method only when the session advertises it, and a session that does not advertise it gets
+an explicit `unsupported_method` instead of fabricated empty data. `gentle_get_status` never
+fails for that reason: it reports the missing capability inside its `desktop` block and still
+returns the session facts.
 
 ## Prerequisites
 
@@ -97,7 +136,10 @@ and `zod`; everything else is a dev dependency.
 | `pnpm clean`        | Removes `dist/` and `coverage/`.                                                    |
 
 `pnpm build` produces `dist/index.js` with a shebang, which is what the `gentle-mcp` bin entry
-points at. The stdio server waits for an MCP client; it is not an interactive CLI.
+points at. The stdio server waits for an MCP client; it is not an interactive CLI, and the only
+command-line arguments it accepts are `--help`/`-h` and `--version`/`-v`, which answer on stdout
+and exit before the transport connects. From then on stdout carries the MCP protocol and every
+diagnostic goes to stderr.
 
 ## Project layout
 
