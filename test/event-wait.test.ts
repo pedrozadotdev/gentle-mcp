@@ -274,6 +274,56 @@ describe('cursor loss is explicit', () => {
     expect(stream.status().dropped).toBeGreaterThan(0);
   });
 
+  it('answers cursor_lost for dropped events behind a retained protected dialog', async () => {
+    const stream = new SessionEventStream({ sessionId: SESSION_ID });
+    stream.publish({
+      kind: 'dialog_requested',
+      dialogId: 'dialog-1',
+      method: 'confirm',
+      record: { type: 'extension_ui_request', id: 'dialog-1', method: 'confirm' },
+    });
+    for (let index = 0; index < 512; index += 1) {
+      stream.publish(record(index));
+    }
+
+    const result = await stream.wait({
+      since: 1,
+      target: { kind: 'process_exit' },
+      timeoutMs: 50,
+    });
+
+    expect(result.outcome).toBe('cursor_lost');
+    expect(result.lost).toEqual([{ from: 2, to: 65, count: 64, critical: false }]);
+  });
+
+  it('does not match a dialog after its retirement event has been evicted', async () => {
+    const stream = new SessionEventStream({
+      sessionId: SESSION_ID,
+      capacity: 8,
+      protectedDialogs: 8,
+    });
+    stream.publish({
+      kind: 'dialog_requested',
+      dialogId: 'dialog-retired',
+      method: 'confirm',
+      record: { type: 'extension_ui_request', id: 'dialog-retired', method: 'confirm' },
+    });
+    stream.retireDialog('dialog-retired');
+    for (let index = 0; index < 20; index += 1) {
+      stream.publish(record(index));
+    }
+
+    const result = await stream.wait({
+      since: 0,
+      target: { kind: 'dialog_pending' },
+      timeoutMs: 50,
+    });
+
+    expect(result.outcome).toBe('cursor_lost');
+    expect(result.events).toEqual([]);
+    expect(result.status.pendingDialogs).toEqual([]);
+  });
+
   it('answers cursor_lost when the range a wait depended on is evicted', async () => {
     const stream = new SessionEventStream({
       sessionId: SESSION_ID,

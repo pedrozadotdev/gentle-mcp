@@ -204,6 +204,23 @@ describe('normalizing the transport and command planes', () => {
     });
   });
 
+  it('normalizes documented fire-and-forget UI methods as child records', () => {
+    for (const method of ['notify', 'setStatus', 'setWidget', 'setTitle', 'set_editor_text']) {
+      const incoming = dialogEvent('ui-1', method);
+      expect(normalizeTransportEvent(incoming)).toEqual([
+        {
+          kind: 'child_record',
+          record: {
+            type: 'extension_ui_request',
+            id: 'ui-1',
+            method,
+            title: 'Proceed?',
+          },
+        },
+      ]);
+    }
+  });
+
   it('publishes no stream event for diagnostics or a correlated response', () => {
     // D5: child diagnostics belong to the diagnostics plane (§5).
     expect(normalizeTransportEvent({ kind: 'stderr', text: 'a warning' })).toEqual([]);
@@ -435,6 +452,29 @@ describe('attaching a session to the event stream', () => {
     expect(taskStates(events)).toEqual(['accepted', 'running', 'waiting_for_input', 'unknown']);
     expect(tracker.observation).toMatchObject({ runId: 'run-1', state: 'unknown', seq: 8 });
     expect(first(events).at).toBe(AT);
+
+    detach();
+  });
+
+  it('does not track setWidget as a pending dialog or waiting-for-input task', async () => {
+    const time = clock();
+    const stream = createSessionEventStream({ sessionId: SESSION_ID, now: time.now });
+    const tracker = new TaskTracker(stream, { at: () => new Date(time.now()).toISOString() });
+    const source = new FakeSource(SESSION_ID);
+    const detach = attachSessionEvents(source, stream, tracker);
+
+    publishCommandResult(stream, commandResult(), tracker);
+    source.emit(dialogEvent('widget-1', 'setWidget'));
+
+    expect(stream.read().events.at(-2)).toMatchObject({
+      kind: 'child_record',
+      record: { type: 'extension_ui_request', method: 'setWidget' },
+    });
+    expect(tracker.observation).toMatchObject({ state: 'running', evidence: 'child_record' });
+    expect(stream.status().pendingDialogs).toEqual([]);
+    await expect(
+      stream.wait({ since: 0, target: { kind: 'dialog_pending' }, timeoutMs: 0 }),
+    ).resolves.toMatchObject({ outcome: 'timeout' });
 
     detach();
   });

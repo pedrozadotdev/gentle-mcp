@@ -204,6 +204,50 @@ describe('dialogs are never dropped for ordinary events', () => {
     expect(stream.status().droppedCritical).toBe(0);
   });
 
+  it('reports losses behind a protected dialog even when it remains the oldest event', () => {
+    const stream = new SessionEventStream({ sessionId: SESSION_ID });
+    stream.publish({
+      kind: 'dialog_requested',
+      dialogId: 'dialog-1',
+      method: 'confirm',
+      record: { type: 'extension_ui_request', id: 'dialog-1', method: 'confirm' },
+    });
+    for (let index = 0; index < 512; index += 1) {
+      stream.publish(record(index));
+    }
+
+    const page = stream.read({ after: 1, limit: 10 });
+    expect(page.events.map((event) => event.seq)).toEqual([66, 67, 68, 69, 70, 71, 72, 73, 74, 75]);
+    expect(page.truncated).toBe(true);
+    expect(page.lost).toEqual([{ from: 2, to: 65, count: 64, critical: false }]);
+
+    const fromStart = stream.read({ after: 0, limit: 2 });
+    expect(fromStart.events.map((event) => event.seq)).toEqual([1, 66]);
+    expect(fromStart.truncated).toBe(true);
+    expect(fromStart.lost).toEqual(page.lost);
+  });
+
+  it('does not resurrect a retired dialog when its retirement event is evicted', () => {
+    const stream = new SessionEventStream({
+      sessionId: SESSION_ID,
+      capacity: 8,
+      protectedDialogs: 8,
+    });
+    stream.publish({
+      kind: 'dialog_requested',
+      dialogId: 'dialog-retired',
+      method: 'confirm',
+      record: { type: 'extension_ui_request', id: 'dialog-retired', method: 'confirm' },
+    });
+    stream.retireDialog('dialog-retired');
+    for (let index = 0; index < 20; index += 1) {
+      stream.publish(record(index));
+    }
+
+    expect(stream.status().pendingDialogs).toEqual([]);
+    expect(stream.read().events.some((event) => event.kind === 'dialog_retired')).toBe(false);
+  });
+
   it('retires a dialog from the pending set and keeps the history', () => {
     const stream = new SessionEventStream({ sessionId: SESSION_ID });
     stream.publish({

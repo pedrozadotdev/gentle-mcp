@@ -92,6 +92,8 @@ export class SessionEventStream {
   readonly #log: EventsLog;
   readonly #waiters = new Map<number, Waiter>();
   readonly #losses: LossRange[] = [];
+  /** Retirements that must outlive their ring event while the request is retained. */
+  readonly #retiredDialogs = new Set<string>();
   #lastSeq = 0;
   #dropped = 0;
   #droppedCritical = 0;
@@ -189,10 +191,10 @@ export class SessionEventStream {
   /**
    * Reads one ordered page of retained events.
    *
-   * A cursor that precedes what is still retained is reported explicitly: the
-   * page is marked `truncated` and carries the lost ranges the caller skipped
-   * (S4). It never silently starts from the oldest retained event as if the
-   * caller had asked for that.
+   * Any dropped event after the cursor is reported explicitly: the page is
+   * marked `truncated` and carries the lost ranges the caller skipped (S4), even
+   * when a protected older event remains at the head of the ring. It never
+   * silently starts from retained history as if the caller had asked for that.
    */
   read(query: SessionEventQuery = {}): SessionEventPage {
     const after = query.after ?? 0;
@@ -216,14 +218,16 @@ export class SessionEventStream {
     const events = matching.slice(0, limit);
     const last = events.at(-1);
     const firstSeq = this.#ring.firstSeq;
+    const lost = this.#windowLosses(after);
     return {
       sessionId: this.sessionId,
       events,
       cursor: last === undefined ? after : last.seq,
       firstSeq,
       lastSeq: this.#lastSeq,
-      truncated: firstSeq === null ? this.#lastSeq > after : firstSeq > after + 1,
-      lost: this.#windowLosses(after),
+      truncated:
+        lost.length > 0 || (firstSeq === null ? this.#lastSeq > after : firstSeq > after + 1),
+      lost,
       status: this.status(),
     };
   }
@@ -252,8 +256,8 @@ export class SessionEventStream {
    *
    * Resolution order is deliberate:
    * 1. an event already retained after `since` resolves immediately;
-   * 2. otherwise a cursor that predates retained history resolves `cursor_lost`
-   *    rather than pretending nothing matched;
+   * 2. otherwise a cursor whose unseen history includes a dropped range resolves
+   *    `cursor_lost` rather than pretending nothing matched;
    * 3. otherwise the wait registers and resolves on a future match, on timeout,
    *    on cancellation, or when the stream closes.
    */
@@ -390,11 +394,14 @@ export class SessionEventStream {
     return this.#ring.since(since).filter((event) => matchesTarget(target, event));
   }
 
-  /** The dialog requests still held, derived from retained events in order. */
+  /** The dialog requests still held, applying retirement tombstones in event order. */
   #pendingDialogs(): readonly PendingDialog[] {
     const pending = new Map<string, PendingDialog>();
     for (const event of this.#ring.all()) {
       if (event.kind === 'dialog_requested') {
+        if (event.dialogId !== null && this.#retiredDialogs.has(event.dialogId)) {
+          continue;
+        }
         pending.set(event.dialogId ?? `#${String(event.seq)}`, {
           dialogId: event.dialogId,
           method: event.method,
@@ -419,6 +426,7 @@ export class SessionEventStream {
       this.#droppedCritical += count;
     }
     this.#recordLoss({ from, to, count, critical });
+    this.#pruneRetiredDialogs();
     this.#log(
       critical ? 'error' : 'warn',
       `session ${this.sessionId} dropped ${String(count)} retained event(s) ${String(from)}-${String(to)}`,
@@ -454,11 +462,29 @@ export class SessionEventStream {
 
   /** The lost ranges inside the window this caller cannot observe. */
   #windowLosses(since: number): readonly LossRange[] {
-    return lostWithin(this.#losses, since, this.#ring.firstSeq, this.#lastSeq);
+    return lostWithin(this.#losses, since, this.#lastSeq);
   }
 
-  /** Tracks the latest task observation this stream was given. */
+  /** Tracks dialog retirements beyond their ring event and the latest task observation. */
   #track(event: SessionEvent): void {
+    if (event.kind === 'dialog_requested') {
+      if (event.dialogId !== null) {
+        this.#retiredDialogs.delete(event.dialogId);
+      }
+      return;
+    }
+    if (event.kind === 'dialog_retired') {
+      const requestRetained = this.#ring
+        .all()
+        .some(
+          (retained) =>
+            retained.kind === 'dialog_requested' && retained.dialogId === event.dialogId,
+        );
+      if (requestRetained) {
+        this.#retiredDialogs.add(event.dialogId);
+      }
+      return;
+    }
     if (event.kind !== 'task') {
       return;
     }
@@ -470,6 +496,25 @@ export class SessionEventStream {
       at: event.at,
       seq: event.seq,
     };
+  }
+
+  /** Keeps retirement tombstones bounded to requests still present in the ring. */
+  #pruneRetiredDialogs(): void {
+    if (this.#retiredDialogs.size === 0) {
+      return;
+    }
+    const retainedIds = new Set(
+      this.#ring
+        .all()
+        .flatMap((event) =>
+          event.kind === 'dialog_requested' && event.dialogId !== null ? [event.dialogId] : [],
+        ),
+    );
+    for (const dialogId of this.#retiredDialogs) {
+      if (!retainedIds.has(dialogId)) {
+        this.#retiredDialogs.delete(dialogId);
+      }
+    }
   }
 
   /** Resolves every wait the newly published event satisfies. */

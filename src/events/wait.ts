@@ -43,12 +43,10 @@ export function matchesTarget(target: WaitTarget, event: SessionEvent): boolean 
 export function lostWithin(
   losses: readonly LossRange[],
   since: number,
-  oldestRetained: number | null,
   lastSeq: number,
 ): readonly LossRange[] {
-  const upper = oldestRetained === null ? lastSeq : oldestRetained - 1;
-  if (upper <= since) {
+  if (lastSeq <= since) {
     return [];
   }
-  return losses.filter((loss) => loss.to > since && loss.from <= upper);
+  return losses.filter((loss) => loss.to > since && loss.from <= lastSeq);
 }

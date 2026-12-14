@@ -204,7 +204,7 @@ export interface SessionEventPage {
   readonly cursor: number;
   readonly firstSeq: number | null;
   readonly lastSeq: number;
-  /** True when the requested cursor precedes what is still retained (S4). */
+  /** True when any event after the requested cursor has been dropped (S4). */
   readonly truncated: boolean;
   /** The lost ranges the caller's cursor depended on. */
   readonly lost: readonly LossRange[];

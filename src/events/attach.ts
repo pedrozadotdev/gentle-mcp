@@ -16,6 +16,7 @@ import type { CommandResult } from '../rpc/index.js';
 import type { TransportEvent } from '../transport/index.js';
 import { applyTaskEvidence, initialTaskObservation } from './lifecycle.js';
 import {
+  isFireAndForgetUiMethod,
   normalizeCommandResult,
   normalizeTransportEvent,
   taskEvidenceForCommand,
@@ -182,7 +183,7 @@ function taskEvidenceForTransportEvent(event: TransportEvent): TaskEvidence | nu
   switch (event.kind) {
     case 'record':
       if (event.record.type === 'extension_ui_request') {
-        return 'dialog_requested';
+        return isFireAndForgetUiMethod(event.record.method) ? 'child_record' : 'dialog_requested';
       }
       if (event.record.type === 'response') {
         return null;

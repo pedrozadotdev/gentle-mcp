@@ -375,19 +375,19 @@ ring, records whatever the ring had to drop, and resolves the waits that now mat
 numbers are never reordered, collapsed, or renumbered, and a dropped range never consumes one:
 a cursor counts observations only.
 
-| Event kind             | Observation                                                                 |
-| ---------------------- | --------------------------------------------------------------------------- |
-| `session_state`        | Transport state transition (`starting`…`failed`), with the previous state.  |
-| `child_record`         | A parsed child record that is not a response and not a dialog request.      |
-| `dialog_requested`     | `extension_ui_request`, with `dialogId`/`method` and the record.            |
-| `dialog_retired`       | A dialog that is no longer pending (published by the answer path, #6).      |
-| `command`              | A Pi RPC command outcome: `accepted`, `rejected`, `observed`, or `unknown`. |
-| `task`                 | A derived task/run observation (§6.2).                                      |
-| `process_exit`         | Child exit with code, signal, and timestamp.                                |
-| `desync` / `truncated` | Protocol desync and oversized-line facts from the reader.                   |
-| `desktop_event`        | An advertised Desktop RPC event, with `known` marking unadvertised names.   |
-| `desktop_sequence_gap` | The tracker's verdict that an event `seq` was skipped.                      |
-| `desktop_resync`       | What the automatic fresh-snapshot request achieved (§6.3).                  |
+| Event kind             | Observation                                                                                                               |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `session_state`        | Transport state transition (`starting`…`failed`), with the previous state.                                                |
+| `child_record`         | A parsed child record that is not a response or blocking dialog request; fire-and-forget UI methods remain child records. |
+| `dialog_requested`     | Blocking `extension_ui_request` (`select`, `confirm`, `input`, `editor`), with `dialogId`/`method` and the record.        |
+| `dialog_retired`       | A dialog that is no longer pending (published by the answer path, #6).                                                    |
+| `command`              | A Pi RPC command outcome: `accepted`, `rejected`, `observed`, or `unknown`.                                               |
+| `task`                 | A derived task/run observation (§6.2).                                                                                    |
+| `process_exit`         | Child exit with code, signal, and timestamp.                                                                              |
+| `desync` / `truncated` | Protocol desync and oversized-line facts from the reader.                                                                 |
+| `desktop_event`        | An advertised Desktop RPC event, with `known` marking unadvertised names.                                                 |
+| `desktop_sequence_gap` | The tracker's verdict that an event `seq` was skipped.                                                                    |
+| `desktop_resync`       | What the automatic fresh-snapshot request achieved (§6.3).                                                                |
 
 Child stderr is deliberately absent: diagnostics stay on the diagnostics plane (§5).
 
@@ -395,13 +395,14 @@ Bounded memory and explicit loss:
 
 - The ring retains `capacity` events (default 512). Dialog requests are protected while fewer than
   `protectedDialogs` (default 32) dialog events are retained, so an ordinary overflow never
-  discards a dialog. When every retained event is protected the ring still stays bounded and the
-  eviction is reported as critical.
+  discards a protected dialog. When every retained event is protected the ring still stays bounded
+  and the eviction is reported as critical. A dialog retirement remains effective if its ring event
+  is evicted, for as long as the corresponding request is retained.
 - Loss is data, not silence: every page, status, and wait result carries the dropped ranges
-  (`from`, `to`, `count`, `critical`). A read whose cursor precedes retained history is marked
-  `truncated`; a wait that depended on a dropped range resolves `cursor_lost` instead of
-  pretending nothing matched. The invariant a caller can check without the ring is
-  `dropped + retained = assigned`.
+  (`from`, `to`, `count`, `critical`). A read is marked `truncated` whenever any event after its
+  cursor was dropped, including a loss behind a protected older event; a wait that depended on a
+  dropped range resolves `cursor_lost` instead of pretending nothing matched. The invariant a
+  caller can check without the ring is `dropped + retained = assigned`.
 - There is no per-consumer queue, in either direction. Publishing appends and resolves promises;
   it never calls consumer code. A slow MCP client therefore cannot apply backpressure to the
   child's stdout reader, and the answer to a consumer that cannot keep up is drop-oldest with an
