@@ -39,7 +39,8 @@ describe('wait for a future event', () => {
 
     expect(result.outcome).toBe('matched');
     expect(result.events.map((event) => event.seq)).toEqual([1]);
-    expect(result.cursor).toBe(1);
+    // A wait observes: it reports the caller's cursor, not the match's sequence.
+    expect(result.cursor).toBe(0);
     expect(result.status.lastSeq).toBe(1);
     expect(result.lost).toEqual([]);
   });
@@ -60,7 +61,29 @@ describe('wait for a future event', () => {
 
     expect(result.outcome).toBe('matched');
     expect(result.events.map((event) => event.seq)).toEqual([1, 2]);
-    expect(result.cursor).toBe(2);
+    expect(result.cursor).toBe(0);
+  });
+
+  it('reports the cursor it was given so a resume still sees unmatched events', async () => {
+    const stream = new SessionEventStream({ sessionId: SESSION_ID });
+    stream.publish(record(1));
+    stream.publish(record(2));
+    const pending = stream.wait({
+      since: 0,
+      target: { kind: 'event_kinds', kinds: ['process_exit'] },
+      timeoutMs: 1_000,
+    });
+
+    const exitEvent = stream.publish(exit());
+    const result = await pending;
+
+    expect(result.outcome).toBe('matched');
+    expect(result.events.map((event) => event.seq)).toEqual([exitEvent.seq]);
+    expect(result.cursor).toBe(0);
+
+    // Resuming from the reported cursor still delivers the events the wait skipped.
+    const page = stream.read({ after: result.cursor });
+    expect(page.events.map((event) => event.seq)).toEqual([1, 2, exitEvent.seq]);
   });
 
   it('matches the named lifecycle targets', async () => {
@@ -130,6 +153,22 @@ describe('wait for an already-pending condition', () => {
     expect(result.outcome).toBe('matched');
     expect(result.events).toHaveLength(1);
     expect(result.events[0]?.kind).toBe('dialog_requested');
+  });
+
+  it('sees a dialog that was already pending when no cursor is given', async () => {
+    const stream = new SessionEventStream({ sessionId: SESSION_ID });
+    stream.publish({
+      kind: 'dialog_requested',
+      dialogId: 'dialog-1',
+      method: 'confirm',
+      record: { type: 'extension_ui_request', id: 'dialog-1', method: 'confirm' },
+    });
+
+    const result = await stream.wait({ target: { kind: 'dialog_pending' }, timeoutMs: 25 });
+
+    expect(result.outcome).toBe('matched');
+    expect(result.events.map((event) => event.seq)).toEqual([1]);
+    expect(stream.status().waiters).toBe(0);
   });
 
   it('does not resolve for a dialog the caller has already seen', async () => {
@@ -373,6 +412,29 @@ describe('wait admission', () => {
     expect(() => stream.wait({ target: { kind: 'any' }, timeoutMs: Number.NaN })).toThrow(
       EventsError,
     );
+  });
+
+  it('refuses a timeout longer than setTimeout can honour', async () => {
+    const stream = new SessionEventStream({ sessionId: SESSION_ID });
+
+    // Node clamps anything above the maximum to 1 ms, so a longer wait would be
+    // reported as an immediate timeout the caller never asked for.
+    expect(() =>
+      stream.wait({ since: 0, target: { kind: 'any' }, timeoutMs: 2_147_483_648 }),
+    ).toThrow(EventsError);
+    expect(() =>
+      stream.wait({ since: 0, target: { kind: 'any' }, timeoutMs: 2_147_483_648 }),
+    ).toThrow(/at most 2147483647/);
+
+    const registered = stream.wait({
+      since: 0,
+      target: { kind: 'any' },
+      timeoutMs: 2_147_483_647,
+    });
+    expect(stream.status().waiters).toBe(1);
+
+    stream.close('released by the test');
+    await expect(registered).resolves.toMatchObject({ outcome: 'closed' });
   });
 
   it('refuses more concurrent waits than its bound', async () => {

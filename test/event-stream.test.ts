@@ -32,6 +32,15 @@ function sessionState(): SessionEventPayload {
   return { kind: 'session_state', state: 'busy', previous: 'idle' };
 }
 
+function dialog(dialogId: string): SessionEventPayload {
+  return {
+    kind: 'dialog_requested',
+    dialogId,
+    method: 'confirm',
+    record: { type: 'extension_ui_request', id: dialogId, method: 'confirm' },
+  };
+}
+
 describe('session event stream ordering', () => {
   it('assigns monotonic local sequence numbers and ISO timestamps', () => {
     const time = clock();
@@ -170,6 +179,42 @@ describe('bounded replay and loss accounting', () => {
       critical: false,
     });
   });
+
+  it('records one range per contiguous drop instead of spanning a retained event', () => {
+    const stream = new SessionEventStream({
+      sessionId: SESSION_ID,
+      capacity: 16,
+      protectedDialogs: 8,
+    });
+
+    stream.publish(dialog('dialog-1'));
+    stream.publish(record(0));
+    stream.publish(dialog('dialog-2'));
+    stream.publish(record(1));
+    for (let index = 2; index < 14; index += 1) {
+      stream.publish(record(index));
+    }
+
+    // The next event fills a full ring and evicts the oldest unprotected wave:
+    // seqs 2 and 4, while the protected dialog at seq 3 stays retained.
+    stream.publish(record(99));
+
+    const status = stream.status();
+    expect(status.dropped).toBe(2);
+    expect(status.droppedCritical).toBe(0);
+    expect(status.losses).toEqual([
+      { from: 2, to: 2, count: 1, critical: false },
+      { from: 4, to: 4, count: 1, critical: false },
+    ]);
+
+    const page = stream.read({ after: 0, limit: 20 });
+    expect(page.events.map((event) => event.seq)).toEqual([
+      1, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+    ]);
+    expect(page.truncated).toBe(true);
+    expect(page.lost).toEqual(status.losses);
+    expect(page.lost.some((range) => range.from === 2 && range.to === 4)).toBe(false);
+  });
 });
 
 describe('dialogs are never dropped for ordinary events', () => {
@@ -290,6 +335,33 @@ describe('dialogs are never dropped for ordinary events', () => {
     expect(status.firstSeq).toBe(3);
     expect(stream.read().lost).toEqual([{ from: 1, to: 2, count: 2, critical: true }]);
   });
+
+  it('reports a dialog evicted beyond the protection quota as a critical loss', () => {
+    const stream = new SessionEventStream({
+      sessionId: SESSION_ID,
+      capacity: 8,
+      protectedDialogs: 2,
+    });
+
+    // The third dialog is stored in an ordinary slot because the quota is spent,
+    // so the ring may evict it — but a discarded dialog is never an ordinary loss.
+    stream.publish(dialog('dialog-1'));
+    stream.publish(dialog('dialog-2'));
+    stream.publish(dialog('dialog-3'));
+    for (let index = 0; index < 6; index += 1) {
+      stream.publish(record(index));
+    }
+
+    const status = stream.status();
+    expect(status.dropped).toBe(1);
+    expect(status.droppedCritical).toBe(1);
+    expect(status.losses).toEqual([{ from: 3, to: 3, count: 1, critical: true }]);
+
+    const page = stream.read({ after: 0, limit: 20 });
+    expect(page.events.map((event) => event.seq)).toEqual([1, 2, 4, 5, 6, 7, 8, 9]);
+    expect(page.truncated).toBe(true);
+    expect(page.lost).toEqual([{ from: 3, to: 3, count: 1, critical: true }]);
+  });
 });
 
 describe('closing the stream', () => {
@@ -310,5 +382,60 @@ describe('closing the stream', () => {
     stream.close('first');
     stream.close('second');
     expect(stream.status().closeReason).toBe('first');
+  });
+});
+
+describe('task observations', () => {
+  it('publishes one task event per real transition and stays silent once closed', () => {
+    const time = clock();
+    const stream = new SessionEventStream({ sessionId: SESSION_ID, now: time.now });
+
+    expect(stream.status().task).toEqual({
+      runId: null,
+      state: 'none',
+      evidence: null,
+      terminal: false,
+      at: new Date(BASE_MS).toISOString(),
+      seq: null,
+    });
+
+    // Seq 1 carries the evidence; the `task` event it produces is seq 2.
+    stream.publish(record(1));
+    const accepted = stream.trackTask('prompt_accepted', 1);
+    expect(accepted).toMatchObject({
+      runId: 'run-1',
+      state: 'accepted',
+      evidence: 'prompt_accepted',
+      terminal: false,
+      seq: 2,
+    });
+    // The stored observation is the one the caller gets back.
+    expect(stream.status().task).toEqual(accepted);
+
+    const tasks = stream.read({ kinds: ['task'] }).events;
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0]).toMatchObject({
+      kind: 'task',
+      runId: 'run-1',
+      state: 'accepted',
+      evidence: 'prompt_accepted',
+      terminal: false,
+      seq: 2,
+    });
+
+    time.tick();
+    expect(stream.trackTask('child_busy')).toMatchObject({ state: 'running', seq: 3 });
+    expect(stream.status().task.at).toBe(new Date(BASE_MS + 1).toISOString());
+    expect(stream.read({ kinds: ['task'] }).events).toHaveLength(2);
+
+    // A repeat of the same fact is not a transition, so nothing is published.
+    expect(stream.trackTask('child_busy')).toBe(null);
+    expect(stream.read({ kinds: ['task'] }).events).toHaveLength(2);
+
+    stream.close('session stopped');
+    const failed = stream.trackTask('session_failed');
+    expect(failed).toMatchObject({ state: 'failed', terminal: true });
+    expect(stream.status().task).toEqual(failed);
+    expect(stream.read({ kinds: ['task'] }).events).toHaveLength(2);
   });
 });

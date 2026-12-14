@@ -7,18 +7,22 @@
  * cursor or awaits a wait — so a slow MCP client cannot apply backpressure to the
  * child's stdout reader (S5).
  *
- * The stream reports observations, never conclusions: it stores the `task`
- * observations it is given and never derives one itself (`docs/architecture.md`
- * §7).
+ * The stream reports observations, never conclusions. Task state is derived in one
+ * place: {@link SessionEventStream.trackTask} hands the evidence to the reducer in
+ * `./lifecycle.ts` and stores what it returns, so every bridge advances the same
+ * observation and a session that never reported completion stays `unknown`
+ * (`docs/architecture.md` §6.2, §7).
  */
 import { EventsError } from './errors.js';
-import { EventRing } from './ring.js';
+import { applyTaskEvidence, initialTaskObservation } from './lifecycle.js';
+import { EventRing, type RingEviction } from './ring.js';
 import {
   DEFAULT_EVENT_CAPACITY,
   DEFAULT_MAX_WAITERS,
   DEFAULT_PROTECTED_DIALOGS,
   DEFAULT_READ_LIMIT,
   DEFAULT_WAIT_TIMEOUT_MS,
+  MAX_WAIT_TIMEOUT_MS,
 } from './types.js';
 import type {
   EventsLog,
@@ -30,6 +34,7 @@ import type {
   SessionEventPayload,
   SessionEventQuery,
   SessionEventStatus,
+  TaskEvidence,
   TaskRunObservation,
   WaitOutcome,
   WaitQuery,
@@ -129,14 +134,7 @@ export class SessionEventStream {
     this.#maxWaiters = maxWaiters;
     this.#now = options.now ?? Date.now;
     this.#log = options.log ?? SILENT_LOG;
-    this.#task = {
-      runId: null,
-      state: 'none',
-      evidence: null,
-      terminal: false,
-      at: this.#iso(),
-      seq: null,
-    };
+    this.#task = initialTaskObservation(this.#iso());
   }
 
   /** The newest sequence number this stream assigned; `0` before the first event. */
@@ -163,13 +161,11 @@ export class SessionEventStream {
         `cannot append a ${payload.kind} event to the closed stream of session ${this.sessionId}`,
       );
     }
-    // Make room for the new event; whatever had to go is reported as one loss
-    // range rather than as a stored marker, so cursors count observations only.
+    // Make room for the new event; whatever had to go is reported as loss ranges
+    // rather than as stored markers, so cursors count observations only.
     const evictions = this.#ring.reserve(1);
-    const evicted = evictions.flatMap((eviction) => eviction.events);
-    if (evicted.length > 0) {
-      const critical = evictions.some((eviction) => eviction.critical);
-      this.#recordEviction(evicted, critical);
+    if (evictions.length > 0) {
+      this.#recordEviction(evictions);
     }
     const event = this.#stamp(payload);
     this.#ring.push(event, { protect: payload.kind === 'dialog_requested' });
@@ -186,6 +182,43 @@ export class SessionEventStream {
   /** Marks a dialog as no longer pending (issue #6 supplies the answer path). */
   retireDialog(dialogId: string): SessionEvent {
     return this.publish({ kind: 'dialog_retired', dialogId });
+  }
+
+  /**
+   * Applies one piece of task evidence to the observation this stream owns (S11).
+   *
+   * The stream is the one place task state lives, so every bridge — the attached
+   * session, the command plane — advances the same observation and a run cannot
+   * diverge between two copies. Evidence that changes nothing publishes nothing: a
+   * child that stays busy is one `task` event, not one per frame
+   * (`docs/architecture.md` §6.2).
+   *
+   * `seq` is the sequence number of the event that delivered the evidence, which is
+   * what names the run a `prompt_accepted` starts. It is not the sequence number the
+   * `task` event itself receives: that one is assigned at publish time, and the
+   * returned observation carries it, so a caller can compare the result with
+   * {@link SessionEventStream.status} and cite the event it can read back.
+   *
+   * Returns `null` when the evidence changed nothing. Evidence that arrives after
+   * {@link SessionEventStream.close} is stored and returned but never published: the
+   * observation stays current, while no history may grow past the session's end.
+   */
+  trackTask(evidence: TaskEvidence, seq: number | null = null): TaskRunObservation | null {
+    const next = applyTaskEvidence(this.#task, { evidence, at: this.#iso(), seq });
+    if (next === null) {
+      return null;
+    }
+    this.#task = next;
+    if (!this.#closed) {
+      this.publish({
+        kind: 'task',
+        runId: next.runId,
+        state: next.state,
+        evidence: next.evidence,
+        terminal: next.terminal,
+      });
+    }
+    return this.#task;
   }
 
   /**
@@ -262,7 +295,11 @@ export class SessionEventStream {
    *    on cancellation, or when the stream closes.
    */
   wait(query: WaitQuery): Promise<WaitResult> {
-    const since = query.since ?? this.#lastSeq;
+    // A dialog the stream already holds is the condition a `dialog_pending` wait
+    // asks about, so that target reads from the start of retained history unless
+    // the caller names a cursor. Every other target defaults to "after everything
+    // I have seen", which is what waiting for a future event means.
+    const since = query.since ?? (query.target.kind === 'dialog_pending' ? 0 : this.#lastSeq);
     if (!Number.isInteger(since) || since < 0) {
       throw new EventsError(
         'invalid_query',
@@ -281,6 +318,14 @@ export class SessionEventStream {
       throw new EventsError(
         'invalid_query',
         `timeoutMs must be a finite non-negative number, received ${String(timeoutMs)}`,
+      );
+    }
+    if (timeoutMs > MAX_WAIT_TIMEOUT_MS) {
+      // Node clamps a longer delay to 1 ms, so accepting this would answer
+      // `timeout` immediately for a caller that asked for a long wait.
+      throw new EventsError(
+        'invalid_query',
+        `timeoutMs must be at most ${String(MAX_WAIT_TIMEOUT_MS)} ms, received ${String(timeoutMs)}`,
       );
     }
     const startedAt = this.#now();
@@ -415,28 +460,43 @@ export class SessionEventStream {
     return [...pending.values()];
   }
 
-  /** Records one eviction as loss accounting and retires the waits it strands (S7). */
-  #recordEviction(evicted: readonly SessionEvent[], critical: boolean): void {
-    const sequences = evicted.map((event) => event.seq);
-    const from = Math.min(...sequences);
-    const to = Math.max(...sequences);
-    const count = evicted.length;
-    this.#dropped += count;
-    if (critical) {
-      this.#droppedCritical += count;
-    }
-    this.#recordLoss({ from, to, count, critical });
-    this.#pruneRetiredDialogs();
-    this.#log(
-      critical ? 'error' : 'warn',
-      `session ${this.sessionId} dropped ${String(count)} retained event(s) ${String(from)}-${String(to)}`,
+  /**
+   * Records one eviction as loss accounting and retires the waits it strands (S7).
+   *
+   * Each contiguous run of dropped sequence numbers becomes its own
+   * {@link LossRange}, because a retained event between two dropped ones is not lost
+   * and a single `min..max` range would claim it was
+   * (`docs/architecture.md` §6.1). A run is critical when it contains a dialog of
+   * either kind — beyond the protection quota a dialog sits in an ordinary slot, and
+   * losing it is still a dialog nobody can answer (S6) — or when the ring had to
+   * give up a protected slot (D3).
+   */
+  #recordEviction(evictions: readonly RingEviction[]): void {
+    const ranges = evictions.flatMap((eviction) =>
+      lossRanges(eviction.events).map((range) => ({
+        ...range,
+        critical: range.critical || eviction.critical,
+      })),
     );
+    for (const range of ranges) {
+      this.#dropped += range.count;
+      if (range.critical) {
+        this.#droppedCritical += range.count;
+      }
+      this.#recordLoss(range);
+      this.#log(
+        range.critical ? 'error' : 'warn',
+        `session ${this.sessionId} dropped ${String(range.count)} retained event(s) ${String(range.from)}-${String(range.to)}`,
+      );
+    }
+    this.#pruneRetiredDialogs();
     for (const waiter of [...this.#waiters.values()]) {
-      // A wait that started before the dropped range can no longer be answered
+      // A wait that started before a dropped range can no longer be answered
       // honestly, so it is told what it lost instead of waiting for a match that
       // may already have been discarded.
-      if (to > waiter.since) {
-        this.#settle(waiter, 'cursor_lost', [{ from, to, count, critical }]);
+      const lost = ranges.filter((range) => range.to > waiter.since);
+      if (lost.length > 0) {
+        this.#settle(waiter, 'cursor_lost', lost);
       }
     }
   }
@@ -556,14 +616,19 @@ export class SessionEventStream {
     );
   }
 
-  /** Builds one wait result; the cursor never advances past delivered events. */
+  /**
+   * Builds one wait result.
+   *
+   * The cursor is the caller's own `since`: a wait observes, it never advances a read
+   * cursor, so resuming `read({ after: result.cursor })` still returns the events the
+   * wait did not match. A match keeps its own `seq` inside `events`.
+   */
   #result(resolution: WaitResolution): WaitResult {
-    const last = resolution.events.at(-1);
     return {
       outcome: resolution.outcome,
       sessionId: this.sessionId,
       events: resolution.events,
-      cursor: last === undefined ? resolution.since : last.seq,
+      cursor: resolution.since,
       status: this.status(),
       lost: resolution.lost,
       elapsedMs: this.#now() - resolution.startedAt,
@@ -580,6 +645,48 @@ export class SessionEventStream {
   #iso(): string {
     return new Date(this.#now()).toISOString();
   }
+}
+
+/**
+ * Whether losing this event is a critical loss.
+ *
+ * A dialog of either kind is critical even when its slot was not protected: beyond
+ * the protection quota (D3) a dialog occupies an ordinary slot, and a controller that
+ * never learns it arrived cannot answer it. Counting such a loss as ordinary would
+ * hide exactly the observation the dialog contract exists to keep (S6).
+ */
+function isDialogEvent(event: SessionEvent): boolean {
+  return event.kind === 'dialog_requested' || event.kind === 'dialog_retired';
+}
+
+/**
+ * Groups dropped events into one {@link LossRange} per contiguous sequence run.
+ *
+ * Eviction can take seqs 2 and 4 while seq 3 stays retained, because seq 3 is a
+ * protected dialog; one `2..4` range would then report an event the caller can still
+ * read as lost (S4, S7). Runs are ordered by sequence number and carry only their own
+ * events, so every range's `count` matches the sequence numbers it spans and
+ * `dropped + retained = assigned` stays checkable (`docs/architecture.md` §6.1).
+ */
+function lossRanges(events: readonly SessionEvent[]): readonly LossRange[] {
+  const sorted = [...events].sort((left, right) => left.seq - right.seq);
+  const ranges: LossRange[] = [];
+  for (const event of sorted) {
+    const critical = isDialogEvent(event);
+    const previous = ranges.at(-1);
+    if (previous !== undefined && previous.to + 1 === event.seq) {
+      ranges.pop();
+      ranges.push({
+        from: previous.from,
+        to: event.seq,
+        count: previous.count + 1,
+        critical: previous.critical || critical,
+      });
+      continue;
+    }
+    ranges.push({ from: event.seq, to: event.seq, count: 1, critical });
+  }
+  return ranges;
 }
 
 /** Creates one session's stream; the sugar exists so callers import one symbol. */

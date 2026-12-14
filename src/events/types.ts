@@ -28,12 +28,24 @@ export const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
 /** How many concurrent waits one stream accepts before refusing with a typed error. */
 export const DEFAULT_MAX_WAITERS = 256;
 
+/**
+ * The largest wait delay `setTimeout` honours.
+ *
+ * Node clamps a larger delay to 1 ms, so a caller that asked for a longer wait would
+ * receive an immediate `timeout` it never asked for. A query above this bound is
+ * refused with `invalid_query` instead, and the refusal names the maximum.
+ */
+export const MAX_WAIT_TIMEOUT_MS = 2_147_483_647;
+
 /** One contiguous range of sequence numbers that was dropped. */
 export interface LossRange {
   readonly from: number;
   readonly to: number;
   readonly count: number;
-  /** True when the range contained a protected dialog event (D3). */
+  /**
+   * True when the range contained a dialog event of either kind, whether or not the
+   * slot was protected, or when the ring had to give up a protected slot (S6, D3).
+   */
   readonly critical: boolean;
 }
 
@@ -222,7 +234,10 @@ export interface SessionEventStatus {
   readonly lastSeq: number;
   /** Every event the ring ever dropped, ordinary and critical. */
   readonly dropped: number;
-  /** The subset of `dropped` that removed a protected dialog event. */
+  /**
+   * The subset of `dropped` whose ranges were critical: a dialog of either kind was
+   * among them, or a protected slot had to be given up (S6, D3).
+   */
   readonly droppedCritical: number;
   readonly losses: readonly LossRange[];
   readonly pendingDialogs: readonly PendingDialog[];
@@ -248,7 +263,14 @@ export type WaitTarget =
 
 /** One bounded wait request. */
 export interface WaitQuery {
-  /** Last sequence number the caller has seen; events after it are candidates. */
+  /**
+   * Last sequence number the caller has seen; events after it are candidates.
+   *
+   * Defaults to the stream's `lastSeq`, which is what "wait for the next event"
+   * means. The `dialog_pending` target defaults to `0` instead: a dialog the stream
+   * already holds is the condition the caller asked about, so waiting for an arrival
+   * needs no cursor (`docs/architecture.md` §6.1).
+   */
   readonly since?: number;
   readonly target: WaitTarget;
   readonly timeoutMs?: number;
@@ -266,7 +288,11 @@ export interface WaitResult {
   readonly outcome: WaitOutcome;
   readonly sessionId: string;
   readonly events: readonly SessionEvent[];
-  /** The last sequence number these events account for; never skips an event. */
+  /**
+   * The caller's own `since`, never a match's sequence number: a wait observes, it
+   * never advances a read cursor, so `read({ after: result.cursor })` still returns
+   * the events the wait did not match. A match keeps its own `seq` inside `events`.
+   */
   readonly cursor: number;
   readonly status: SessionEventStatus;
   /** Non-empty only for `cursor_lost`: what the waiter could not observe. */

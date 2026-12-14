@@ -5,12 +5,12 @@
  * exists only when some evidence produced it (`S11`, `S12`), and acceptance is
  * never presented as completion (`S13`). The third group covers the wiring: one
  * transport frame becomes one published event, in the session's order, and the
- * task transition it caused follows it.
+ * task transition it caused follows it. Both bridges feed the stream's single
+ * task observation, so no evidence source can leave it behind.
  */
 import { describe, expect, it } from 'vitest';
 
 import {
-  TaskTracker,
   attachSessionEvents,
   publishCommandResult,
   type SessionEventSource,
@@ -416,11 +416,10 @@ describe('attaching a session to the event stream', () => {
   it('publishes in the session order, with the stream’s sequence numbers', () => {
     const time = clock();
     const stream = createSessionEventStream({ sessionId: SESSION_ID, now: time.now });
-    const tracker = new TaskTracker(stream, { at: () => new Date(time.now()).toISOString() });
     const source = new FakeSource(SESSION_ID);
-    const detach = attachSessionEvents(source, stream, tracker);
+    const detach = attachSessionEvents(source, stream);
 
-    publishCommandResult(stream, commandResult(), tracker);
+    publishCommandResult(stream, commandResult());
     time.tick();
     source.emit(stateEvent('busy', 'ready'));
     time.tick();
@@ -450,7 +449,9 @@ describe('attaching a session to the event stream', () => {
     // prompt accepted → busy → dialog → idle, with the repeated progress record
     // producing no second `running` event.
     expect(taskStates(events)).toEqual(['accepted', 'running', 'waiting_for_input', 'unknown']);
-    expect(tracker.observation).toMatchObject({ runId: 'run-1', state: 'unknown', seq: 8 });
+    // One observation, moved by both bridges: the command started the run and
+    // the attached session advanced it.
+    expect(stream.status().task).toMatchObject({ runId: 'run-1', state: 'unknown' });
     expect(first(events).at).toBe(AT);
 
     detach();
@@ -459,18 +460,17 @@ describe('attaching a session to the event stream', () => {
   it('does not track setWidget as a pending dialog or waiting-for-input task', async () => {
     const time = clock();
     const stream = createSessionEventStream({ sessionId: SESSION_ID, now: time.now });
-    const tracker = new TaskTracker(stream, { at: () => new Date(time.now()).toISOString() });
     const source = new FakeSource(SESSION_ID);
-    const detach = attachSessionEvents(source, stream, tracker);
+    const detach = attachSessionEvents(source, stream);
 
-    publishCommandResult(stream, commandResult(), tracker);
+    publishCommandResult(stream, commandResult());
     source.emit(dialogEvent('widget-1', 'setWidget'));
 
     expect(stream.read().events.at(-2)).toMatchObject({
       kind: 'child_record',
       record: { type: 'extension_ui_request', method: 'setWidget' },
     });
-    expect(tracker.observation).toMatchObject({ state: 'running', evidence: 'child_record' });
+    expect(stream.status().task).toMatchObject({ state: 'running', evidence: 'child_record' });
     expect(stream.status().pendingDialogs).toEqual([]);
     await expect(
       stream.wait({ since: 0, target: { kind: 'dialog_pending' }, timeoutMs: 0 }),
@@ -482,11 +482,10 @@ describe('attaching a session to the event stream', () => {
   it('stops publishing after detach and never throws once the stream is closed', () => {
     const time = clock();
     const stream = createSessionEventStream({ sessionId: SESSION_ID, now: time.now });
-    const tracker = new TaskTracker(stream, { at: () => new Date(time.now()).toISOString() });
     const source = new FakeSource(SESSION_ID);
-    const detach = attachSessionEvents(source, stream, tracker);
+    const detach = attachSessionEvents(source, stream);
 
-    publishCommandResult(stream, commandResult(), tracker);
+    publishCommandResult(stream, commandResult());
     source.emit(stateEvent('busy', 'ready'));
     expect(stream.lastSeq).toBe(4);
     expect(source.subscribers).toBe(1);
@@ -510,9 +509,8 @@ describe('attaching a session to the event stream', () => {
   it('publishes one command event and one task event for an accepted prompt', () => {
     const time = clock();
     const stream = createSessionEventStream({ sessionId: SESSION_ID, now: time.now });
-    const tracker = new TaskTracker(stream, { at: () => new Date(time.now()).toISOString() });
 
-    publishCommandResult(stream, commandResult(), tracker);
+    publishCommandResult(stream, commandResult());
 
     const events = stream.read({ limit: 10 }).events;
     expect(kinds(events)).toEqual(['command', 'task']);
@@ -539,10 +537,9 @@ describe('attaching a session to the event stream', () => {
   it('publishes only the refusal for a rejected prompt', () => {
     const time = clock();
     const stream = createSessionEventStream({ sessionId: SESSION_ID, now: time.now });
-    const tracker = new TaskTracker(stream, { at: () => new Date(time.now()).toISOString() });
     const rejected = rejectedResult();
 
-    publishCommandResult(stream, rejected, tracker);
+    publishCommandResult(stream, rejected);
 
     const events = stream.read({ limit: 10 }).events;
     expect(kinds(events)).toEqual(['command']);
@@ -550,8 +547,34 @@ describe('attaching a session to the event stream', () => {
       state: 'rejected',
       error: { code: 'unsupported_command' },
     });
-    expect(tracker.observation.state).toBe('none');
+    expect(taskStates(events)).toEqual([]);
     expect(stream.status().task.state).toBe('none');
+  });
+
+  it('tracks one task no matter which bridge published the evidence', () => {
+    // The defect this pins: the attach path used a private tracker while the
+    // command path took an optional one, so an accepted prompt could reach no
+    // observation at all and the session's task state stayed `none`.
+    const time = clock();
+    const stream = createSessionEventStream({ sessionId: SESSION_ID, now: time.now });
+    const source = new FakeSource(SESSION_ID);
+    const detach = attachSessionEvents(source, stream);
+
+    publishCommandResult(stream, commandResult());
+    time.tick();
+    source.emit(stateEvent('busy', 'ready'));
+
+    const events = stream.read({ limit: 10 }).events;
+    expect(kinds(events)).toEqual(['command', 'task', 'session_state', 'task']);
+    expect(taskStates(events)).toEqual(['accepted', 'running']);
+
+    const task = stream.status().task;
+    expect(task).toMatchObject({ state: 'running', evidence: 'child_busy' });
+    // Never stuck at `none`, and the run the acceptance started is the run the
+    // busy state advanced.
+    expect(task.runId).toBe('run-1');
+
+    detach();
   });
 
   it('accepts a real ManagedSession without an adapter', () => {

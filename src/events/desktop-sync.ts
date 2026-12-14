@@ -15,15 +15,21 @@
  * - it requests exactly one fresh snapshot per desynchronisation, coalesces every
  *   gap observed while that request is in flight into a single follow-up attempt,
  *   and stops asking after a bounded number of consecutive failures;
- * - it reports the outcome it observed and stops there. `unsupported` and
- *   `failed` leave the gap open and say so; no failed recovery is ever published
- *   as a repaired stream (`docs/architecture.md` §9, `docs/protocols.md` §8).
+ * - it reports the outcome it observed and stops there. `applied` is published
+ *   only for an answer that carried a numeric `seq`, because that is the only
+ *   answer that proves a baseline; `unsupported` and `failed` leave the gap open
+ *   and say so, and no failed recovery is ever published as a repaired stream
+ *   (`docs/architecture.md` §9, `docs/protocols.md` §8).
  *
  * Capability gating stays where the protocol puts it: `resync()` is the only
  * client method this module calls, and the client's own gate refuses it with
- * `unsupported_method` or `capabilities_unavailable` when the session does not
- * advertise `get_snapshot`. The bridge does not duplicate that check — it
- * reports what the client answered (S15, `docs/protocols.md` §5.5).
+ * `unsupported_method` when the session does not advertise `get_snapshot` and
+ * with `capabilities_unavailable` when discovery has not run yet. The bridge does
+ * not duplicate that check — it reports what the client answered, and only
+ * `unsupported_method` is published as `unsupported`, because that is the one
+ * answer that says something about the session itself. `capabilities_unavailable`
+ * is a local refusal that proves nothing about the advertised contract, so it is
+ * published as `failed` with its own code (S15, `docs/protocols.md` §5.5).
  */
 import { DesktopRpcError } from '../desktop/errors.js';
 import type { DesktopClientEvent } from '../desktop/index.js';
@@ -94,21 +100,37 @@ interface ResyncFailure {
 }
 
 /**
+ * The outcome of a `resync()` that resolved without a baseline.
+ *
+ * `get_snapshot` may answer with `seq: null`, and applying that answer clears the
+ * client's `desynced` flag without proving a position
+ * (`src/desktop/sequence.ts` `applySnapshot`). The bridge therefore reports
+ * `failed` and keeps the attempt budget spent: a snapshot that names no `seq`
+ * settles state, not the stream, so no baseline was proven (S14).
+ */
+const SNAPSHOT_WITHOUT_SEQ: ResyncFailure = {
+  outcome: 'failed',
+  error: {
+    code: 'snapshot_without_seq',
+    message: 'the snapshot carried no seq, so no baseline was proven',
+  },
+};
+
+/**
  * Describes a `resync()` rejection without inventing an outcome for it.
  *
- * The two capability refusals are the only codes that mean "no resync was
- * possible here": the session either does not advertise `get_snapshot` or has not
- * discovered its contract yet, so the gap stays open and is reported as
- * `unsupported` (S15). Every other rejection is `failed` with the code the
- * client reported, and a rejection that is not a {@link DesktopRpcError} keeps
- * the code `unknown` rather than borrowing a code nobody observed.
+ * `unsupported_method` is the session's own answer that `get_snapshot` is not
+ * advertised, so it is the only code reported as `unsupported` (S15). Every other
+ * rejection is `failed` with the code the client reported, `capabilities_unavailable`
+ * included: that code is the client's local refusal because discovery has not run,
+ * which proves nothing about what the session advertises. A rejection that is not
+ * a {@link DesktopRpcError} keeps the code `unknown` rather than borrowing a code
+ * nobody observed.
  */
 function describeFailure(error: unknown): ResyncFailure {
   if (error instanceof DesktopRpcError) {
-    const unsupported =
-      error.code === 'unsupported_method' || error.code === 'capabilities_unavailable';
     return {
-      outcome: unsupported ? 'unsupported' : 'failed',
+      outcome: error.code === 'unsupported_method' ? 'unsupported' : 'failed',
       error: { code: error.code, message: error.message },
     };
   }
@@ -353,7 +375,10 @@ export class DesktopSequenceSync {
    *
    * It never rejects: a rejection is an outcome of the attempt, so it becomes a
    * `desktop_resync` event instead of an unhandled rejection inside a fan-out
-   * that does not await handlers (`docs/architecture.md` §6).
+   * that does not await handlers (`docs/architecture.md` §6). Only an answer that
+   * carried a numeric `seq` is `applied`, and only that answer earns the attempt
+   * budget back: a snapshot without one proves no baseline, so it is published as
+   * `failed` and leaves the budget spent.
    */
   async #runAttempt(): Promise<void> {
     this.#log(
@@ -363,6 +388,10 @@ export class DesktopSequenceSync {
     try {
       // No arguments: the client owns the get_snapshot payload and its deadline.
       const snapshot = await this.#source.resync();
+      if (snapshot.seq === null) {
+        this.#publishFailure(SNAPSHOT_WITHOUT_SEQ);
+        return;
+      }
       // A fresh snapshot is a proven baseline, so the budget is whole again.
       this.#attempts = 0;
       this.#publish({
@@ -378,19 +407,30 @@ export class DesktopSequenceSync {
       );
       return;
     } catch (error) {
-      const failure = describeFailure(error);
-      this.#publish({
-        kind: 'desktop_resync',
-        outcome: failure.outcome,
-        requested: true,
-        snapshotSeq: null,
-        error: failure.error,
-      });
-      this.#log(
-        'warn',
-        `desktop sequence recovery is ${failure.outcome} (${failure.error.code}): ${failure.error.message}`,
-      );
+      this.#publishFailure(describeFailure(error));
     }
+  }
+
+  /**
+   * Publishes one non-applied attempt outcome and says so in the log.
+   *
+   * The event comes first so a reader always has the recorded outcome, then the
+   * diagnostic names the same facts for a caller that watches the log. The gap
+   * is never touched: it was published when it was observed and stays open until a
+   * snapshot proves a baseline (S15).
+   */
+  #publishFailure(failure: ResyncFailure): void {
+    this.#publish({
+      kind: 'desktop_resync',
+      outcome: failure.outcome,
+      requested: true,
+      snapshotSeq: null,
+      error: failure.error,
+    });
+    this.#log(
+      'warn',
+      `desktop sequence recovery is ${failure.outcome} (${failure.error.code}): ${failure.error.message}`,
+    );
   }
 }
 

@@ -251,24 +251,95 @@ describe('DesktopSequenceSync observations', () => {
     });
   });
 
-  it('reports both capability refusals as unsupported and never closes the gap', async () => {
-    for (const code of ['unsupported_method', 'capabilities_unavailable'] as const) {
-      const { stream, source, detach } = createHarness();
+  it('reports a snapshot without a seq as failed and never as a proven baseline', async () => {
+    const { stream, source, detach } = createHarness();
 
-      source.emit(gap(2, 5));
-      source.fail(0, new DesktopRpcError({ code, message: `${code} refusal` }));
+    // Three answers with `seq: null` spend the whole budget: the snapshot was
+    // authoritative about state, not about position, so no baseline was proven.
+    for (let attempt = 0; attempt < DEFAULT_MAX_RESYNC_ATTEMPTS; attempt += 1) {
+      source.emit(gap(attempt + 2, attempt + 4));
+      source.succeed(attempt, null);
       await flush();
-      detach();
+    }
+    expect(source.callCount).toBe(3);
 
-      // The gap is still on the stream and the outcome says no resync was
-      // possible, so nothing reports the gap as closed (S15).
-      expect(kinds(stream)).toEqual(['desktop_sequence_gap', 'desktop_resync']);
-      expect(retained(stream)[1]).toMatchObject({
-        outcome: 'unsupported',
+    // Nothing reset the budget, so a fourth gap is published and requests no
+    // further snapshot instead of being reported as recovered.
+    source.emit(gap(8, 10));
+    await flush();
+    expect(source.callCount).toBe(3);
+
+    const resyncs = retained(stream).filter((event) => event.kind === 'desktop_resync');
+    expect(resyncs).toHaveLength(DEFAULT_MAX_RESYNC_ATTEMPTS);
+    for (const event of resyncs) {
+      expect(event).toMatchObject({
+        kind: 'desktop_resync',
+        outcome: 'failed',
         requested: true,
-        error: { code },
+        snapshotSeq: null,
+        error: {
+          code: 'snapshot_without_seq',
+          message: 'the snapshot carried no seq, so no baseline was proven',
+        },
       });
     }
+    expect(retained(stream).at(-1)).toMatchObject({
+      kind: 'desktop_sequence_gap',
+      expected: 8,
+      received: 10,
+    });
+    detach();
+  });
+
+  it('reports an unadvertised get_snapshot as unsupported and never closes the gap', async () => {
+    const { stream, source, detach } = createHarness();
+
+    source.emit(gap(2, 5));
+    source.fail(
+      0,
+      new DesktopRpcError({
+        code: 'unsupported_method',
+        message: "get_snapshot is not advertised by this session's capabilities",
+      }),
+    );
+    await flush();
+    detach();
+
+    // The gap is still on the stream and the outcome says no resync was
+    // possible, so nothing reports the gap as closed (S15).
+    expect(kinds(stream)).toEqual(['desktop_sequence_gap', 'desktop_resync']);
+    expect(retained(stream)[1]).toMatchObject({
+      outcome: 'unsupported',
+      requested: true,
+      snapshotSeq: null,
+      error: { code: 'unsupported_method' },
+    });
+  });
+
+  it('reports a capabilities_unavailable refusal as failed, not as unsupported', async () => {
+    const { stream, source, detach } = createHarness();
+
+    // `capabilities_unavailable` is the client's local refusal because discovery
+    // has not run: it proves nothing about what the session advertises, so the
+    // attempt is `failed` and keeps the code the client reported (S15).
+    source.emit(gap(2, 5));
+    source.fail(
+      0,
+      new DesktopRpcError({
+        code: 'capabilities_unavailable',
+        message: 'capabilities must be discovered before calling get_snapshot (state: unknown)',
+      }),
+    );
+    await flush();
+    detach();
+
+    expect(kinds(stream)).toEqual(['desktop_sequence_gap', 'desktop_resync']);
+    expect(retained(stream)[1]).toMatchObject({
+      outcome: 'failed',
+      requested: true,
+      snapshotSeq: null,
+      error: { code: 'capabilities_unavailable' },
+    });
   });
 
   it('publishes a failed resync with its code and stops after the bounded attempts', async () => {
@@ -340,6 +411,42 @@ describe('DesktopSequenceSync observations', () => {
     detach();
 
     expect(retained(stream).filter((event) => event.kind === 'desktop_resync')).toHaveLength(3);
+  });
+
+  it('gives the budget back when a snapshot with a numeric seq becomes the baseline', async () => {
+    const { stream, source, detach } = createHarness({ maxResyncAttempts: 2 });
+
+    source.emit(gap(2, 4));
+    source.fail(0, new DesktopRpcError({ code: 'internal_error', message: 'snapshot failed' }));
+    await flush();
+
+    // The second attempt proves a baseline, which is what earns the budget back.
+    source.emit(gap(4, 6));
+    source.succeed(1, 6);
+    await flush();
+
+    // A numeric `seq` alone resets the budget; no `desync_settled` diagnostic is
+    // needed for the next gap to get a fresh attempt.
+    source.emit(gap(6, 8));
+    expect(source.callCount).toBe(3);
+    source.succeed(2, 8);
+    await flush();
+    detach();
+
+    const resyncs = retained(stream).filter((event) => event.kind === 'desktop_resync');
+    expect(resyncs).toHaveLength(3);
+    expect(resyncs[1]).toMatchObject({
+      outcome: 'applied',
+      requested: true,
+      snapshotSeq: 6,
+      error: null,
+    });
+    expect(resyncs[2]).toMatchObject({
+      outcome: 'applied',
+      requested: true,
+      snapshotSeq: 8,
+      error: null,
+    });
   });
 
   it('stops publishing after detach and does not throw into a closed stream', async () => {
