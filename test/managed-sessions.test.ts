@@ -95,6 +95,16 @@ async function rejectsWith(promise: Promise<unknown>, code: string): Promise<Ses
   return error as SessionError;
 }
 
+/** Reads the incarnation a caller must name to answer `id` right now. */
+function incarnationOf(
+  dialogs: { get(id: string): { readonly incarnation: number } | null },
+  id: string,
+): number {
+  const view = dialogs.get(id);
+  if (view === null) throw new Error(`expected dialog ${JSON.stringify(id)} to be tracked`);
+  return view.incarnation;
+}
+
 afterEach(async () => {
   const open = managers.splice(0);
   await Promise.all(open.map(async (manager) => manager.shutdown()));
@@ -763,7 +773,11 @@ describe('headless dialogs per session', () => {
     await expect.poll(() => session.snapshot().pendingDialogs, { timeout: 2_000 }).toBe(1);
     expect(session.snapshot()).toMatchObject({ pendingDialogs: 1 });
 
-    const answer = await session.dialogs.respond('sess-q1', { kind: 'value', value: 'feature/x' });
+    const answer = await session.dialogs.respond(
+      'sess-q1',
+      { kind: 'value', value: 'feature/x' },
+      { incarnation: incarnationOf(session.dialogs, 'sess-q1') },
+    );
 
     expect(answer.frame).toEqual({
       type: 'extension_ui_response',
@@ -797,7 +811,13 @@ describe('headless dialogs per session', () => {
     expect(session.dialogs.closure?.reason).toBe('the session was closed');
     expect(session.dialogs.get('sess-q2')?.state).toBe('closed');
     const error = await session.dialogs
-      .respond('sess-q2', { kind: 'confirm', confirmed: true })
+      .respond(
+        'sess-q2',
+        { kind: 'confirm', confirmed: true },
+        {
+          incarnation: incarnationOf(session.dialogs, 'sess-q2'),
+        },
+      )
       .then(
         () => {
           throw new Error('the call resolved but a rejection was expected');

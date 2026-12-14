@@ -179,12 +179,13 @@ export class SessionDialogs {
    * Answers one dialog exactly once (S5, S6, S21).
    *
    * Every refusal is a typed `DialogError`; nothing is written unless the dialog
-   * existed, was pending, was unexpired and matched the answer kind.
+   * existed, was pending, was unexpired, the answer named its current incarnation
+   * and the answer kind matched the method.
    */
   respond(
     id: string,
     answer: DialogAnswer,
-    options: DialogAnswerOptions = {},
+    options: DialogAnswerOptions,
   ): Promise<DialogAnswerResult> {
     return this.#registry.respond(id, answer, options);
   }

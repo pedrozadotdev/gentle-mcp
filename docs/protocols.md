@@ -278,11 +278,12 @@ Rules:
   id another session holds is not found here. Unknown, foreign, expired, already-consumed, and
   closed-session answers are all refused before any write (`dialog_not_found`, `dialog_expired`,
   `dialog_already_answered`, `dialog_session_closed`).
-- **A reused id must be re-read.** A child that reuses an id it already settled opens a new
-  incarnation of that id: the dialog view's `incarnation` differs, and an answer that does not name
-  the current one is refused with `dialog_superseded` instead of being forwarded to the newer
-  question. A caller passes the `incarnation` of the view it just read. Settled ids are remembered
-  in a bounded memory, so reuse is still detected after the settled record itself was pruned.
+- **Every answer names the incarnation it read.** `DialogView.incarnation` is the monotonic
+  admission number of exactly that request, and `respond` requires it for every answer, not only a
+  reused id: a missing or different number is refused with `dialog_incarnation_mismatch` and
+  nothing is written. That comparison is the whole reuse guard, so no bounded history of settled
+  ids is needed and an id reused after any number of settlements cannot receive an answer formed
+  for an earlier request.
 - **Capacity is bounded and refusal is reported.** The table holds `maxPendingDialogs` pending
   dialogs (16 by default) plus a bounded history of settled ones from which a late answer is
   reported as `dialog_already_answered` rather than `dialog_not_found`. A request that arrives

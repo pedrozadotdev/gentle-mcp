@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import type { DialogAnswer } from '../src/events/dialog-frame.js';
 import { SessionDialogs, type DialogTransport } from '../src/events/dialogs.js';
+import type { DialogAnswerOptions } from '../src/events/dialog-registry.js';
 import { DialogError } from '../src/events/errors.js';
 import type { DialogEvent } from '../src/events/dialog-queue.js';
 import { ProcessTransport } from '../src/transport/index.js';
@@ -110,6 +111,16 @@ async function rejectsWith(promise: Promise<unknown>, code: string): Promise<Dia
   return error as DialogError;
 }
 
+/** Reads the incarnation a caller must name to answer `id` right now. */
+function incarnationOf(
+  dialogs: { get(id: string): { readonly incarnation: number } | null },
+  id: string,
+): number {
+  const view = dialogs.get(id);
+  if (view === null) throw new Error(`expected dialog ${JSON.stringify(id)} to be tracked`);
+  return view.incarnation;
+}
+
 describe('dialog answers over the child stdin', () => {
   it('answers a select dialog once with the exact frame Pi documents', async () => {
     const harness = await open();
@@ -150,7 +161,11 @@ describe('dialog answers over the child stdin', () => {
       new Date(pending.receivedAt).getTime(),
     );
 
-    const result = await harness.dialogs.respond('q1', { kind: 'value', value: 'feature/x' });
+    const result = await harness.dialogs.respond(
+      'q1',
+      { kind: 'value', value: 'feature/x' },
+      { incarnation: incarnationOf(harness.dialogs, 'q1') },
+    );
 
     expect(result.state).toBe('answered');
     expect(result.frame).toEqual({
@@ -192,7 +207,11 @@ describe('dialog answers over the child stdin', () => {
       metadata: { initialValue: 'main' },
     });
 
-    await harness.dialogs.respond('name', { kind: 'value', value: 'feat/headless-dialogs' });
+    await harness.dialogs.respond(
+      'name',
+      { kind: 'value', value: 'feat/headless-dialogs' },
+      { incarnation: incarnationOf(harness.dialogs, 'name') },
+    );
 
     expect(await childAnswers(harness)).toEqual([
       { type: 'extension_ui_response', id: 'name', value: 'feat/headless-dialogs' },
@@ -215,8 +234,16 @@ describe('dialog answers over the child stdin', () => {
     });
     await expect.poll(() => harness.dialogs.pendingCount, { timeout: 2_000 }).toBe(2);
 
-    const first = await harness.dialogs.respond('c1', { kind: 'confirm', confirmed: false });
-    const second = await harness.dialogs.respond('c2', { kind: 'cancel' });
+    const first = await harness.dialogs.respond(
+      'c1',
+      { kind: 'confirm', confirmed: false },
+      { incarnation: incarnationOf(harness.dialogs, 'c1') },
+    );
+    const second = await harness.dialogs.respond(
+      'c2',
+      { kind: 'cancel' },
+      { incarnation: incarnationOf(harness.dialogs, 'c2') },
+    );
 
     // The exact key sets matter: Pi's union has no extra field to carry.
     expect(Object.keys(first.frame).sort()).toEqual(['confirmed', 'id', 'type']);
@@ -251,9 +278,21 @@ describe('dialog answers over the child stdin', () => {
     await expect.poll(() => harness.dialogs.pendingCount, { timeout: 2_000 }).toBe(3);
     expect(harness.dialogs.listPending().map((dialog) => dialog.id)).toEqual(['b1', 'b2', 'b3']);
 
-    await harness.dialogs.respond('b2', { kind: 'value', value: 'd' });
-    await harness.dialogs.respond('b1', { kind: 'value', value: 'a' });
-    await harness.dialogs.respond('b3', { kind: 'value', value: 'third answer' });
+    await harness.dialogs.respond(
+      'b2',
+      { kind: 'value', value: 'd' },
+      { incarnation: incarnationOf(harness.dialogs, 'b2') },
+    );
+    await harness.dialogs.respond(
+      'b1',
+      { kind: 'value', value: 'a' },
+      { incarnation: incarnationOf(harness.dialogs, 'b1') },
+    );
+    await harness.dialogs.respond(
+      'b3',
+      { kind: 'value', value: 'third answer' },
+      { incarnation: incarnationOf(harness.dialogs, 'b3') },
+    );
 
     // A multi-select flow is a sequence of independent select requests; each one
     // is answered with its own single value and its own id.
@@ -282,10 +321,18 @@ describe('dialog answers over the child stdin', () => {
       options: ['Allow', 'Deny'],
     });
     await expect.poll(() => harness.dialogs.pendingCount, { timeout: 2_000 }).toBe(1);
-    await harness.dialogs.respond('once', { kind: 'value', value: 'Allow' });
+    await harness.dialogs.respond(
+      'once',
+      { kind: 'value', value: 'Allow' },
+      { incarnation: incarnationOf(harness.dialogs, 'once') },
+    );
 
     const duplicate = await rejectsWith(
-      harness.dialogs.respond('once', { kind: 'value', value: 'Deny' }),
+      harness.dialogs.respond(
+        'once',
+        { kind: 'value', value: 'Deny' },
+        { incarnation: incarnationOf(harness.dialogs, 'once') },
+      ),
       'dialog_already_answered',
     );
     expect(duplicate.dialogState).toBe('answered');
@@ -299,10 +346,18 @@ describe('dialog answers over the child stdin', () => {
       message: 'Now?',
     });
     await expect.poll(() => cancelled.dialogs.pendingCount, { timeout: 2_000 }).toBe(1);
-    await cancelled.dialogs.respond('gone', { kind: 'cancel' });
+    await cancelled.dialogs.respond(
+      'gone',
+      { kind: 'cancel' },
+      { incarnation: incarnationOf(cancelled.dialogs, 'gone') },
+    );
 
     const late = await rejectsWith(
-      cancelled.dialogs.respond('gone', { kind: 'confirm', confirmed: true }),
+      cancelled.dialogs.respond(
+        'gone',
+        { kind: 'confirm', confirmed: true },
+        { incarnation: incarnationOf(cancelled.dialogs, 'gone') },
+      ),
       'dialog_already_answered',
     );
     expect(late.dialogState).toBe('cancelled');
@@ -322,12 +377,20 @@ describe('dialog answers over the child stdin', () => {
     await expect.poll(() => harness.dialogs.pendingCount, { timeout: 2_000 }).toBe(1);
 
     const mismatch = await rejectsWith(
-      harness.dialogs.respond('pick', { kind: 'confirm', confirmed: true }),
+      harness.dialogs.respond(
+        'pick',
+        { kind: 'confirm', confirmed: true },
+        { incarnation: incarnationOf(harness.dialogs, 'pick') },
+      ),
       'invalid_dialog_answer',
     );
     expect(mismatch.dialogId).toBe('pick');
     const unknownLabel = await rejectsWith(
-      harness.dialogs.respond('pick', { kind: 'value', value: 'Maybe' }),
+      harness.dialogs.respond(
+        'pick',
+        { kind: 'value', value: 'Maybe' },
+        { incarnation: incarnationOf(harness.dialogs, 'pick') },
+      ),
       'invalid_dialog_answer',
     );
     expect(unknownLabel.message).toContain('not one of the options');
@@ -335,7 +398,11 @@ describe('dialog answers over the child stdin', () => {
     expect(await childAnswers(harness)).toEqual([]);
 
     // The dialog was never consumed, so the correct answer still goes through.
-    await harness.dialogs.respond('pick', { kind: 'value', value: 'Deny' });
+    await harness.dialogs.respond(
+      'pick',
+      { kind: 'value', value: 'Deny' },
+      { incarnation: incarnationOf(harness.dialogs, 'pick') },
+    );
     expect(await childAnswers(harness)).toEqual([
       { type: 'extension_ui_response', id: 'pick', value: 'Deny' },
     ]);
@@ -359,7 +426,11 @@ describe('dialog expiry and admission limits', () => {
     expect(harness.dialogs.get('slow')?.state).toBe('expired');
 
     const expired = await rejectsWith(
-      harness.dialogs.respond('slow', { kind: 'confirm', confirmed: true }),
+      harness.dialogs.respond(
+        'slow',
+        { kind: 'confirm', confirmed: true },
+        { incarnation: incarnationOf(harness.dialogs, 'slow') },
+      ),
       'dialog_expired',
     );
     expect(expired.dialogState).toBe('expired');
@@ -460,7 +531,11 @@ describe('dialog expiry and admission limits', () => {
     expect(eventsOf(harness).at(-1)?.refusal?.code).toBe('duplicate_id');
     expect(harness.dialogs.pendingCount).toBe(1);
 
-    await harness.dialogs.respond('twice', { kind: 'cancel' });
+    await harness.dialogs.respond(
+      'twice',
+      { kind: 'cancel' },
+      { incarnation: incarnationOf(harness.dialogs, 'twice') },
+    );
     expect(await childAnswers(harness)).toEqual([
       { type: 'extension_ui_response', id: 'twice', cancelled: true },
     ]);
@@ -482,12 +557,16 @@ describe('dialog expiry and admission limits', () => {
     expect(harness.dialogs.snapshot()).toMatchObject({ pending: 2, capacityExceeded: 1 });
     expect(harness.dialogs.get('d3')).toBeNull();
     await rejectsWith(
-      harness.dialogs.respond('d3', { kind: 'value', value: 'a' }),
+      harness.dialogs.respond('d3', { kind: 'value', value: 'a' }, { incarnation: 1 }),
       'dialog_not_found',
     );
     expect(await childAnswers(harness)).toEqual([]);
 
-    await harness.dialogs.respond('d1', { kind: 'value', value: 'a' });
+    await harness.dialogs.respond(
+      'd1',
+      { kind: 'value', value: 'a' },
+      { incarnation: incarnationOf(harness.dialogs, 'd1') },
+    );
     expect(await childAnswers(harness)).toEqual([
       { type: 'extension_ui_response', id: 'd1', value: 'a' },
     ]);
@@ -541,7 +620,8 @@ describe('waiting for dialogs', () => {
       options: ['Allow'],
     });
     await expect.poll(() => harness.dialogs.pendingCount, { timeout: 2_000 }).toBe(1);
-    await harness.dialogs.respond('reused', { kind: 'cancel' });
+    const firstIncarnation = incarnationOf(harness.dialogs, 'reused');
+    await harness.dialogs.respond('reused', { kind: 'cancel' }, { incarnation: firstIncarnation });
 
     // The child reuses an id it already settled: the old id now names a new
     // question, and a stale answer must not be forwarded to it (S11).
@@ -554,8 +634,12 @@ describe('waiting for dialogs', () => {
     await expect.poll(() => harness.dialogs.listPending().length, { timeout: 2_000 }).toBe(1);
 
     const stale = await rejectsWith(
-      harness.dialogs.respond('reused', { kind: 'value', value: 'Allow' }),
-      'dialog_superseded',
+      harness.dialogs.respond(
+        'reused',
+        { kind: 'value', value: 'Allow' },
+        { incarnation: firstIncarnation },
+      ),
+      'dialog_incarnation_mismatch',
     );
     expect(stale.dialogState).toBe('pending');
     expect(await childAnswers(harness)).toHaveLength(1);
@@ -584,7 +668,11 @@ describe('waiting for dialogs', () => {
     expect(eventsOf(harness).map((event) => event.kind)).toEqual(['admitted', 'expired']);
     expect(harness.dialogs.get('instant')?.state).toBe('expired');
     await rejectsWith(
-      harness.dialogs.respond('instant', { kind: 'value', value: 'a' }),
+      harness.dialogs.respond(
+        'instant',
+        { kind: 'value', value: 'a' },
+        { incarnation: incarnationOf(harness.dialogs, 'instant') },
+      ),
       'dialog_expired',
     );
     expect(await childAnswers(harness)).toEqual([]);
@@ -606,7 +694,11 @@ describe('waiting for dialogs', () => {
     expect(harness.dialogs.closure?.reason).toBe('the session child exited');
     expect(harness.dialogs.get('orphan')?.state).toBe('closed');
     const refused = await rejectsWith(
-      harness.dialogs.respond('orphan', { kind: 'value', value: 'a' }),
+      harness.dialogs.respond(
+        'orphan',
+        { kind: 'value', value: 'a' },
+        { incarnation: incarnationOf(harness.dialogs, 'orphan') },
+      ),
       'dialog_session_closed',
     );
     expect(refused.dialogState).toBe('closed');
@@ -631,13 +723,17 @@ describe('waiting for dialogs', () => {
     expect(second.dialogs.pendingCount).toBe(0);
     expect(second.dialogs.get('shared-id')).toBeNull();
     await rejectsWith(
-      second.dialogs.respond('shared-id', { kind: 'value', value: 'a' }),
+      second.dialogs.respond('shared-id', { kind: 'value', value: 'a' }, { incarnation: 1 }),
       'dialog_not_found',
     );
     expect(await childAnswers(first)).toEqual([]);
     expect(await childAnswers(second)).toEqual([]);
 
-    await first.dialogs.respond('shared-id', { kind: 'value', value: 'a' });
+    await first.dialogs.respond(
+      'shared-id',
+      { kind: 'value', value: 'a' },
+      { incarnation: incarnationOf(first.dialogs, 'shared-id') },
+    );
     expect(await childAnswers(first)).toEqual([
       { type: 'extension_ui_response', id: 'shared-id', value: 'a' },
     ]);
@@ -725,6 +821,7 @@ describe('dialog controller over a controlled transport', () => {
       readonly dialogTimeoutMs?: number;
       readonly maxPendingDialogs?: number;
       readonly maxSettledDialogs?: number;
+      readonly maxDialogEvents?: number;
     } = {},
   ): { fake: FakeHarness; dialogs: SessionDialogs; clock: FakeClock } {
     const fake = fakeTransport();
@@ -742,6 +839,9 @@ describe('dialog controller over a controlled transport', () => {
       ...(options.maxSettledDialogs === undefined
         ? {}
         : { maxSettledDialogs: options.maxSettledDialogs }),
+      ...(options.maxDialogEvents === undefined
+        ? {}
+        : { maxDialogEvents: options.maxDialogEvents }),
     });
     return {
       fake,
@@ -809,10 +909,18 @@ describe('dialog controller over a controlled transport', () => {
         'still-pending',
       ]);
 
-      await dialogs.respond('answered', { kind: 'confirm', confirmed: true });
+      await dialogs.respond(
+        'answered',
+        { kind: 'confirm', confirmed: true },
+        { incarnation: incarnationOf(dialogs, 'answered') },
+      );
       expect(dialogs.listPending().map((view) => view.id)).toEqual(['cancelled', 'still-pending']);
 
-      await dialogs.respond('cancelled', { kind: 'cancel' });
+      await dialogs.respond(
+        'cancelled',
+        { kind: 'cancel' },
+        { incarnation: incarnationOf(dialogs, 'cancelled') },
+      );
       expect(dialogs.listPending().map((view) => view.id)).toEqual(['still-pending']);
       expect(dialogs.get('expired')?.state).toBe('expired');
 
@@ -891,7 +999,11 @@ describe('dialog controller over a controlled transport', () => {
       }).toThrow(TypeError);
       expect(dialogs.get('frozen')?.raw['nested']).toEqual({ depth: { value: 1 } });
 
-      await dialogs.respond('frozen', { kind: 'value', value: 'a' });
+      await dialogs.respond(
+        'frozen',
+        { kind: 'value', value: 'a' },
+        { incarnation: incarnationOf(dialogs, 'frozen') },
+      );
       const settled = dialogs.get('frozen');
       expect(Object.isFrozen(settled?.answer)).toBe(true);
       expect(() => {
@@ -941,7 +1053,11 @@ describe('dialog controller over a controlled transport', () => {
 
       emitRequest(fake, 'late');
       fake.hold();
-      const inFlight = dialogs.respond('late', { kind: 'cancel' });
+      const inFlight = dialogs.respond(
+        'late',
+        { kind: 'cancel' },
+        { incarnation: incarnationOf(dialogs, 'late') },
+      );
 
       // The child reuses the id while the cancel write is in flight, and the old
       // deadline passes before that write is refused as provably unsent.
@@ -976,7 +1092,11 @@ describe('dialog controller over a controlled transport', () => {
 
       emitRequest(fake, 'slow');
       fake.hold();
-      const inFlight = dialogs.respond('slow', { kind: 'cancel' });
+      const inFlight = dialogs.respond(
+        'slow',
+        { kind: 'cancel' },
+        { incarnation: incarnationOf(dialogs, 'slow') },
+      );
       nowMs += 11_000;
       fake.failWith(new TransportError({ code: 'not_ready', message: 'the child is not ready' }));
       fake.release();
@@ -995,8 +1115,16 @@ describe('dialog controller over a controlled transport', () => {
     // Both calls start in the same turn; the first consumes the dialog before its
     // write settles, so the second must lose without reaching the child.
     const results = await Promise.allSettled([
-      dialogs.respond('q1', { kind: 'confirm', confirmed: true }),
-      dialogs.respond('q1', { kind: 'confirm', confirmed: false }),
+      dialogs.respond(
+        'q1',
+        { kind: 'confirm', confirmed: true },
+        { incarnation: incarnationOf(dialogs, 'q1') },
+      ),
+      dialogs.respond(
+        'q1',
+        { kind: 'confirm', confirmed: false },
+        { incarnation: incarnationOf(dialogs, 'q1') },
+      ),
     ]);
 
     expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
@@ -1008,6 +1136,83 @@ describe('dialog controller over a controlled transport', () => {
     expect(reason).toBeInstanceOf(DialogError);
     expect(reason.code).toBe('dialog_already_answered');
     expect(fake.attempts).toHaveLength(1);
+    dialogs.close();
+  });
+
+  it('refuses an answer that does not name its incarnation', async () => {
+    const { fake, dialogs } = openFake('sess-no-incarnation');
+    const error = await rejectsWith(
+      dialogs.respond(
+        'q1',
+        { kind: 'confirm', confirmed: true },
+        {} as unknown as DialogAnswerOptions,
+      ),
+      'dialog_incarnation_mismatch',
+    );
+    expect(error.dialogState).toBe('pending');
+    expect(fake.attempts).toHaveLength(0);
+    expect(dialogs.get('q1')?.state).toBe('pending');
+
+    // The dialog was not consumed: the answer that names the incarnation works.
+    await dialogs.respond(
+      'q1',
+      { kind: 'confirm', confirmed: true },
+      { incarnation: incarnationOf(dialogs, 'q1') },
+    );
+    expect(fake.attempts).toHaveLength(1);
+    dialogs.close();
+  });
+
+  it('refuses a concurrent answer that names a different incarnation', async () => {
+    const { fake, dialogs } = openFake('sess-race-incarnations');
+    const current = incarnationOf(dialogs, 'q1');
+    const results = await Promise.allSettled([
+      dialogs.respond('q1', { kind: 'confirm', confirmed: true }, { incarnation: current + 1 }),
+      dialogs.respond('q1', { kind: 'confirm', confirmed: false }, { incarnation: current }),
+    ]);
+
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    const rejected = results[0];
+    if (rejected === undefined || rejected.status !== 'rejected') {
+      throw new Error('expected the wrong-incarnation answer to be refused');
+    }
+    expect((rejected.reason as DialogError).code).toBe('dialog_incarnation_mismatch');
+    expect(fake.attempts).toHaveLength(1);
+    expect(dialogs.get('q1')?.state).toBe('answered');
+    dialogs.close();
+  });
+
+  it('never accepts a stale answer after far more settlements than the old id window', async () => {
+    const { fake, dialogs } = freshFake('sess-memory-window', {
+      maxSettledDialogs: 4,
+      maxDialogEvents: 4096,
+    });
+
+    emitRequest(fake, 'target');
+    const staleIncarnation = incarnationOf(dialogs, 'target');
+    await dialogs.respond('target', { kind: 'cancel' }, { incarnation: staleIncarnation });
+
+    // 300 settlements: far beyond any bounded historical id memory, and enough
+    // for the settled history to prune the target's record several times over.
+    for (let index = 0; index < 300; index += 1) {
+      const id = `filler-${index}`;
+      emitRequest(fake, id);
+      await dialogs.respond(id, { kind: 'cancel' }, { incarnation: incarnationOf(dialogs, id) });
+    }
+
+    emitRequest(fake, 'target');
+    const fresh = incarnationOf(dialogs, 'target');
+    expect(fresh).toBeGreaterThan(300);
+
+    const attemptsBefore = fake.attempts.length;
+    await rejectsWith(
+      dialogs.respond('target', { kind: 'cancel' }, { incarnation: staleIncarnation }),
+      'dialog_incarnation_mismatch',
+    );
+    expect(fake.attempts).toHaveLength(attemptsBefore);
+
+    await dialogs.respond('target', { kind: 'cancel' }, { incarnation: fresh });
+    expect(fake.attempts).toHaveLength(attemptsBefore + 1);
     dialogs.close();
   });
 
@@ -1030,9 +1235,14 @@ describe('dialog controller over a controlled transport', () => {
     };
 
     emitConfirm('reused');
-    await dialogs.respond('reused', { kind: 'cancel' });
+    const firstIncarnation = incarnationOf(dialogs, 'reused');
+    await dialogs.respond('reused', { kind: 'cancel' }, { incarnation: firstIncarnation });
     emitConfirm('filler');
-    await dialogs.respond('filler', { kind: 'cancel' });
+    await dialogs.respond(
+      'filler',
+      { kind: 'cancel' },
+      { incarnation: incarnationOf(dialogs, 'filler') },
+    );
 
     // Admitting a third id prunes the oldest settled record, so the 'reused'
     // entry is gone from the table before the child reuses its id.
@@ -1041,8 +1251,12 @@ describe('dialog controller over a controlled transport', () => {
 
     emitConfirm('reused');
     await rejectsWith(
-      dialogs.respond('reused', { kind: 'confirm', confirmed: true }),
-      'dialog_superseded',
+      dialogs.respond(
+        'reused',
+        { kind: 'confirm', confirmed: true },
+        { incarnation: firstIncarnation },
+      ),
+      'dialog_incarnation_mismatch',
     );
     expect(fake.attempts).toHaveLength(2);
 
@@ -1060,7 +1274,8 @@ describe('dialog controller over a controlled transport', () => {
   it('treats a reuse that arrives during an in-flight answer as a new incarnation', async () => {
     const { fake, dialogs } = openFake('sess-inflight');
     fake.hold();
-    const inFlight = dialogs.respond('q1', { kind: 'cancel' });
+    const firstIncarnation = incarnationOf(dialogs, 'q1');
+    const inFlight = dialogs.respond('q1', { kind: 'cancel' }, { incarnation: firstIncarnation });
 
     // The child reuses the id while the cancel write is still pending, so the
     // settlement is not observable yet; the id must already count as settled.
@@ -1073,8 +1288,8 @@ describe('dialog controller over a controlled transport', () => {
     });
 
     await rejectsWith(
-      dialogs.respond('q1', { kind: 'value', value: 'Allow' }),
-      'dialog_superseded',
+      dialogs.respond('q1', { kind: 'value', value: 'Allow' }, { incarnation: firstIncarnation }),
+      'dialog_incarnation_mismatch',
     );
     fake.release();
     await inFlight;
@@ -1115,7 +1330,11 @@ describe('dialog controller over a controlled transport', () => {
 
     expect(dialogs.get('first')?.state).toBe('expired');
     expect(dialogs.get('second')?.state).toBe('pending');
-    await dialogs.respond('second', { kind: 'confirm', confirmed: true });
+    await dialogs.respond(
+      'second',
+      { kind: 'confirm', confirmed: true },
+      { incarnation: incarnationOf(dialogs, 'second') },
+    );
     dialogs.close();
   });
 
@@ -1124,7 +1343,11 @@ describe('dialog controller over a controlled transport', () => {
     fake.failWith(new TransportError({ code: 'not_ready', message: 'the child is not ready' }));
 
     const failed = await rejectsWith(
-      dialogs.respond('q1', { kind: 'confirm', confirmed: true }),
+      dialogs.respond(
+        'q1',
+        { kind: 'confirm', confirmed: true },
+        { incarnation: incarnationOf(dialogs, 'q1') },
+      ),
       'dialog_write_failed',
     );
     expect(failed.outcome).toBe('not-sent');
@@ -1133,7 +1356,7 @@ describe('dialog controller over a controlled transport', () => {
 
     fake.failWith(null);
     const answer: DialogAnswer = { kind: 'confirm', confirmed: true };
-    await dialogs.respond('q1', answer);
+    await dialogs.respond('q1', answer, { incarnation: incarnationOf(dialogs, 'q1') });
     expect(fake.attempts).toEqual([
       { type: 'extension_ui_response', id: 'q1', confirmed: true },
       { type: 'extension_ui_response', id: 'q1', confirmed: true },
@@ -1149,7 +1372,11 @@ describe('dialog controller over a controlled transport', () => {
     );
 
     const unknown = await rejectsWith(
-      dialogs.respond('q1', { kind: 'confirm', confirmed: true }),
+      dialogs.respond(
+        'q1',
+        { kind: 'confirm', confirmed: true },
+        { incarnation: incarnationOf(dialogs, 'q1') },
+      ),
       'dialog_write_unknown',
     );
     expect(unknown.outcome).toBe('unknown');
@@ -1160,7 +1387,11 @@ describe('dialog controller over a controlled transport', () => {
     expect(fake.attempts).toHaveLength(1);
 
     await rejectsWith(
-      dialogs.respond('q1', { kind: 'confirm', confirmed: true }),
+      dialogs.respond(
+        'q1',
+        { kind: 'confirm', confirmed: true },
+        { incarnation: incarnationOf(dialogs, 'q1') },
+      ),
       'dialog_already_answered',
     );
     expect(fake.attempts).toHaveLength(1);

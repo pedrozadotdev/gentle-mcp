@@ -13,11 +13,14 @@
  *
  * ## One answer, validated first
  *
- * `respond` proves five things before a byte is written, in this order: the
+ * `respond` proves six things before a byte is written, in this order: the
  * dialog exists in this session, it is still pending, it has not expired, the
- * answer kind matches the advertised method, and it has not been answered
- * before. Only then is the dialog consumed and the frame handed to the transport
- * (S6). A dialog is consumed *before* the write, because a write that may have
+ * answer names the incarnation the caller read, the answer kind matches the
+ * advertised method, and it has not been answered before. Only then is the
+ * dialog consumed and the frame handed to the transport (S6). The incarnation
+ * check is unconditional, which is what makes a reused id safe without any
+ * bounded memory of settled ids. A dialog is consumed *before* the write, because
+ * a write that may have
  * been partially applied must never be retried; the one exception is a transport
  * refusal with outcome `not-sent`, where the frame provably never reached the
  * child and the dialog returns to pending (D5).
@@ -58,12 +61,6 @@ export const DEFAULT_MAX_PENDING_DIALOGS = 16;
  */
 export const DEFAULT_MAX_SETTLED_DIALOGS = 64;
 
-/**
- * How many settled ids are remembered so a reused id is never mistaken for a
- * fresh one, even after its settled record was pruned (S11, D12).
- */
-export const DIALOG_ID_MEMORY = 256;
-
 /** Lifecycle of one tracked dialog. */
 export type DialogState = 'pending' | 'answered' | 'cancelled' | 'expired' | 'closed';
 
@@ -78,8 +75,9 @@ export interface DialogView {
   /**
    * Monotonic admission number of this exact request.
    *
-   * An answer must name it when the child reused an id it had already settled,
-   * so a stale answer cannot be forwarded to a newer, different question (S11).
+   * Every answer must name it: it is the only proof that the caller is answering
+   * the request it inspected, so a stale answer can never reach a newer request
+   * that reused the id (S11).
    */
   readonly incarnation: number;
   readonly method: DialogMethod;
@@ -154,13 +152,13 @@ export interface DialogAnswerResult {
 /** Per-call options for one answer. */
 export interface DialogAnswerOptions {
   /**
-   * The `incarnation` the caller saw on the dialog view.
+   * The `incarnation` the caller read from the dialog view.
    *
-   * Only required when the child reused an id it had already settled; in that
-   * case an answer without this number is refused instead of being forwarded to
-   * a newer question (S11).
+   * Mandatory for every answer, not only a reused id: it is the only proof that
+   * the caller answers the dialog it inspected, and it keeps a reused id safe
+   * without any bounded history of settled ids (S11).
    */
-  readonly incarnation?: number;
+  readonly incarnation: number;
 }
 
 /** Derived counts of one table, for the session snapshot (consumer (c)). */
@@ -196,8 +194,6 @@ interface DialogEntry {
   readonly request: DialogRequest;
   /** Admission number; see {@link DialogView.incarnation}. */
   readonly incarnation: number;
-  /** True when this entry took an id the child had already settled. */
-  readonly reused: boolean;
   /** Effective intake window: `min(configured, advertised)` (D6). */
   readonly deadlineMs: number;
   readonly deadlineAtMs: number;
@@ -264,8 +260,6 @@ export class DialogRegistry {
   readonly #now: () => Date;
   readonly #log: TransportLog | undefined;
   readonly #entries = new Map<string, DialogEntry>();
-  /** Ids whose dialog settled; survives pruning of the settled records. */
-  readonly #retired = new Set<string>();
   #incarnation = 0;
   #capacityExceeded = 0;
   #closedAt: string | null = null;
@@ -367,9 +361,6 @@ export class DialogRegistry {
     }
 
     const existing = this.#entries.get(request.id);
-    // A settled id is remembered independently of its record, so pruning the
-    // settled history cannot make a stale id look unused (S11, D12).
-    const reused = this.#retired.has(request.id);
     if (existing !== undefined) {
       if (existing.state === 'pending') {
         // Two live requests with one id cannot both be answered; the first is
@@ -385,8 +376,8 @@ export class DialogRegistry {
         return { kind: 'refused', refusal };
       }
       // A settled id that the child reuses is a new request. The settled record is
-      // retained only so a late answer is reported, never silently forwarded to
-      // the new question (S11), which is why the new incarnation must be named.
+      // retained only so a late answer is reported, never silently forwarded to a
+      // newer question: the answer must name the new incarnation (S11).
       this.#entries.delete(request.id);
     }
 
@@ -413,7 +404,6 @@ export class DialogRegistry {
       sessionId: this.#sessionId,
       request,
       incarnation: this.#incarnation,
-      reused,
       deadlineMs,
       deadlineAtMs: now.getTime() + deadlineMs,
       state: 'pending',
@@ -470,7 +460,7 @@ export class DialogRegistry {
   async respond(
     id: string,
     answer: DialogAnswer,
-    options: DialogAnswerOptions = {},
+    options: DialogAnswerOptions,
   ): Promise<DialogAnswerResult> {
     const now = this.#now();
     this.#sweep();
@@ -519,13 +509,13 @@ export class DialogRegistry {
     if (entry.sessionId !== this.#sessionId) refuseInState(null);
     if (entry.state !== 'pending') refuseInState(entry.state);
 
-    // A reused id names a newer question. An answer that does not name that
-    // incarnation was formed against the settled one and must not be forwarded
-    // (S11): re-reading the pending view is the only way to answer it.
-    if (entry.reused && options.incarnation !== entry.incarnation) {
+    // Every answer must name the incarnation it read. That comparison is the only
+    // proof that the caller is answering the request it inspected, and it keeps a
+    // reused id safe without any bounded history of settled ids (S11).
+    if (options.incarnation !== entry.incarnation) {
       throw new DialogError({
-        code: 'dialog_superseded',
-        message: `dialog ${JSON.stringify(id)} in session ${JSON.stringify(this.#sessionId)} was reused by a newer request (incarnation ${entry.incarnation}); re-read it before answering`,
+        code: 'dialog_incarnation_mismatch',
+        message: `dialog ${JSON.stringify(id)} in session ${JSON.stringify(this.#sessionId)} has incarnation ${entry.incarnation}, but the answer named ${JSON.stringify(options.incarnation)}; re-read the dialog before answering`,
         sessionId: this.#sessionId,
         dialogId: id,
         dialogState: 'pending',
@@ -544,10 +534,6 @@ export class DialogRegistry {
     entry.answer = frozenAnswer(answer);
     entry.answerOutcome = null;
     this.#clearTimer(entry);
-    // The id counts as settled from the moment the dialog is consumed, because no
-    // later answer for it can be accepted. A reuse that arrives while the write is
-    // still in flight is therefore already a new incarnation (JD-A-002).
-    this.#retire(id);
 
     try {
       await this.#write(frame);
@@ -615,7 +601,6 @@ export class DialogRegistry {
       entry.state = 'closed';
       entry.settledAt = this.#closedAt;
       this.#clearTimer(entry);
-      this.#retire(entry.request.id);
       this.#emit({ kind: 'closed', dialog: this.#view(entry) });
     }
   }
@@ -648,24 +633,6 @@ export class DialogRegistry {
       closedAt: this.#closedAt,
       closedReason: this.#closedReason,
     };
-  }
-
-  /**
-   * Remembers an id whose dialog settled, so a later admission under that id is
-   * a reuse even after the settled record was pruned (D12).
-   *
-   * The memory is bounded like the transport's settled-id memory: an id retired
-   * longer than this many settlements ago is no longer guarded, which is why a
-   * caller answers from a freshly read view rather than from a cached id.
-   */
-  #retire(id: string): void {
-    this.#retired.delete(id);
-    this.#retired.add(id);
-    while (this.#retired.size > DIALOG_ID_MEMORY) {
-      const oldest = this.#retired.values().next().value;
-      if (oldest === undefined) return;
-      this.#retired.delete(oldest);
-    }
   }
 
   /**
@@ -734,7 +701,6 @@ export class DialogRegistry {
     entry.state = 'expired';
     entry.settledAt = this.#now().toISOString();
     this.#clearTimer(entry);
-    this.#retire(entry.request.id);
     this.#emit({ kind: 'expired', dialog: this.#view(entry) });
   }
 

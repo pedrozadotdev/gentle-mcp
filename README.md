@@ -30,7 +30,8 @@ tracks the `session_snapshot` event sequence with explicit gap reporting and sna
 `src/events/` is the Wave 3 dialog plane (issue #6): it parses the child's `extension_ui_request`
 records, keeps one pending-dialog table per session, answers `select`, `input`, `confirm`, and
 `editor` exactly once with the documented `extension_ui_response` shape, refuses an unknown,
-foreign, expired, already-answered, or closed-session answer before writing anything, and
+foreign, expired, already-answered, closed-session or stale-incarnation answer before writing
+anything, and
 republishes each settlement on a bounded dialog event queue with a promise long poll. Its general
 per-session event stream, retention, and task waiters are still issue #7, and it registers no MCP
 tool. The binary does **not** wire any of these modules up yet — the MCP tool surface is issue #8 —

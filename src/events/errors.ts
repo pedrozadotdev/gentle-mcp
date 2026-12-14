@@ -24,7 +24,7 @@ export const DIALOG_ERROR_CODES = [
   'dialog_not_found',
   'dialog_expired',
   'dialog_already_answered',
-  'dialog_superseded',
+  'dialog_incarnation_mismatch',
   'dialog_session_closed',
   'dialog_write_failed',
   'dialog_write_unknown',
