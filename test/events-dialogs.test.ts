@@ -529,6 +529,64 @@ describe('waiting for dialogs', () => {
     expect(harness.dialogs.get('waited')?.state).toBe('pending');
   });
 
+  it('refuses an answer formed before a settled id was reused', async () => {
+    const harness = await open();
+    await sendDialog(harness, {
+      dialogId: 'reused',
+      method: 'select',
+      title: 'Pick',
+      options: ['Allow'],
+    });
+    await expect.poll(() => harness.dialogs.pendingCount, { timeout: 2_000 }).toBe(1);
+    await harness.dialogs.respond('reused', { kind: 'cancel' });
+
+    // The child reuses an id it already settled: the old id now names a new
+    // question, and a stale answer must not be forwarded to it (S11).
+    await sendDialog(harness, {
+      dialogId: 'reused',
+      method: 'select',
+      title: 'Pick again',
+      options: ['Allow'],
+    });
+    await expect.poll(() => harness.dialogs.listPending().length, { timeout: 2_000 }).toBe(1);
+
+    const stale = await rejectsWith(
+      harness.dialogs.respond('reused', { kind: 'value', value: 'Allow' }),
+      'dialog_superseded',
+    );
+    expect(stale.dialogState).toBe('pending');
+    expect(await childAnswers(harness)).toHaveLength(1);
+
+    const fresh = harness.dialogs.listPending()[0];
+    if (fresh === undefined) throw new Error('expected the reused dialog to be pending');
+    await harness.dialogs.respond(
+      'reused',
+      { kind: 'value', value: 'Allow' },
+      { incarnation: fresh.incarnation },
+    );
+    expect(await childAnswers(harness)).toHaveLength(2);
+  });
+
+  it('publishes admission before a dialog that expires immediately', async () => {
+    const harness = await open();
+    await sendDialog(harness, {
+      dialogId: 'instant',
+      method: 'select',
+      title: 'Pick',
+      options: ['a'],
+      timeout: 0,
+    });
+
+    await expect.poll(() => eventsOf(harness).length, { timeout: 2_000 }).toBe(2);
+    expect(eventsOf(harness).map((event) => event.kind)).toEqual(['admitted', 'expired']);
+    expect(harness.dialogs.get('instant')?.state).toBe('expired');
+    await rejectsWith(
+      harness.dialogs.respond('instant', { kind: 'value', value: 'a' }),
+      'dialog_expired',
+    );
+    expect(await childAnswers(harness)).toEqual([]);
+  });
+
   it('closes pending dialogs when the child exits and refuses their answers', async () => {
     const harness = await open();
     await sendDialog(harness, {

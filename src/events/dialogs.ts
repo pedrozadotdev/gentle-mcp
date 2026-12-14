@@ -34,6 +34,7 @@ import {
 } from './dialog-queue.js';
 import {
   DialogRegistry,
+  type DialogAnswerOptions,
   type DialogAnswerResult,
   type DialogAdmission,
   type DialogRefusal,
@@ -172,8 +173,12 @@ export class SessionDialogs {
    * Every refusal is a typed `DialogError`; nothing is written unless the dialog
    * existed, was pending, was unexpired and matched the answer kind.
    */
-  respond(id: string, answer: DialogAnswer): Promise<DialogAnswerResult> {
-    return this.#registry.respond(id, answer);
+  respond(
+    id: string,
+    answer: DialogAnswer,
+    options: DialogAnswerOptions = {},
+  ): Promise<DialogAnswerResult> {
+    return this.#registry.respond(id, answer, options);
   }
 
   /** Dialog events retained after `afterSeq`, without blocking. */

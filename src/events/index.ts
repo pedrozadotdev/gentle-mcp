@@ -38,6 +38,7 @@ export {
   DialogRegistry,
   type DialogAdmission,
   type DialogAnswerOutcome,
+  type DialogAnswerOptions,
   type DialogAnswerResult,
   type DialogRefusal,
   type DialogRefusalCode,

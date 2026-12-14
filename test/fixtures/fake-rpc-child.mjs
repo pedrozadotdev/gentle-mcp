@@ -214,9 +214,15 @@ function handle(command) {
 
     case 'dialogs': {
       // Several requests in one write: a multi-question batch, or two dialogs that
-      // must be answerable out of order.
+      // must be answerable out of order. `then` appends ordinary events after the
+      // requests, so a test can prove a UI request survives an overflow that
+      // starts after it.
       const requests = Array.isArray(command.requests) ? command.requests : [];
       const lines = requests.map((request) => JSON.stringify(request));
+      const trailing = Number(command.then ?? 0);
+      for (let index = 0; index < trailing; index += 1) {
+        lines.push(JSON.stringify({ type: 'event', name: `after-dialog-${index}` }));
+      }
       process.stdout.write(`${lines.join('\n')}\n`);
       return;
     }

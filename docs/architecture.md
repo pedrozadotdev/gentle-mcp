@@ -464,7 +464,7 @@ reported as success at another.
 | Dialog answer    | Holding a pending dialog open for a controller answer: `min(dialogTimeoutMs, advertised timeout)`, 300 000 ms by default. | The dialog is settled `expired` and reported. It MUST NOT be answered, defaulted, or treated as consent, and no frame is written for it; the child is not killed by this alone.                                                                          |
 | Task observation | A wait or snapshot call observing task progress.                                                                          | The call returns the current snapshot as `unknown`/`in_progress` with the cursor; completion is not inferred.                                                                                                                                            |
 
-All four are configurable through `src/config.ts`. The transport-plane defaults were fixed by #2
+All four are meant to be configurable through `src/config.ts`. The transport-plane defaults were fixed by #2
 and ship in `src/transport/`; the dialog-answer default was fixed by #6 and ships in `src/events/`
 as a constructor option, while the task-observation default is still planned (#7/#11). None of the
 shipped values is wired through `src/config.ts` yet: the transport takes every bound as a

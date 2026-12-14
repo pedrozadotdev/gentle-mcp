@@ -9,6 +9,7 @@ function view(id: string): DialogView {
   return {
     id,
     sessionId: SESSION,
+    incarnation: 1,
     method: 'confirm',
     title: 'Proceed?',
     message: 'Really?',
@@ -107,6 +108,19 @@ describe('DialogEventQueue', () => {
     if (result.kind !== 'events') return;
     expect(result.events.map((event) => event.dialogId)).toEqual(['late']);
     expect(result.closed).toBe(false);
+  });
+
+  it('reports the whole lost range when priority evicts out of sequence order', () => {
+    const events = queue(2);
+    events.push({ kind: 'admitted', dialog: view('a') });
+    events.push({ kind: 'answered', dialog: view('a') });
+    events.push({ kind: 'admitted', dialog: view('b') });
+    events.push({ kind: 'refused', refusal: refusal('c') });
+
+    // Seq 2 goes first, then seq 1 because only critical events remain: the loss
+    // record must cover the whole gap, not only the newest eviction.
+    expect(events.lost).toEqual({ count: 2, firstSeq: 1, lastSeq: 2 });
+    expect(events.since(0).events.map((event) => event.seq)).toEqual([3, 4]);
   });
 
   it('returns buffered events immediately and otherwise times out without polling', async () => {

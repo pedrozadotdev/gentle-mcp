@@ -276,6 +276,10 @@ Rules:
   id another session holds is not found here. Unknown, foreign, expired, already-consumed, and
   closed-session answers are all refused before any write (`dialog_not_found`, `dialog_expired`,
   `dialog_already_answered`, `dialog_session_closed`).
+- **A reused id must be re-read.** A child that reuses an id it already settled opens a new
+  incarnation of that id: the dialog view's `incarnation` differs, and an answer that does not name
+  the current one is refused with `dialog_superseded` instead of being forwarded to the newer
+  question. Answering a dialog the caller just read needs no extra field.
 - **Capacity is bounded and refusal is reported.** The table holds `maxPendingDialogs` pending
   dialogs (16 by default) plus a bounded history of settled ones from which a late answer is
   reported as `dialog_already_answered` rather than `dialog_not_found`. A request that arrives
@@ -291,8 +295,8 @@ Rules:
 - **Multi-select is a sequence, not one frame.** A multi-select question arrives as a sequence of
   independent `select` requests, each answered once with the protocol's single `value`. This
   contract defines no array-valued answer, so none is invented. A `multiSelect`/`multiple` flag on
-  the incoming frame is preserved verbatim in the dialog's `metadata`, together with every other
-  field this layer does not read.
+  the incoming frame becomes the dialog's normalized `multiSelect` field, every field this layer
+  does not read is preserved in `metadata`, and the verbatim record is retained as `raw`.
 - **Nothing the child said is dropped.** `id`, `title`, `options`, `placeholder`, `prefill`,
   `message`, the advertised `timeout`, and any unrecognized field are kept on the dialog; the
   verbatim record is retained as `raw`.

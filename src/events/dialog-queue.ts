@@ -387,8 +387,13 @@ export class DialogEventQueue {
       if (removed === undefined) return;
 
       this.#lostCount += 1;
-      this.#lostFirstSeq ??= removed.seq;
-      this.#lostLastSeq = removed.seq > (this.#lostLastSeq ?? 0) ? removed.seq : this.#lostLastSeq;
+      // The first eviction may be followed by an older one when only critical
+      // events remain, so the range is the min/max of every lost sequence, not
+      // the first and last in eviction order.
+      this.#lostFirstSeq =
+        this.#lostFirstSeq === null ? removed.seq : Math.min(this.#lostFirstSeq, removed.seq);
+      this.#lostLastSeq =
+        this.#lostLastSeq === null ? removed.seq : Math.max(this.#lostLastSeq, removed.seq);
     }
   }
 }

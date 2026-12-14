@@ -808,19 +808,35 @@ describe('headless dialogs per session', () => {
     expect((error as DialogError).code).toBe('dialog_session_closed');
   });
 
-  it('keeps a dialog record when the session fan-out overflows', async () => {
+  it('keeps a UI request that arrives before an overflow of ordinary events', async () => {
     const { manager, base } = await openManager({ maxBufferedSessionEvents: 1 });
     const session = await manager.create({ workspaceRoot: await workspace(base, 'repo') });
     const events: SessionEvent[] = [];
     session.subscribe((event) => events.push(event));
 
-    await session.transport.send({ type: 'burst', count: 4, dialog: true, dialogId: 'kept' });
+    // The UI request comes FIRST and the ordinary events follow, so a one-event
+    // buffer keeps it only because it is marked critical. Without that flag the
+    // first eviction would discard it.
+    await session.transport.send({
+      type: 'dialogs',
+      requests: [
+        {
+          type: 'extension_ui_request',
+          id: 'kept-first',
+          method: 'confirm',
+          title: 'Proceed?',
+          message: 'Now?',
+        },
+      ],
+      then: 4,
+    });
 
     await expect
-      .poll(() => recordsOf(events).some((record) => record['id'] === 'kept'), { timeout: 2_000 })
+      .poll(() => recordsOf(events).some((record) => record['id'] === 'kept-first'), {
+        timeout: 2_000,
+      })
       .toBe(true);
-    // The ordinary records were evicted; the critical UI request was not.
     expect(session.snapshot().droppedEvents).toBeGreaterThan(0);
-    expect(recordsOf(events).map((record) => record['id'])).toContain('kept');
+    expect(session.dialogs.pendingCount).toBe(1);
   });
 });

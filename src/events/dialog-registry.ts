@@ -69,6 +69,13 @@ export interface DialogView {
   readonly id: string;
   /** The owning session; a controller never answers another session's dialog. */
   readonly sessionId: string;
+  /**
+   * Monotonic admission number of this exact request.
+   *
+   * An answer must name it when the child reused an id it had already settled,
+   * so a stale answer cannot be forwarded to a newer, different question (S11).
+   */
+  readonly incarnation: number;
   readonly method: DialogMethod;
   readonly title: string;
   /** `confirm.message`, or `null` for another method. */
@@ -138,6 +145,18 @@ export interface DialogAnswerResult {
   readonly dialog: DialogView;
 }
 
+/** Per-call options for one answer. */
+export interface DialogAnswerOptions {
+  /**
+   * The `incarnation` the caller saw on the dialog view.
+   *
+   * Only required when the child reused an id it had already settled; in that
+   * case an answer without this number is refused instead of being forwarded to
+   * a newer question (S11).
+   */
+  readonly incarnation?: number;
+}
+
 /** Derived counts of one table, for the session snapshot (consumer (c)). */
 export interface DialogRegistrySnapshot {
   readonly sessionId: string;
@@ -169,6 +188,10 @@ export interface DialogRegistryOptions {
 interface DialogEntry {
   readonly sessionId: string;
   readonly request: DialogRequest;
+  /** Admission number; see {@link DialogView.incarnation}. */
+  readonly incarnation: number;
+  /** True when this entry took an id the child had already settled. */
+  readonly reused: boolean;
   /** Effective intake window: `min(configured, advertised)` (D6). */
   readonly deadlineMs: number;
   readonly deadlineAtMs: number;
@@ -210,6 +233,7 @@ export class DialogRegistry {
   readonly #now: () => Date;
   readonly #log: TransportLog | undefined;
   readonly #entries = new Map<string, DialogEntry>();
+  #incarnation = 0;
   #capacityExceeded = 0;
   #closedAt: string | null = null;
   #closedReason: string | null = null;
@@ -306,6 +330,7 @@ export class DialogRegistry {
     }
 
     const existing = this.#entries.get(request.id);
+    let reused = false;
     if (existing !== undefined) {
       if (existing.state === 'pending') {
         // Two live requests with one id cannot both be answered; the first is
@@ -320,9 +345,11 @@ export class DialogRegistry {
         this.#emit({ kind: 'refused', refusal });
         return { kind: 'refused', refusal };
       }
-      // A settled id that the child reuses is a new request; the settled record is
-      // only retained so a late answer is reported instead of silently accepted.
+      // A settled id that the child reuses is a new request. The settled record is
+      // retained only so a late answer is reported, never silently forwarded to
+      // the new question (S11), which is why the new incarnation must be named.
       this.#entries.delete(request.id);
+      reused = true;
     }
 
     if (this.pendingCount >= this.#maxPending) {
@@ -343,9 +370,12 @@ export class DialogRegistry {
     }
 
     const deadlineMs = deadlineMsOf(request, this.#timeoutMs);
+    this.#incarnation += 1;
     const entry: DialogEntry = {
       sessionId: this.#sessionId,
       request,
+      incarnation: this.#incarnation,
+      reused,
       deadlineMs,
       deadlineAtMs: now.getTime() + deadlineMs,
       state: 'pending',
@@ -355,11 +385,13 @@ export class DialogRegistry {
       timer: null,
     };
     this.#entries.set(request.id, entry);
-    this.#arm(entry);
     this.#pruneSettled();
 
     const dialog = this.#view(entry);
+    // Admission is published before the deadline is armed: a zero advertised
+    // timeout expires synchronously, and the expiry must follow its admission.
     this.#emit({ kind: 'admitted', dialog });
+    this.#arm(entry);
     return { kind: 'admitted', dialog };
   }
 
@@ -391,7 +423,11 @@ export class DialogRegistry {
    * Throws a `DialogError` for every refusal; the code names the observed state,
    * so "expired" and "already answered" are never collapsed into "not found".
    */
-  async respond(id: string, answer: DialogAnswer): Promise<DialogAnswerResult> {
+  async respond(
+    id: string,
+    answer: DialogAnswer,
+    options: DialogAnswerOptions = {},
+  ): Promise<DialogAnswerResult> {
     const now = this.#now();
     this.#sweep();
     const entry = this.#entries.get(id);
@@ -438,6 +474,19 @@ export class DialogRegistry {
     if (entry === undefined) refuseInState(null);
     if (entry.sessionId !== this.#sessionId) refuseInState(null);
     if (entry.state !== 'pending') refuseInState(entry.state);
+
+    // A reused id names a newer question. An answer that does not name that
+    // incarnation was formed against the settled one and must not be forwarded
+    // (S11): re-reading the pending view is the only way to answer it.
+    if (entry.reused && options.incarnation !== entry.incarnation) {
+      throw new DialogError({
+        code: 'dialog_superseded',
+        message: `dialog ${JSON.stringify(id)} in session ${JSON.stringify(this.#sessionId)} was reused by a newer request (incarnation ${entry.incarnation}); re-read it before answering`,
+        sessionId: this.#sessionId,
+        dialogId: id,
+        dialogState: 'pending',
+      });
+    }
 
     // Validation happens before consumption: a mismatched answer must neither
     // consume the dialog nor reach the child.
@@ -618,6 +667,7 @@ export class DialogRegistry {
     return {
       id: request.id,
       sessionId: entry.sessionId,
+      incarnation: entry.incarnation,
       method: request.method,
       title: request.title,
       message: request.method === 'confirm' ? request.message : null,

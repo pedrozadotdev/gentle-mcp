@@ -119,11 +119,12 @@ Rules for `gentle-mcp`:
 
 The server transports pending questions and the answers it is given. It never decides.
 
-- Pending questions arrive through the RPC dialog channel and are exposed to the client as pending
-  requests `shipped (Wave 3, #6)`. `src/events/` keeps one pending-dialog table per session, so a
-  dialog id minted by one child is never found by another session's table, and an answer is
-  refused **before any write** when the dialog is unknown, owned by another session, expired,
-  already consumed, or belongs to a closed session.
+- Pending questions arrive through the RPC dialog channel and are exposed to the MCP tool layer
+  as pending requests `shipped (Wave 3, #6)` (the tool surface itself is #8). `src/events/` keeps
+  one pending-dialog table per session, so a dialog id minted by one child is never found by
+  another session's table, and an answer is refused **before any write** when the dialog is
+  unknown, owned by another session, expired, already consumed, formed against an earlier
+  incarnation of a reused id, or belongs to a closed session.
 - Expiry is state, not an answer `shipped (Wave 3, #6)`. A dialog past its deadline is settled
   `expired` and reported; no frame is written for it, no default is chosen, and the child's own
   auto-resolution is never inferred. A late answer is refused with `dialog_expired` instead of
