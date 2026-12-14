@@ -300,10 +300,16 @@ Routing rules:
   the dialog answer deadline and the session limit. If the table itself is exhausted — only
   reachable through pathological child behaviour — the session transitions to `failed` and the
   pending dialog is reported as unanswered. It is not silently discarded or auto-answered.
-- **The transport's fan-out is inline and unbuffered.** Subscribers run synchronously on the stdout
-  path, so a handler that blocks the event loop does delay the reader. Buffering, dropping and loss
-  accounting belong to `src/events/` (#7): "the reader keeps draining" is a property of that buffered
-  layer, not of the transport alone.
+- **The transport hands events over through a bounded queue** `shipped (Wave 1, #2)`. Emitting
+  appends to a bounded FIFO and returns; the fan-out runs in a later check phase, **after** the bytes
+  already delivered have been parsed and correlated. Ordering is the reader's ordering, handlers are
+  never awaited, and a returned promise is watched, so an asynchronous subscriber failure is reported
+  instead of becoming an unhandled rejection. The queue is `maxBufferedEvents` long (default 1024);
+  on overflow the oldest non-critical event is evicted and every eviction is counted and logged, so a
+  loss is never silent. Lifecycle facts, desyncs and `extension_ui_request` are critical and are
+  evicted only when nothing else can be, which is logged at `error`.
+  This is a handoff buffer, not a store: session event history, sequence numbers, retention, loss
+  accounting for a slow MCP client and event retrieval stay with `src/events/` (#7).
 - **The reader keeps draining.** A slow MCP client never applies backpressure to the child's stdout:
   dropping-oldest with an explicit loss record is preferable to stalling the child and losing the
   protocol plane.

@@ -71,9 +71,17 @@ owns it. Code and tests only for the transport plane, plus the documentation tha
   grandchildren (Pi) are not orphaned, with a fallback to the direct child handle when the group is
   already gone. Windows keeps the direct-child path (`detached: false`), because there is no negative
   pid there.
-- **Subscribers are synchronous `void` handlers**, invoked inside `try`/`catch` and never awaited, so
-  a throwing or slow handler cannot stop the reader and cannot reject a request. Ordering is the
-  reader's frame order.
+- **Subscribers are dispatched, never called inline (S16).** `emit` appends to a bounded FIFO and
+  returns; the fan-out runs in a later check phase, so every record already delivered by the child is
+  parsed and correlated first and a response sharing a chunk with an event still correlates. Handlers
+  are invoked in reader order, never awaited, and a returned promise is watched so an asynchronous
+  failure is reported instead of becoming an unhandled rejection. The queue is `maxBufferedEvents`
+  (default 1024, constructor option); on overflow the oldest non-critical entry is evicted and every
+  eviction is counted and logged, so a loss is never silent. Lifecycle facts, desyncs and
+  `extension_ui_request` are critical: they are evicted only when every buffered entry is critical,
+  and that is logged at `error`. This isolates subscriber *work*, not CPU: a handler that blocks the
+  event loop still delays later turns. Session history, sequence numbers, retention and retrieval stay
+  with `src/events/` (#7); the transport buffer is a handoff, not a store.
 - **A late response is discarded, never re-matched** (`docs/architecture.md:386`): timed-out,
   cancelled, or unknown `id`s are logged at `debug` and dropped, not treated as desync.
 - **A refused registration must be known synchronously.** `RequestCorrelator.register` returns a
@@ -259,3 +267,24 @@ owns it. Code and tests only for the transport plane, plus the documentation tha
   guard, and the rewritten `shutdown_abandoned` expectation.
 - L22 (verification, parent): `pnpm test` 141/141, `pnpm typecheck`, `pnpm lint`,
   `pnpm exec prettier --check .` and `pnpm build` all exit 0 after the round.
+
+- L23 (subscriber isolation, user-requested correction): the transport used to invoke subscribers
+  inline from the stdout data handler, which contradicted S16: a blocking handler delayed parsing of
+  the bytes already in hand, and a rejected promise from an asynchronous handler escaped as an
+  unhandled rejection. `Subscribers` is now a bounded FIFO dispatched in a later check phase:
+  `emit` returns immediately, ordering is preserved, handlers are never awaited, and returned
+  promises are watched. `maxBufferedEvents` (default 1024) bounds the handoff; overflow evicts the
+  oldest non-critical entry first and reports every eviction (`warn`, or `error` for a critical one),
+  so a dropped dialog is possible only when the buffer is entirely critical and is never silent.
+- L24 (tests, parent): three transport-level proofs were added — a response coalesced with an event
+  is correlated while a subscriber busy-waits 40 ms; a response arriving after an unsolicited event
+  still correlates; and a burst of four events plus a dialog in one write, with a handoff buffer of
+  one, delivers the dialog, discards the ordinary records and logs the overflow. The fan-out suite
+  went from 5 to 13 tests: deferred delivery, ordering, synchronous failure isolation, asynchronous
+  handler that never resolves, rejected promise with no unhandled rejection, unsubscribe during a
+  drain, eviction order, dialog priority over a buffered ordinary record, critical-only overflow
+  reported as critical, and the bound validation. Five pre-existing assertions had to be put on the
+  dispatch turn (state, exit and desync events now arrive a macrotask later); the event log itself is
+  unchanged.
+- L25 (verification, parent): `pnpm test` 152/152, `pnpm typecheck`, `pnpm lint`,
+  `pnpm exec prettier --check .` and `pnpm build` all exit 0.
