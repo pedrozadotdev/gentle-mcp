@@ -1141,15 +1141,25 @@ describe('dialog controller over a controlled transport', () => {
 
   it('refuses an answer that does not name its incarnation', async () => {
     const { fake, dialogs } = openFake('sess-no-incarnation');
-    const error = await rejectsWith(
-      dialogs.respond(
-        'q1',
-        { kind: 'confirm', confirmed: true },
-        {} as unknown as DialogAnswerOptions,
-      ),
-      'dialog_incarnation_mismatch',
-    );
-    expect(error.dialogState).toBe('pending');
+    const answer = { kind: 'confirm', confirmed: true } as const;
+    const invalidOptions: readonly unknown[] = [
+      { incarnation: 2 },
+      { incarnation: 1.5 },
+      { incarnation: Number.NaN },
+      { incarnation: '1' },
+      {},
+      undefined,
+      null,
+    ];
+
+    for (const options of invalidOptions) {
+      const error = await rejectsWith(
+        dialogs.respond('q1', answer, options as DialogAnswerOptions),
+        'dialog_incarnation_mismatch',
+      );
+      expect(error).toBeInstanceOf(DialogError);
+      expect(error.dialogState).toBe('pending');
+    }
     expect(fake.attempts).toHaveLength(0);
     expect(dialogs.get('q1')?.state).toBe('pending');
 

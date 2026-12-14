@@ -511,11 +511,15 @@ export class DialogRegistry {
 
     // Every answer must name the incarnation it read. That comparison is the only
     // proof that the caller is answering the request it inspected, and it keeps a
-    // reused id safe without any bounded history of settled ids (S11).
-    if (options.incarnation !== entry.incarnation) {
+    // reused id safe without any bounded history of settled ids (S11). A caller
+    // written in plain JavaScript can still omit the options object entirely, so
+    // the missing/null case is a typed refusal too, never a raw TypeError.
+    const supplied: unknown = (options as DialogAnswerOptions | null | undefined)?.incarnation;
+    if (supplied !== entry.incarnation) {
+      const named = typeof supplied === 'number' ? String(supplied) : 'no valid incarnation';
       throw new DialogError({
         code: 'dialog_incarnation_mismatch',
-        message: `dialog ${JSON.stringify(id)} in session ${JSON.stringify(this.#sessionId)} has incarnation ${entry.incarnation}, but the answer named ${JSON.stringify(options.incarnation)}; re-read the dialog before answering`,
+        message: `dialog ${JSON.stringify(id)} in session ${JSON.stringify(this.#sessionId)} has incarnation ${entry.incarnation}, but the answer named ${named}; re-read the dialog before answering`,
         sessionId: this.#sessionId,
         dialogId: id,
         dialogState: 'pending',

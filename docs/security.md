@@ -124,7 +124,9 @@ The server transports pending questions and the answers it is given. It never de
   one pending-dialog table per session, so a dialog id minted by one child is never found by
   another session's table, and an answer is refused **before any write** when the dialog is
   unknown, owned by another session, expired, already consumed, whose `incarnation` does not match
-  the current dialog (including an id the child reused), or belongs to a closed session.
+  the current dialog (including an id the child reused), or belongs to a closed session. A frame
+  already written when the child reuses an id cannot be recalled by the server; that wire-level
+  race is a child protocol violation (see `./protocols.md` §3.4).
 - Expiry is state, not an answer `shipped (Wave 3, #6)`. A dialog past its deadline is settled
   `expired` and reported; no frame is written for it, no default is chosen, and the child's own
   auto-resolution is never inferred. A late answer is refused with `dialog_expired` instead of

@@ -284,6 +284,12 @@ Rules:
   nothing is written. That comparison is the whole reuse guard, so no bounded history of settled
   ids is needed and an id reused after any number of settlements cannot receive an answer formed
   for an earlier request.
+- **An answer frame carries no incarnation.** `extension_ui_response` names only the request id, so a
+  child that reuses an id while a previously written answer for that id is still in flight may apply
+  the old frame to the new request, and no client can recall a written frame. This server validates
+  every answer it writes and refuses every stale caller answer, but that residual window is a child
+  protocol violation: a child MUST NOT reuse a request id, and a controller that observes two
+  admissions under one id should treat the earlier settlement as untrusted.
 - **Capacity is bounded and refusal is reported.** The table holds `maxPendingDialogs` pending
   dialogs (16 by default) plus a bounded history of settled ones from which a late answer is
   reported as `dialog_already_answered` rather than `dialog_not_found`. A request that arrives
