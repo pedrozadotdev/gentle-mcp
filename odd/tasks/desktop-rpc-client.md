@@ -86,7 +86,9 @@ bounded pending requests, snapshot retrieval, and the `session_snapshot` event s
   constructor inputs and both are validated as positive integers. A rejected prompt write settles
   its pending entry with `prompt_rejected`, preserving the transport's own outcome: a local refusal
   is `not-sent`, a write that failed after handing bytes to the child is `unknown`. A closed client
-  refuses a new call with `client_closed` (`not-sent`).
+  refuses a new call with `client_closed` (`not-sent`). Cancellation follows the same rule as a
+  write: a signal already aborted before the frame is written is `not-sent`, while a cancellation
+  after the write is `unknown`, because the child may already have executed a mutating method.
 - **D7 — Request building refuses locally, before any write** (S35, S34, S24, S26): a method that
   does not match `^[a-z][a-z0-9_]{0,63}$`, a `requestId` outside 1-128 characters, a non-object
   `params`, or a serialized request above 64 KiB is a `DesktopRpcError` and no frame is sent. An
@@ -126,6 +128,11 @@ bounded pending requests, snapshot retrieval, and the `session_snapshot` event s
 - T4 `src/desktop/client.ts`, `src/desktop/index.ts`, `test/fixtures/fake-desktop-child.mjs` + `test/desktop-client.test.ts` — S1, S3, S6, S8, S12–S14, S16, S20, S22, S29–S32, S37–S39 — parent (inline), test-first — commit c625cbb
 - T5 `README.md`, `docs/architecture.md`, `docs/protocols.md` status rows for the shipped Desktop RPC client — S1, S4–S12 — parent (inline) — commit f8ac2bd
 - T6 verification (format, lint, typecheck, test, build) — all — parent — evidence in L5
+- T8 `src/desktop/client.ts` + `test/desktop-client.test.ts` — JD-B-002 (a cancelled call never writes
+  the prompt; the outcome split is preserved) — parent (inline), test-first — commit cd07ce9
+- T9 `src/desktop/envelope.ts`, `src/desktop/client.ts` + `test/desktop-envelope.test.ts`,
+  `test/desktop-client.test.ts` — JD-B-005 (non-array `widgetLines` is a protocol defect, never
+  normalized into a reply) — parent (inline), test-first — commit cd07ce9
 - T7 Judgment Day adversarial review: 2 blind judges, at most 2 scoped fix rounds — all — parent + `jd-fix-agent` — frozen tree 4fb158a (`af63761` before the rebase), fix batch 69a794d (`e7aadc2` before the rebase), ledger and rounds in L6-L7
 
 ## Log
@@ -196,3 +203,35 @@ bounded pending requests, snapshot retrieval, and the `session_snapshot` event s
   `e0f3eab`, `0a42c6f`, `c625cbb`, `f8ac2bd`, `4fb158a`, `69a794d`, `c7f1d22`, `333e844`; the
   pre-rebase hashes quoted above are kept only as history. Full gate re-run after the rebase:
   315/315 across 18 files, typecheck, lint, format and build all exit 0.
+- L9 (resolution, JD-B-002 P1): the defect was that `call()` registered the pending entry and
+  started the prompt write before consulting the signal, so an already-aborted `AbortSignalLike`
+  settled the entry as `cancelled` while the frame still reached the child — a mutating method could
+  run after its caller had been told it was cancelled. The fix (`src/desktop/client.ts`) adds a
+  pre-write check that refuses with `cancelled`/`not-sent` before registration, a second check
+  between registration and the write for the signal that aborts during listener installation, a
+  `PendingEntry.writeStarted` latch set synchronously before the frame is handed to the transport,
+  and outcome selection from that latch in the abort listener and in `close()`: `not-sent` only
+  when the frame provably never left the process, `unknown` once it was written. Timers and
+  listeners are still released by the single `#settle` path. Regression tests: an already-aborted
+  signal writes nothing (proved by the fake child's prompt counter), the aborted-during-registration
+  race writes nothing and leaves no listener, cancellation after the write stays `unknown` and its
+  late reply is discarded, listeners and pending entries are released on all three paths, and the
+  client keeps serving requests afterwards.
+- L10 (resolution, JD-B-005 P2): the defect was that `readWidgetLines` wrapped a non-array
+  `widgetLines` into a one-entry list, so a scalar string holding a valid response JSON could settle
+  a pending call. The fix makes the reader return a discriminated result
+  (`{kind:'lines'}` | `{kind:'malformed'}`), treats a missing field as the documented empty widget,
+  and reports every other shape through `malformed_payload` with a stderr log line while dropping
+  the record, so no unrelated call is settled. Regression tests: a one-entry array settles, a
+  multi-entry array processes every entry (event plus response in one record), a scalar with a valid
+  reply does not settle the call and produces the diagnostic and log line, a number and an object
+  are reported, a missing `widgetLines` is a valid empty widget with no diagnostic, and a malformed
+  record arriving while a call is pending leaves that call to resolve from its own reply.
+- L11 (evidence, parent): both fixes were written test-first — the new suites failed before the
+  implementation (8 failing tests across the strict-`widgetLines` reader and the cancellation
+  ordering) and pass after it. Final gate on this slice: `pnpm test` 326/326 across 18 files,
+  `pnpm typecheck`, `pnpm lint`, `pnpm format:check` and `pnpm build` all exit 0. No Issue #8
+  surface was touched: `src/index.ts` still registers zero tools and nothing imports `src/desktop/`.
+- L12 (evidence, parent): the resolution record itself is a documentation commit on top of
+  `cd07ce9`; after it, `pnpm test` 326/326, `pnpm typecheck`, `pnpm lint`, `pnpm format:check` and
+  `pnpm build` were re-run on the final tree and all exit 0.
