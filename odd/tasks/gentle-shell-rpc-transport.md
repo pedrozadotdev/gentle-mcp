@@ -101,6 +101,29 @@ owns it. Code and tests only for the transport plane, plus the documentation tha
   and environment content there, and no redactor reliably recognises free text, so the `debug` line
   carries only the byte count. The text stays on the `stderr` event and in the bounded tail, which
   #11 must keep away from MCP tool results.
+- **An exit is an observation, never an inference.** A post-readiness `error` on the child handle is
+  usually a signal that could not be delivered, which means the process is still running. Only a
+  status the handle reports (`exitCode`/`signalCode`) counts as an exit; anything else fails the
+  transport with `exitInfo` still `null` so the shutdown cascade runs and nothing claims a dead child.
+- **`busy` means a command line was written** (§4.2). A frame that cannot be encoded or that the
+  queue refuses never claims it.
+- **`shutting_down` and `shutdown_abandoned` are different facts.** The first is a refusal raised
+  before anything is written (`not-sent`); the second settles a command whose frame was already
+  queued or written, so a session layer must never retry it (`unknown`).
+- **The frame stream ends with the stream, not the process.** `flush()` runs on stdout `end`/`close`,
+  so a record the pipe delivers after `exit` is still parsed and dispatched; a chunk after the stream
+  ended is logged instead of vanishing.
+- **Frames are decoded as strict UTF-8.** A lossy decode would turn invalid bytes into U+FFFD and hand
+  the correlator a frame the child never wrote, so a non-UTF-8 line is a desync.
+- **A timeout does not cancel the write.** The deadline starts at registration, while the frame may
+  still be behind backpressure, so a timed-out command is `unknown` and never `not-sent`.
+- **A drain is only `stopped` when it ended normally**: during draining, a nonzero code or a signal we
+  did not send is `failed`. `starting → draining` and `starting → stopped` are shipped edges that
+  `docs/architecture.md` §4.2 now records.
+- **Known limit (deferred to #11):** on POSIX the escalation targets the child's process group while
+  the leader is alive. If the leader exits on its own during the drain and leaves a grandchild, that
+  grandchild cannot be identified safely — signaling `-pid` after the leader is reaped risks pid
+  reuse — so it is documented rather than guessed at.
 - **A custom `spawn` cannot be combined with process-group signaling.** Such a handle is
   unattributable, so `process.kill(-pid, …)` could reach an unrelated group, including the server's
   own. The combination is a `TypeError`, and a seam defaults to the direct-child path. A spawned
@@ -217,3 +240,22 @@ owns it. Code and tests only for the transport plane, plus the documentation tha
   request body states the review limitation openly instead of implying full native coverage: the
   approved transaction is `6e968e64..7ddd407`. Merge, and therefore the automatic close of #2, stay
   the user's decision.
+
+- L20 (adversarial review, round 1): two blind independent reviewers (`jd-judge-a`, `jd-judge-b`)
+  produced 18 findings across the five implementation slices. Four were duplicate reports and two
+  were judged not defects: a timed-out frame may still be written (the outcome is `unknown`, so the
+  contract already forbids the retry that would misuse it) and escalation cannot reach a grandchild
+  whose group leader was already reaped (recorded as the #11 limit above). The rest were fixed.
+- L21 (fix round, parent): the confirmed defects were (1) a post-ready handle `error` recorded a
+  fabricated exit, so a refused SIGKILL looked like a dead child — reported by both reviewers as
+  critical; (2) `shutdown()` settled already-written commands as `shutting_down`/`not-sent`, which
+  authorises a retry of a command the child may have run — both reviewers, critical/warning; (3) a
+  non-UTF-8 line could decode lossily into a valid-looking frame; (4) `busy` was claimed before
+  anything was written; (5) an abnormal exit during a drain was reported `stopped`; (6) records
+  delivered after `exit` were dropped silently; (7) a re-entrant `shutdown()` launched a second
+  cascade and doubled the signals; (8) the §8.1 write-timeout row, §4.2 edges, §6 fan-out wording and
+  the desync-log exception contradicted the code. Seven regression tests were added: strict UTF-8,
+  no-busy-without-write, abnormal drain exit, re-entrant shutdown, post-exit record, fabricated-exit
+  guard, and the rewritten `shutdown_abandoned` expectation.
+- L22 (verification, parent): `pnpm test` 141/141, `pnpm typecheck`, `pnpm lint`,
+  `pnpm exec prettier --check .` and `pnpm build` all exit 0 after the round.
