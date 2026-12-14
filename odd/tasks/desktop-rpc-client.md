@@ -80,7 +80,9 @@ bounded pending requests, snapshot retrieval, and the `session_snapshot` event s
 - **D6 — Timeouts and cancellation are `unknown`, never success or idle** (S32). The default request
   timeout is 60 s and the default pending bound is 64, mirroring the transport's defaults; both are
   constructor inputs and both are validated as positive integers. A rejected prompt write settles
-  its pending entry with `prompt_rejected` and `outcome: 'not-sent'`.
+  its pending entry with `prompt_rejected`, preserving the transport's own outcome: a local refusal
+  is `not-sent`, a write that failed after handing bytes to the child is `unknown`. A closed client
+  refuses a new call with `client_closed` (`not-sent`).
 - **D7 — Request building refuses locally, before any write** (S35, S34, S24, S26): a method that
   does not match `^[a-z][a-z0-9_]{0,63}$`, a `requestId` outside 1-128 characters, a non-object
   `params`, or a serialized request above 64 KiB is a `DesktopRpcError` and no frame is sent. An
@@ -112,13 +114,13 @@ bounded pending requests, snapshot retrieval, and the `session_snapshot` event s
 
 ## Tasks
 
-- T1 `odd/tasks/desktop-rpc-client.md` + Engram mirror + todo list — S1–S39 — parent — commit (this slice)
-- T2 `src/desktop/errors.ts`, `src/desktop/envelope.ts` + `test/desktop-envelope.test.ts` — S2, S4, S7, S15, S23–S26, S34–S36 — parent (inline), test-first — commit (this slice)
-- T3 `src/desktop/capabilities.ts`, `src/desktop/snapshot.ts`, `src/desktop/sequence.ts` + `test/desktop-capabilities.test.ts`, `test/desktop-snapshot.test.ts`, `test/desktop-sequence.test.ts` — S5, S9–S11, S17–S19, S21, S27, S28, S33 — parent (inline), test-first — commit (this slice)
-- T4 `src/desktop/client.ts`, `src/desktop/index.ts`, `test/fixtures/fake-desktop-child.mjs` + `test/desktop-client.test.ts` — S1, S3, S6, S8, S12–S14, S16, S20, S22, S29–S32, S37–S39 — parent (inline), test-first — commit (this slice)
-- T5 `README.md`, `docs/architecture.md`, `docs/protocols.md` status rows for the shipped Desktop RPC client — S1, S4–S12 — parent (inline) — commit (this slice)
+- T1 `odd/tasks/desktop-rpc-client.md` + Engram mirror + todo list — S1–S39 — parent — commit 7cb21cd
+- T2 `src/desktop/errors.ts`, `src/desktop/envelope.ts` + `test/desktop-envelope.test.ts` — S2, S4, S7, S15, S23–S26, S34–S36 — parent (inline), test-first — commit aeb3fc6
+- T3 `src/desktop/capabilities.ts`, `src/desktop/snapshot.ts`, `src/desktop/sequence.ts` + `test/desktop-capabilities.test.ts`, `test/desktop-snapshot.test.ts`, `test/desktop-sequence.test.ts` — S5, S9–S11, S17–S19, S21, S27, S28, S33 — parent (inline), test-first — commit 7d450e4
+- T4 `src/desktop/client.ts`, `src/desktop/index.ts`, `test/fixtures/fake-desktop-child.mjs` + `test/desktop-client.test.ts` — S1, S3, S6, S8, S12–S14, S16, S20, S22, S29–S32, S37–S39 — parent (inline), test-first — commit 7d450e4
+- T5 `README.md`, `docs/architecture.md`, `docs/protocols.md` status rows for the shipped Desktop RPC client — S1, S4–S12 — parent (inline) — commit 0f683f5
 - T6 verification (format, lint, typecheck, test, build) — all — parent — evidence in L5
-- T7 Judgment Day adversarial review: 2 blind judges, 2 scoped fix rounds — all — parent + `jd-fix-agent` — ledger and rounds in L6
+- T7 Judgment Day adversarial review: 2 blind judges, at most 2 scoped fix rounds — all — parent + `jd-fix-agent` — ledger and rounds in L6
 
 ## Log
 
@@ -137,3 +139,12 @@ bounded pending requests, snapshot retrieval, and the `session_snapshot` event s
   document does not define `get_snapshot`'s per-section payload — see D8. Recorded because S9 names
   sixteen sections and S21 demands stable internal models: the model is a section map plus
   `missing`/`unparsed`, not invented field names.
+- L5 (evidence, parent): every module was written test-first and RED was observed before each
+  implementation: the envelope suite failed with the module absent, the model suites failed on a
+  missing barrel export (25 failing tests), and the client suite failed on four behaviour gaps
+  before each fix. `pnpm test` 277/277 across 16 files, `pnpm typecheck`, `pnpm lint`,
+  `pnpm format:check` and `pnpm build` all exit 0 on commit 0f683f5. The client suite runs against a
+  real `ProcessTransport` and the fake child, so the widget records it consumes are the ones the
+  transport actually forwards.
+- L6 (Judgment Day): target is the `src/desktop/` slice with its tests and fixture, base `775cc48`,
+  head `0f683f5`; ledger, fix rounds and the terminal judgment are appended when the review closes.
