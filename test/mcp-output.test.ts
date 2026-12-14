@@ -68,6 +68,19 @@ describe('job output normalization', () => {
     expect(firstCode < 0xdc00 || firstCode > 0xdfff).toBe(true);
   });
 
+  it('keeps a surrogate pair whole when the tail budget ends exactly before it', () => {
+    const emoji = '😀';
+    const budget = MAX_JOB_OUTPUT_BYTES - Buffer.byteLength('…', 'utf8');
+    const keptPairs = Math.floor(budget / Buffer.byteLength(emoji, 'utf8'));
+    const original = `prefix-${emoji.repeat(keptPairs + 1)}`;
+    const normalized = normalizeJobOutput({ output: original });
+    const data = normalized.data as { output: string };
+
+    expect(data.output).toBe(`…${emoji.repeat(keptPairs)}`);
+    expect(Buffer.byteLength(data.output, 'utf8')).toBeLessThanOrEqual(MAX_JOB_OUTPUT_BYTES);
+    expect(normalized.truncation?.returnedBytes).toBe(Buffer.byteLength(data.output, 'utf8'));
+  });
+
   it('bounds non-ASCII output in UTF-8 bytes so returnedBytes never exceeds limitBytes', () => {
     const original = `${'😀'.repeat(MAX_JOB_OUTPUT_BYTES)}newest`;
     const normalized = normalizeJobOutput({ output: original });

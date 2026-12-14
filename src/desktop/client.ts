@@ -35,6 +35,7 @@ import {
   readWidgetLines,
   type DesktopEventEnvelope,
   type DesktopParams,
+  type EncodedDesktopRequest,
 } from './envelope.js';
 import {
   DesktopRpcError,
@@ -52,6 +53,7 @@ import {
   normalizeSnapshotSections,
   parseSnapshot,
   type DesktopSnapshot,
+  type DesktopSnapshotSection,
 } from './snapshot.js';
 
 /** Default per-request deadline, matching the transport's own default. */
@@ -293,7 +295,7 @@ export class DesktopRpcClient {
     // Built and validated first: an invalid method name is `invalid_request`, not
     // an unadvertised method, and an oversized payload never reaches the child.
     const requestId = this.#nextRequestId();
-    let encoded;
+    let encoded: EncodedDesktopRequest;
     try {
       encoded = encodeDesktopCall({ requestId, method, params });
     } catch (error) {
@@ -381,7 +383,7 @@ export class DesktopRpcClient {
    * documented default request (`{}`), never a selection the caller did not make.
    */
   async getSnapshot(options: DesktopSnapshotOptions = {}): Promise<DesktopSnapshot> {
-    let requested;
+    let requested: DesktopSnapshotSection[];
     try {
       requested = normalizeSnapshotSections(options.sections);
     } catch (error) {
@@ -549,18 +551,14 @@ export class DesktopRpcClient {
     if (error.capabilities !== undefined) {
       return error;
     }
-    const suffix = ` [${error.code}]`;
-    const message = error.message.endsWith(suffix)
-      ? error.message.slice(0, -suffix.length)
-      : error.message;
     return this.#createError({
       code: error.code,
-      message,
+      message: error.baseMessage,
       outcome: error.outcome,
       requestId: error.requestId,
       remoteCode: error.remoteCode,
       method: error.method,
-      cause: error.cause,
+      cause: error,
     });
   }
 

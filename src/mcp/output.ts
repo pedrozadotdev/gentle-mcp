@@ -74,30 +74,55 @@ function textValue(value: unknown): string {
   return typeof value === 'string' ? value : '';
 }
 
+function utf8UnitBytes(codeUnit: number): number {
+  if (codeUnit <= 0x7f) {
+    return 1;
+  }
+  if (codeUnit <= 0x7ff) {
+    return 2;
+  }
+  return 3;
+}
+
+/** Costs the code point ending at `end` (exclusive), keeping a surrogate pair whole. */
+function codePointBefore(value: string, end: number): { start: number; bytes: number } {
+  const low = value.charCodeAt(end - 1);
+  if (low >= 0xdc00 && low <= 0xdfff && end >= 2) {
+    const high = value.charCodeAt(end - 2);
+    if (high >= 0xd800 && high <= 0xdbff) {
+      return { start: end - 2, bytes: 4 };
+    }
+  }
+  return { start: end - 1, bytes: utf8UnitBytes(low) };
+}
+
 /**
  * Keeps the newest tail of `value` within `maxBytes` UTF-8 bytes with a leading
  * ellipsis, never splitting a code point. The ellipsis counts toward the budget.
  */
-function utf8Tail(value: string, maxBytes: number): { text: string; cut: boolean } {
-  if (utf8ByteLength(value) <= maxBytes) {
-    return { text: value, cut: false };
+function utf8Tail(value: string, maxBytes: number): { text: string; cut: boolean; bytes: number } {
+  const totalBytes = utf8ByteLength(value);
+  if (totalBytes <= maxBytes) {
+    return { text: value, cut: false, bytes: totalBytes };
   }
   const ellipsis = '…';
   const budget = maxBytes - utf8ByteLength(ellipsis);
   if (budget < 0) {
-    return { text: '', cut: true };
+    return { text: '', cut: true, bytes: 0 };
   }
-  const kept: string[] = [];
+  let start = value.length;
   let bytes = 0;
-  for (const char of Array.from(value).reverse()) {
-    const size = utf8ByteLength(char);
-    if (bytes + size > budget) {
+  while (start > 0) {
+    const point = codePointBefore(value, start);
+    if (bytes + point.bytes > budget) {
       break;
     }
-    bytes += size;
-    kept.push(char);
+    bytes += point.bytes;
+    start = point.start;
   }
-  return { text: `${ellipsis}${kept.reverse().join('')}`, cut: true };
+  // Only the kept tail is sliced and measured; the full payload is not copied.
+  const text = `${ellipsis}${value.slice(start)}`;
+  return { text, cut: true, bytes: utf8ByteLength(text) };
 }
 
 function safeSerialize(value: unknown): string {
@@ -133,14 +158,17 @@ function continuationFor(data: unknown): string {
 export function normalizeJobOutput(response: unknown): NormalizedOutput {
   const base: Record<string, unknown> = isPlainObject(response) ? response : {};
   const originalOutput = textValue(base['output']);
-  const { text: output, cut } = utf8Tail(originalOutput, MAX_JOB_OUTPUT_BYTES);
+  const {
+    text: output,
+    cut,
+    bytes: returnedBytes,
+  } = utf8Tail(originalOutput, MAX_JOB_OUTPUT_BYTES);
   const childTruncated = base['truncated'] === true;
   const truncated = cut || childTruncated;
   const data = { ...base, output, truncated };
   if (!truncated) {
     return { data, truncated: false };
   }
-  const returnedBytes = utf8ByteLength(output);
   const originalBytes = cut
     ? utf8ByteLength(originalOutput)
     : knownBytes(base['originalBytes'], returnedBytes);

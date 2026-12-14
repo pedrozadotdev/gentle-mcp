@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   DEFAULT_DESKTOP_REQUEST_TIMEOUT_MS,
   DESKTOP_RPC_SCHEMA,
+  DESKTOP_SNAPSHOT_SECTIONS,
   DesktopRpcClient,
   DesktopRpcError,
   type DesktopClientEvent,
@@ -848,6 +849,34 @@ describe('DesktopRpcClient snapshots', () => {
     // The plan is untouched, so the refusal never sent a request.
     const reached = await outcome(client.getSnapshot({ sections: ['project'] }));
     expect((reached as DesktopRpcError).code).toBe('internal_error');
+  });
+
+  it('attaches capabilities to a local error without duplicating its code suffix or losing its cause', async () => {
+    const { transport, client } = await createHarness();
+    await control(transport, {
+      type: 'desktop_capabilities',
+      methods: ['capabilities', 'get_snapshot'],
+      events: ['session_snapshot'],
+    });
+    await client.probeCapabilities();
+
+    const refused = await outcome(client.getSnapshot({ sections: ['nope'] }));
+    const error = refused as DesktopRpcError;
+    const base = `unknown snapshot section "nope"; the supported sections are ${DESKTOP_SNAPSHOT_SECTIONS.join(', ')}`;
+
+    expect(error.code).toBe('invalid_section');
+    expect(error.baseMessage).toBe(base);
+    expect(error.message).toBe(`${base} [invalid_section]`);
+    expect(error.message.match(/\[invalid_section\]/g)).toHaveLength(1);
+    expect(error.capabilities).toEqual({
+      state: 'ready',
+      methods: ['capabilities', 'get_snapshot'],
+      events: ['session_snapshot'],
+    });
+    expect(error.cause).toBeInstanceOf(DesktopRpcError);
+    expect((error.cause as DesktopRpcError).code).toBe('invalid_section');
+    expect((error.cause as DesktopRpcError).capabilities).toBeUndefined();
+    expect(typeof (error.cause as Error).stack).toBe('string');
   });
 
   it('flags a snapshot payload it cannot read instead of inventing sections', async () => {

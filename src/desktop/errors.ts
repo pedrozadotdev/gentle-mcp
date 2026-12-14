@@ -132,7 +132,8 @@ export interface DesktopRpcErrorOptions {
  * Raised for every Desktop RPC failure.
  *
  * The message carries the code so a log line is identifiable on its own; the
- * fields carry the same facts structurally.
+ * fields carry the same facts structurally. `baseMessage` keeps the message
+ * before the code suffix so wrapping the error never has to parse `message`.
  */
 export class DesktopRpcError extends Error {
   readonly code: DesktopRpcErrorCode;
@@ -141,6 +142,8 @@ export class DesktopRpcError extends Error {
   readonly remoteCode: string | undefined;
   readonly method: string | undefined;
   readonly capabilities: DesktopCapabilitySnapshot | undefined;
+  /** The caller-supplied message without the trailing ` [code]` suffix. */
+  readonly baseMessage: string;
 
   constructor(options: DesktopRpcErrorOptions) {
     // `cause` is the ES2022 native slot, so a wrapper keeps the original error
@@ -153,6 +156,7 @@ export class DesktopRpcError extends Error {
     this.remoteCode = options.remoteCode;
     this.method = options.method;
     this.capabilities = options.capabilities;
+    this.baseMessage = options.message;
   }
 }
 
