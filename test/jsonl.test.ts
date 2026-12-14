@@ -130,6 +130,27 @@ describe('JsonlReader malformed input', () => {
     });
   });
 
+  it('rejects a line that is not valid UTF-8 instead of decoding a corrupt frame', () => {
+    const reader = new JsonlReader();
+    const line = Buffer.concat([
+      Buffer.from('{"type":"event","name":"', 'utf8'),
+      Buffer.from([0xff, 0xfe]),
+      Buffer.from('"}\n', 'utf8'),
+    ]);
+
+    const events = reader.feed(line);
+
+    // A lossy decode would turn these bytes into U+FFFD and hand a frame the
+    // child never wrote to the correlator.
+    expect(kinds(events)).toEqual(['invalid']);
+    expect(events[0]).toEqual({
+      kind: 'invalid',
+      raw: '',
+      reason: expect.stringContaining('not valid UTF-8'),
+    });
+    expect(reader.quarantined).toBe(true);
+  });
+
   it('reports a record above the cap as oversize without waiting for its LF', () => {
     const reader = new JsonlReader({ maxRecordBytes: 16 });
 

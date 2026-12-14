@@ -51,6 +51,17 @@ export const MAX_LOGGED_RECORD_CHARS = 512;
 const LF = 0x0a;
 const CR = 0x0d;
 
+/**
+ * Strict UTF-8 decoder.
+ *
+ * `Buffer.toString('utf8')` replaces an invalid sequence with U+FFFD, which can
+ * turn a corrupt frame into valid-looking JSON — the transport would then report
+ * data the child never wrote. Fatal decoding makes a non-UTF-8 line what it is: a
+ * desync. Splitting on LF never splits a code point (no continuation byte is
+ * 0x0A), so decoding a complete line cannot fail on a valid stream.
+ */
+const UTF8 = new TextDecoder('utf-8', { fatal: true });
+
 /** One fact the reader reports for a chunk of stdout. */
 export type JsonlReaderEvent =
   | { readonly kind: 'record'; readonly value: Record<string, unknown> }
@@ -175,6 +186,14 @@ export class JsonlReader {
     return this.#fatal;
   }
 
+  /**
+   * True once {@link flush} ran. The stream is over: further chunks are dropped,
+   * so the transport can report that instead of losing them silently.
+   */
+  get finished(): boolean {
+    return this.#finished;
+  }
+
   /** Largest record this reader accepts, in bytes. */
   get maxRecordBytes(): number {
     return this.#maxRecordBytes;
@@ -272,7 +291,15 @@ export class JsonlReader {
       return null;
     }
 
-    const text = line.toString('utf8');
+    let text: string;
+    try {
+      text = UTF8.decode(line);
+    } catch {
+      // No raw text to log: the bytes are not text, and echoing them would leak
+      // whatever a corrupt frame was carrying.
+      return this.#invalid('', `the line is not valid UTF-8 (${line.length} bytes)`);
+    }
+
     if (text.trim() === '') {
       return null;
     }
