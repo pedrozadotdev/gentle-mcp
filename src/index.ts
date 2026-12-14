@@ -2,22 +2,38 @@
 /**
  * gentle-mcp entry point.
  *
- * Wave 0 skeleton: validates the environment configuration and starts an MCP
- * server over stdio with no tools registered yet. The tool surface lands in a
- * later wave, so the only thing this binary proves today is that the package,
- * the SDK, and the configuration contract fit together.
+ * Starts the MCP server over stdio with the full tool surface registered
+ * (issue #8). Three things happen before the transport connects:
  *
- * stdout belongs to the MCP protocol. Every diagnostic in this file goes to
- * stderr with `process.stderr.write`, never to `console.log`, and respects the
- * configured `GENTLE_MCP_LOG_LEVEL` through `isLevelEnabled`.
+ * 1. `--help` and `--version` answer on stdout and exit, because a CLI answer is
+ *    not a protocol stream and the client never sees this phase;
+ * 2. the environment is parsed, and a configuration error exits non-zero;
+ * 3. the startup health check runs, so a missing Gentle Shell binary is reported
+ *    once at startup instead of once per session.
+ *
+ * stdout belongs to the MCP protocol from the moment the transport connects.
+ * Every diagnostic in this file goes to stderr with `process.stderr.write`, never
+ * to `console.log`, and respects `GENTLE_MCP_LOG_LEVEL` through `isLevelEnabled`.
+ *
+ * The pure pieces — argument classification, help rendering — live in
+ * `src/cli.ts`, and the shutdown controller lives in `src/mcp/shutdown.ts`, so both
+ * are covered by tests instead of only by a manual run.
  */
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 
+import { classifyCliArgs, describeArgument, renderHelpText, SERVER_NAME } from './cli.js';
 import { ConfigError, isLevelEnabled, parseConfig } from './config.js';
 import type { GentleMcpConfig, LogLevel, MessageLevel } from './config.js';
+import { checkHealth } from './mcp/health.js';
+import type { HealthCheck } from './mcp/health.js';
+import { SessionRuntimeRegistry } from './mcp/runtime.js';
+import { createGentleMcpServer } from './mcp/server.js';
+import { createShutdownController, flushStderrAndExit, hookProtocolClose } from './mcp/shutdown.js';
+import { SessionManager } from './sessions/manager.js';
+import type { SessionManagerOptions } from './sessions/manager.js';
 
-const SERVER_NAME = 'gentle-mcp';
+/** The version reported to clients and by `--version`. */
 const SERVER_VERSION = '0.0.0';
 
 /**
@@ -35,6 +51,11 @@ function log(level: MessageLevel, message: string): void {
   process.stderr.write(`gentle-mcp: ${message}\n`);
 }
 
+/** One sentence describing one failure, safe to write to stderr. */
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : 'an unknown failure';
+}
+
 /** Validates the process environment, or reports the error on stderr. */
 function loadConfig(): GentleMcpConfig | null {
   try {
@@ -48,7 +69,47 @@ function loadConfig(): GentleMcpConfig | null {
   }
 }
 
+/** Answers a CLI flag without starting the server, or returns false to continue. */
+function handleCliFlag(argv: readonly string[]): boolean {
+  const intent = classifyCliArgs(argv);
+  if (intent.kind === 'help') {
+    process.stdout.write(renderHelpText(SERVER_VERSION));
+    return true;
+  }
+  if (intent.kind === 'version') {
+    process.stdout.write(`${SERVER_VERSION}\n`);
+    return true;
+  }
+  if (intent.kind === 'unknown') {
+    log('error', `unknown argument: ${describeArgument(intent.argument)}. Try --help.`);
+    process.exitCode = 2;
+    return true;
+  }
+  return false;
+}
+
+/** Which stream level one health check reports at. */
+function healthLevel(check: HealthCheck): MessageLevel {
+  return check.ok ? 'info' : 'error';
+}
+
+/** Runs the startup health check and reports every prerequisite it examined. */
+function runHealthCheck(config: GentleMcpConfig): boolean {
+  const report = checkHealth({
+    gentleShellBin: config.gentleShellBin,
+    workspaceRoots: config.workspaceRoots,
+  });
+  for (const check of report.checks) {
+    log(healthLevel(check), `health check ${check.name}: ${check.detail}`);
+  }
+  return report.ok;
+}
+
 async function main(): Promise<void> {
+  if (handleCliFlag(process.argv.slice(2))) {
+    return;
+  }
+
   const config = loadConfig();
   if (config === null) {
     process.exitCode = 1;
@@ -57,19 +118,78 @@ async function main(): Promise<void> {
 
   configuredLevel = config.logLevel;
 
-  const roots = config.workspaceRoots.length === 0 ? 'none' : config.workspaceRoots.join(', ');
-  log('info', `configuration: log level ${config.logLevel}, workspace roots ${roots}`);
-  log('info', `starting ${SERVER_NAME} ${SERVER_VERSION} (gentle-shell: ${config.gentleShellBin})`);
+  if (!runHealthCheck(config)) {
+    log('error', 'refusing to start: the startup health check failed');
+    process.exitCode = 1;
+    return;
+  }
 
-  const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION });
+  const managerOptions: SessionManagerOptions = {
+    executable: config.gentleShellBin,
+    workspaceRoots: config.workspaceRoots,
+    log,
+  };
+  let sessions: SessionManager;
+  try {
+    sessions = await SessionManager.open(managerOptions);
+  } catch (error) {
+    // The manager resolves every root and gate before it opens, so this is a
+    // startup refusal like any other: report it and exit, without a stack trace.
+    log('error', `refusing to start: could not open the session manager: ${messageOf(error)}`);
+    process.exitCode = 1;
+    return;
+  }
+
+  const runtimes = new SessionRuntimeRegistry({ sessions, log });
+  const server: McpServer = createGentleMcpServer({
+    runtimes,
+    log,
+    version: SERVER_VERSION,
+  });
   const transport = new StdioServerTransport();
-  await server.connect(transport);
 
-  log('info', 'connected over stdio; no tools are registered in this build');
+  const shutdown = createShutdownController({
+    log,
+    release: async () => {
+      await runtimes.dispose();
+      await server.close();
+    },
+    exit: (code) => {
+      flushStderrAndExit(code);
+    },
+  });
+
+  // Three independent ways to lose the client, all of them landing on the same
+  // memoized release. `on` rather than `once`: a listener registered with `once`
+  // is removed before it runs, so a second signal would reach Node's default
+  // handler and kill the process in the middle of the cleanup reaping children.
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+    process.on(signal, () => {
+      shutdown.trigger(signal);
+    });
+  }
+  // The documented way to notice a client that went away without signalling.
+  process.stdin.on('end', () => {
+    shutdown.trigger('stdin closed');
+  });
+  process.stdin.on('close', () => {
+    shutdown.trigger('stdin closed');
+  });
+
+  await server.connect(transport);
+  // The protocol's own close, which covers an in-process client. It is hooked after
+  // the connection because the SDK assigns `transport.onclose` while connecting.
+  hookProtocolClose(server.server, shutdown);
+  log('info', `${SERVER_NAME} connected over stdio with the full tool surface`);
 }
 
 await main().catch((error: unknown) => {
-  const message = error instanceof Error ? (error.stack ?? error.message) : String(error);
-  log('error', `fatal: ${message}`);
-  process.exitCode = 1;
+  // A startup failure is reported as a sentence, not as a stack: by this point the
+  // server may still hold listeners, so the process is ended here rather than left
+  // to a later exit code that a clean shutdown would overwrite with 0.
+  log('error', `fatal: ${messageOf(error)}`);
+  if (error instanceof Error && error.stack !== undefined) {
+    log('debug', error.stack);
+  }
+  flushStderrAndExit(1);
 });
