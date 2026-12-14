@@ -223,10 +223,35 @@ function positiveInteger(value: number | undefined, fallback: number, name: stri
   return resolved;
 }
 
+/** Longest id fragment a retained refusal reason repeats. */
+const MAX_DESCRIBED_ID_CHARS = 200;
+
+/**
+ * Renders an id quoted and bounded.
+ *
+ * Refusal reasons are retained in critical queue events, so a hostile id of
+ * protocol size must not be copied whole into one (JD-A-003).
+ */
+function boundedId(id: string): string {
+  const quoted = JSON.stringify(id);
+  return quoted.length > MAX_DESCRIBED_ID_CHARS
+    ? `${quoted.slice(0, MAX_DESCRIBED_ID_CHARS)}…`
+    : quoted;
+}
+
 /** Freezes the effective intake window: the first deadline to pass wins. */
 function deadlineMsOf(request: DialogRequest, configuredTimeoutMs: number): number {
   const advertised = request.advertisedTimeoutMs;
   return advertised === null ? configuredTimeoutMs : Math.min(configuredTimeoutMs, advertised);
+}
+
+/** A frozen copy of the answer, so a settled view cannot be rewritten by the caller. */
+function frozenAnswer(answer: DialogAnswer): DialogAnswer {
+  if (answer.kind === 'cancel') return Object.freeze({ kind: 'cancel' });
+  if (answer.kind === 'confirm') {
+    return Object.freeze({ kind: 'confirm', confirmed: answer.confirmed });
+  }
+  return Object.freeze({ kind: 'value', value: answer.value });
 }
 
 export class DialogRegistry {
@@ -279,11 +304,12 @@ export class DialogRegistry {
     return this.#sessionId;
   }
 
-  /** Dialogs still waiting for an answer; settled ones are not counted. */
+  /** Dialogs that can be answered right now; settled and overdue ones are not counted. */
   get pendingCount(): number {
+    const nowMs = this.#now().getTime();
     let count = 0;
     for (const entry of this.#entries.values()) {
-      if (entry.state === 'pending') count += 1;
+      if (entry.state === 'pending' && entry.deadlineAtMs > nowMs) count += 1;
     }
     return count;
   }
@@ -350,7 +376,7 @@ export class DialogRegistry {
         // the one the child is waiting on, so it keeps the id.
         const refusal: DialogRefusal = {
           code: 'duplicate_id',
-          reason: `a dialog with id ${JSON.stringify(request.id)} is already pending`,
+          reason: `a dialog with id ${boundedId(request.id)} is already pending`,
           dialogId: request.id,
           method: request.method,
           raw: request.raw,
@@ -513,7 +539,9 @@ export class DialogRegistry {
     const terminal: DialogState = answer.kind === 'cancel' ? 'cancelled' : 'answered';
     entry.state = terminal;
     entry.settledAt = now.toISOString();
-    entry.answer = answer;
+    // Store a frozen copy: a caller must not be able to rewrite a settled answer
+    // through the object it passed in or through a later view.
+    entry.answer = frozenAnswer(answer);
     entry.answerOutcome = null;
     this.#clearTimer(entry);
     // The id counts as settled from the moment the dialog is consumed, because no
@@ -525,19 +553,16 @@ export class DialogRegistry {
       await this.#write(frame);
     } catch (cause) {
       if (cause instanceof TransportError && cause.outcome === 'not-sent') {
-        // Provably unsent: the child is still blocked on this dialog, so
-        // restoring it is the only honest state (D5).
-        entry.state = 'pending';
-        entry.settledAt = null;
-        entry.answer = null;
-        entry.answerOutcome = null;
-        this.#arm(entry);
+        const restoredState = this.#restoreUnsent(entry);
         throw new DialogError({
           code: 'dialog_write_failed',
-          message: `the answer to dialog ${JSON.stringify(id)} was not sent: ${cause.message}`,
+          message:
+            restoredState === null
+              ? `the answer to dialog ${JSON.stringify(id)} was not sent, and the dialog was superseded or pruned while the answer was in flight: ${cause.message}`
+              : `the answer to dialog ${JSON.stringify(id)} was not sent: ${cause.message}`,
           sessionId: this.#sessionId,
           dialogId: id,
-          dialogState: 'pending',
+          ...(restoredState === null ? {} : { dialogState: restoredState }),
           outcome: 'not-sent',
           cause,
         });
@@ -597,6 +622,7 @@ export class DialogRegistry {
 
   /** Derived counts for the session snapshot; reads no dialog content. */
   snapshot(): DialogRegistrySnapshot {
+    const nowMs = this.#now().getTime();
     const counts: Record<DialogState, number> = {
       pending: 0,
       answered: 0,
@@ -605,7 +631,10 @@ export class DialogRegistry {
       closed: 0,
     };
     for (const entry of this.#entries.values()) {
-      counts[entry.state] += 1;
+      // An overdue entry is reported expired here without settling it: the
+      // snapshot is a read, and it must agree with pendingCount and listPending.
+      if (entry.state === 'pending' && entry.deadlineAtMs <= nowMs) counts.expired += 1;
+      else counts[entry.state] += 1;
     }
     return {
       sessionId: this.#sessionId,
@@ -639,17 +668,47 @@ export class DialogRegistry {
     }
   }
 
+  /**
+   * Restores a dialog whose answer was provably never sent (D5).
+   *
+   * Returns the state the caller must report, or `null` when this entry is no
+   * longer the table's entry for its id: a reuse or a prune during the awaited
+   * write replaced it, and touching the newer state would expire or close a
+   * question that was never involved (JD-A-001). A table closed during the write
+   * settles this entry as `closed` instead of returning it to pending.
+   */
+  #restoreUnsent(entry: DialogEntry): DialogState | null {
+    if (this.#entries.get(entry.request.id) !== entry) return null;
+    if (this.#closedAt !== null) {
+      entry.state = 'closed';
+      entry.settledAt = this.#closedAt;
+      this.#emit({ kind: 'closed', dialog: this.#view(entry) });
+      return 'closed';
+    }
+    entry.state = 'pending';
+    entry.settledAt = null;
+    entry.answer = null;
+    entry.answerOutcome = null;
+    // Re-arms only this entry; a deadline that passed during the write settles it
+    // expired here, and the error reports that state.
+    this.#arm(entry);
+    return entry.state;
+  }
+
   #arm(entry: DialogEntry): void {
     this.#clearTimer(entry);
     if (entry.state !== 'pending') return;
+    // Never arm an entry the table no longer holds: a timer that settled by id
+    // would expire a newer incarnation at this entry's deadline (JD-A-001).
+    if (this.#entries.get(entry.request.id) !== entry) return;
     const remainingMs = entry.deadlineAtMs - this.#now().getTime();
     if (remainingMs <= 0) {
-      this.#expire(entry.request.id);
+      this.#expireEntry(entry);
       return;
     }
     const timer = setTimeout(() => {
       entry.timer = null;
-      this.#expire(entry.request.id);
+      this.#expireEntry(entry);
     }, remainingMs);
     // A pending dialog must not decide how long the server process lives; the MCP
     // transport owns that, and `close()` clears every timer anyway.
@@ -663,14 +722,19 @@ export class DialogRegistry {
     entry.timer = null;
   }
 
-  /** Expires one entry if it is still pending; a settled entry is left alone. */
-  #expire(id: string): void {
-    const entry = this.#entries.get(id);
-    if (entry === undefined || entry.state !== 'pending') return;
+  /**
+   * Expires one entry if it is still the table's pending entry for its id.
+   *
+   * Identity is checked on purpose: a settled, pruned or replaced entry must not
+   * expire whatever request now holds that id.
+   */
+  #expireEntry(entry: DialogEntry): void {
+    if (entry.state !== 'pending') return;
+    if (this.#entries.get(entry.request.id) !== entry) return;
     entry.state = 'expired';
     entry.settledAt = this.#now().toISOString();
     this.#clearTimer(entry);
-    this.#retire(id);
+    this.#retire(entry.request.id);
     this.#emit({ kind: 'expired', dialog: this.#view(entry) });
   }
 
@@ -685,7 +749,7 @@ export class DialogRegistry {
     const nowMs = this.#now().getTime();
     for (const entry of this.#entries.values()) {
       if (entry.state === 'pending' && entry.deadlineAtMs <= nowMs) {
-        this.#expire(entry.request.id);
+        this.#expireEntry(entry);
       }
     }
   }

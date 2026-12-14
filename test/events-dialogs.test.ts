@@ -663,10 +663,12 @@ describe('dialog controller over a controlled transport', () => {
     let gate: Promise<void> | null = null;
     let open: (() => void) | null = null;
     const transport: DialogTransport = {
-      send: (frame) => {
+      send: async (frame) => {
         attempts.push(frame);
-        if (failure !== null) return Promise.reject(failure);
-        return gate ?? Promise.resolve();
+        // The gate is awaited first, so a test can make an in-flight write fail
+        // after the child has already reused the id or the deadline passed.
+        if (gate !== null) await gate;
+        if (failure !== null) throw failure;
       },
       subscribe: (handler) => {
         handlers.add(handler);
@@ -852,7 +854,7 @@ describe('dialog controller over a controlled transport', () => {
       second.dialogs.close();
     });
 
-    it('returns frozen views that cannot mutate the table', () => {
+    it('returns frozen views that cannot mutate the table', async () => {
       const { fake, dialogs } = freshFake('sess-list-immutable');
       fake.emit({
         type: 'extension_ui_request',
@@ -862,6 +864,7 @@ describe('dialog controller over a controlled transport', () => {
         options: ['a', 'b'],
         initialValue: 'a',
         multiSelect: false,
+        nested: { depth: { value: 1 } },
       });
 
       const view = dialogs.listPending()[0];
@@ -877,7 +880,111 @@ describe('dialog controller over a controlled transport', () => {
       expect(() => {
         (view as unknown as { state: string }).state = 'answered';
       }).toThrow(TypeError);
-      expect(dialogs.listPending()[0]?.options).toEqual(['a', 'b']);
+      // Nested values are frozen too, so a view cannot rewrite stored dialog data.
+      expect(() => {
+        const nested = view.raw['nested'] as { depth: { value: number } };
+        nested.depth.value = 9;
+      }).toThrow(TypeError);
+      expect(() => {
+        const nested = view.metadata['nested'] as { depth: { value: number } };
+        nested.depth.value = 9;
+      }).toThrow(TypeError);
+      expect(dialogs.get('frozen')?.raw['nested']).toEqual({ depth: { value: 1 } });
+
+      await dialogs.respond('frozen', { kind: 'value', value: 'a' });
+      const settled = dialogs.get('frozen');
+      expect(Object.isFrozen(settled?.answer)).toBe(true);
+      expect(() => {
+        (settled?.answer as { value: string }).value = 'b';
+      }).toThrow(TypeError);
+      expect(dialogs.get('frozen')?.answer).toEqual({ kind: 'value', value: 'a' });
+      expect(dialogs.listPending()).toEqual([]);
+      dialogs.close();
+    });
+
+    it('does not report an overdue dialog as pending in the snapshot', () => {
+      const { fake, dialogs, clock } = freshFake('sess-overdue-count', { dialogTimeoutMs: 60_000 });
+      emitRequest(fake, 'overdue');
+      clock.advance(120_000);
+
+      // The count and the snapshot are reads: they must agree with each other and
+      // with what an answer would observe, without settling anything early.
+      expect(dialogs.pendingCount).toBe(0);
+      expect(dialogs.snapshot()).toMatchObject({ pending: 0, expired: 1, tracked: 1 });
+      expect(dialogs.listPending()).toEqual([]);
+      dialogs.close();
+    });
+
+    it('bounds the id retained in a refusal reason', () => {
+      const { fake, dialogs } = freshFake('sess-long-id');
+      const longId = `dup-${'x'.repeat(5_000)}`;
+      emitRequest(fake, longId);
+      emitRequest(fake, longId);
+
+      const refusal = dialogs
+        .eventsSince(0)
+        .events.find((event) => event.kind === 'refused')?.refusal;
+      expect(refusal?.code).toBe('duplicate_id');
+      expect(refusal?.reason.length).toBeLessThanOrEqual(300);
+      dialogs.close();
+    });
+
+    it('never expires a new incarnation when a not-sent rollback lands after a reuse', async () => {
+      const fake = fakeTransport();
+      let nowMs = Date.parse('2026-01-01T00:00:00.000Z');
+      const dialogs = new SessionDialogs({
+        sessionId: 'sess-late-rollback',
+        transport: fake.transport,
+        now: () => new Date(nowMs),
+        dialogTimeoutMs: 10_000,
+      });
+
+      emitRequest(fake, 'late');
+      fake.hold();
+      const inFlight = dialogs.respond('late', { kind: 'cancel' });
+
+      // The child reuses the id while the cancel write is in flight, and the old
+      // deadline passes before that write is refused as provably unsent.
+      nowMs += 5_000;
+      emitRequest(fake, 'late');
+      nowMs += 6_000;
+      fake.failWith(new TransportError({ code: 'not_ready', message: 'the child is not ready' }));
+      fake.release();
+
+      await rejectsWith(inFlight, 'dialog_write_failed');
+
+      const fresh = dialogs.get('late');
+      expect(fresh?.state).toBe('pending');
+      expect(dialogs.listPending().map((dialog) => dialog.id)).toEqual(['late']);
+      if (fresh === null) throw new Error('expected the reused dialog to be pending');
+
+      fake.failWith(null);
+      await dialogs.respond('late', { kind: 'cancel' }, { incarnation: fresh.incarnation });
+      expect(fake.attempts).toHaveLength(2);
+      dialogs.close();
+    });
+
+    it('reports an expiry that happens during a slow write', async () => {
+      const fake = fakeTransport();
+      let nowMs = Date.parse('2026-01-01T00:00:00.000Z');
+      const dialogs = new SessionDialogs({
+        sessionId: 'sess-slow-write',
+        transport: fake.transport,
+        now: () => new Date(nowMs),
+        dialogTimeoutMs: 10_000,
+      });
+
+      emitRequest(fake, 'slow');
+      fake.hold();
+      const inFlight = dialogs.respond('slow', { kind: 'cancel' });
+      nowMs += 11_000;
+      fake.failWith(new TransportError({ code: 'not_ready', message: 'the child is not ready' }));
+      fake.release();
+
+      const error = await rejectsWith(inFlight, 'dialog_write_failed');
+      expect(error.dialogState).toBe('expired');
+      expect(dialogs.get('slow')?.state).toBe('expired');
+      expect(fake.attempts).toHaveLength(1);
       dialogs.close();
     });
   });

@@ -293,6 +293,40 @@ function metadataOf(
   return Object.freeze(metadata);
 }
 
+/**
+ * Deeply freezes a parsed value and everything reachable from it.
+ *
+ * Iterative on purpose: a hostile record may nest arbitrarily deep within the
+ * transport's line cap, and recursion would be a stack-overflow vector. The work
+ * is proportional to the record, which the transport already parsed.
+ */
+function deepFreeze<T>(value: T): T {
+  const stack: unknown[] = [value];
+  const seen = new WeakSet<object>();
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (typeof current !== 'object' || current === null) continue;
+    if (seen.has(current)) continue;
+    seen.add(current);
+    Object.freeze(current);
+    for (const nested of Object.values(current as Record<string, unknown>)) {
+      stack.push(nested);
+    }
+  }
+  return value;
+}
+
+/**
+ * A frozen private copy of the record.
+ *
+ * Cloning first is what makes the freeze non-invasive: the transport's parsed
+ * record and every other subscriber keep the object they were given, while the
+ * dialog keeps a copy that no caller can mutate through a view.
+ */
+function cloneAndFreeze<T>(value: T): T {
+  return deepFreeze(structuredClone(value));
+}
+
 function contextOf(record: Readonly<Record<string, unknown>>): DialogContext {
   const toolName = record['toolName'];
   const toolCallId = record['toolCallId'];
@@ -328,7 +362,7 @@ export function parseDialogRecord(
 ): DialogParseResult {
   if (!isUiRequestRecord(record)) return { kind: 'ignored' };
 
-  const raw = Object.freeze({ ...record });
+  const raw = cloneAndFreeze(record);
   const methodValue = record['method'];
   const method = typeof methodValue === 'string' ? methodValue : null;
 
@@ -390,7 +424,7 @@ export function parseDialogRecord(
     advertisedTimeoutMs: timeout.value,
     multiSelect: multiSelectOf(record),
     context: contextOf(record),
-    metadata: metadataOf(record, method),
+    metadata: metadataOf(raw, method),
     raw,
   } as const;
 
