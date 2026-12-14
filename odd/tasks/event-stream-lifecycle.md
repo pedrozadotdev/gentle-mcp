@@ -210,12 +210,21 @@ reproduce that edge with a seeded search.
 | P2-2 | P2       | The same leak happened one level down: `lossRanges` merged contiguous events and ORed their classification, and `#mergeNeighbours` merged contiguous ranges without comparing classification. A record touching a dialog range became critical.                                                                                        | A run and a merge require the same classification as well as contiguity, so dialog runs and ordinary runs never join. `droppedCritical` now counts exactly the dialog events dropped. |
 | P3   | P3       | `docs/architecture.md` §3 carried two contradictory `src/events/` rules: an older one allowing `transport` only and forbidding `rpc`, and the one this feature added allowing `rpc` types and the `desktop` error value.                                                                   | One authoritative bullet states the actual imports (`transport`, `rpc` types, `desktop` event and error contract with the `DesktopRpcError` value for `instanceof`), the prohibitions (`sessions`, `tools`, `index`, `config`), and why the `sessions` prohibition is load-bearing: `src/sessions/` imports `src/events/`, so the reverse edge would close a cycle. |
 
-Regression tests added (`test/event-stream.test.ts` 30, +2): a mixed eviction wave that takes an
+Regression tests added (`test/event-stream.test.ts` 32, +4): a mixed eviction wave that takes an
 ordinary record and a protected dialog reports one critical range and one ordinary range with
 `dropped: 2`, `droppedCritical: 1`; a retirement sharing a wave with an ordinary record keeps its
-critical classification while the record stays ordinary; the out-of-order dialog test now asserts
-that the dialog range stays separate from the record ranges it would otherwise have absorbed.
-Events-plane total: 111 tests; repository total: 498.
+critical classification while the record stays ordinary; two dialog runs separated by a dropped
+record never merge across it; a request, its retirement and a record in one wave become one
+critical range and one ordinary range. The out-of-order dialog test now asserts that the dialog
+range stays separate from the record ranges it would otherwise have absorbed.
+
+An independent read-only verifier confirmed the classification, the counters, the monotone forgotten
+boundary, the consolidated dependency rule and the `sessions → events` acyclicity with its own
+probes. It also found one narrow pre-existing edge: `EventRing.push` into a full ring evicted the
+oldest slot defensively, so a caller that skipped `reserve` could drop a protected dialog without
+that loss reaching the history. The ring now refuses an unreserved push with a typed error instead
+of evicting silently; the stream always reserves, so the guard is a boundary, not a behaviour
+change. Events-plane total: 113 tests; repository total: 500.
 
 ## Log
 
@@ -318,6 +327,14 @@ Events-plane total: 111 tests; repository total: 498.
   still claimed `src/events/` may import `transport` only.
 - L22 (evidence): `pnpm format:check`, `pnpm lint`, `pnpm typecheck`, `pnpm build` clean;
   `pnpm test` → 25 files, 498 tests.
+- L23 (third review, verification): the independent verifier returned `verified` on per-run
+  classification, absence of a batch flag, weight-aware merging, exact counters, protected-slot
+  criticality through the stream path, the forgotten boundary, the single dependency rule and the
+  acyclic `sessions → events` edge. It flagged the one unreserved-push path, now closed by a typed
+  refusal, and could not run Vitest in its isolated scratch tree (it checks it is not writing into
+  shared dependencies); the suite was run by the parent instead.
+- L24 (evidence): `pnpm format:check`, `pnpm lint`, `pnpm typecheck`, `pnpm build` clean;
+  `pnpm test` → 25 files, 500 tests.
 - L3 (orchestrator, decision): dialog answer transport stays out of scope (#6, parallel workstream).
   The stream observes dialog arrivals and exposes them as protected events plus a `dialog_pending`
   wait target, so acceptance criterion "wait for dialog arrival" is met without inventing a pending
