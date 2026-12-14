@@ -7,8 +7,13 @@ import {
   DesktopRpcError,
   type DesktopClientEvent,
   type DesktopRpcClientOptions,
+  type DesktopRpcTransport,
 } from '../src/desktop/index.js';
-import { ProcessTransport, type TransportOptions } from '../src/transport/index.js';
+import {
+  ProcessTransport,
+  type TransportEvent,
+  type TransportOptions,
+} from '../src/transport/index.js';
 
 const FIXTURE = new URL('./fixtures/fake-desktop-child.mjs', import.meta.url).pathname;
 
@@ -63,6 +68,24 @@ async function createHarness(overrides: Partial<DesktopRpcClientOptions> = {}): 
   return { transport, client, events, logs };
 }
 
+/** Counts methods sent through the client's Desktop RPC prompt surface. */
+function observeDesktopMethods(transport: ProcessTransport): string[] {
+  const methods: string[] = [];
+  const send = transport.send.bind(transport);
+  transport.send = async (frame) => {
+    const message = frame['message'];
+    const prefix = '/gentle:desktop ';
+    if (typeof message === 'string' && message.startsWith(prefix)) {
+      const request = JSON.parse(message.slice(prefix.length)) as { method?: unknown };
+      if (typeof request.method === 'string') {
+        methods.push(request.method);
+      }
+    }
+    await send(frame);
+  };
+  return methods;
+}
+
 /** Scripts the fake child (a plan, advertised capabilities, or an injected widget). */
 async function control(
   transport: ProcessTransport,
@@ -112,6 +135,60 @@ function responseLine(requestId: string | null, data: unknown, ok = true): strin
   );
 }
 
+function createWriteFailureTransport(
+  outcome: 'not-sent' | 'unknown' | undefined,
+): DesktopRpcTransport {
+  let subscriber: ((event: TransportEvent) => void) | undefined;
+  return {
+    async send(frame) {
+      const message = frame['message'];
+      if (typeof message !== 'string') {
+        throw new Error('expected a Desktop RPC prompt');
+      }
+      const request = JSON.parse(message.slice('/gentle:desktop '.length)) as {
+        requestId: string;
+        method: string;
+      };
+      if (request.method === 'capabilities') {
+        subscriber?.({
+          kind: 'record',
+          record: {
+            type: 'extension_ui_request',
+            id: 'ui-capabilities',
+            method: 'setWidget',
+            widgetKey: 'gentle-desktop-rpc',
+            widgetLines: [
+              JSON.stringify({
+                schema: DESKTOP_RPC_SCHEMA,
+                kind: 'response',
+                requestId: request.requestId,
+                ok: true,
+                data: {
+                  schema: DESKTOP_RPC_SCHEMA,
+                  command: 'gentle:desktop',
+                  widget: 'gentle-desktop-rpc',
+                  methods: ['capabilities', 'list_jobs'],
+                  events: [],
+                },
+              }),
+            ],
+          },
+        });
+        return;
+      }
+      throw Object.assign(new Error('stdin write failed'), {
+        ...(outcome === undefined ? {} : { outcome }),
+      });
+    },
+    subscribe(handler) {
+      subscriber = handler;
+      return () => {
+        subscriber = undefined;
+      };
+    },
+  };
+}
+
 afterEach(async () => {
   await Promise.all(createdClient.splice(0).map(async (client) => client.close()));
   await Promise.all(createdTransport.splice(0).map(async (transport) => transport.shutdown()));
@@ -135,7 +212,21 @@ describe('DesktopRpcClient capability discovery', () => {
     expect(client.capabilityState).toBe('unknown');
     expect(client.pendingRequests).toBe(0);
 
-    const capabilities = await client.probeCapabilities();
+    await control(transport, {
+      type: 'desktop_plan',
+      method: 'capabilities',
+      delayMs: 100,
+    });
+    const discovery = client.probeCapabilities();
+    await waitFor(
+      () => (client.capabilityState === 'discovering' ? true : undefined),
+      'first capability discovery to start',
+    );
+    const refusedDuringDiscovery = await outcome(client.call('get_snapshot'));
+    expect((refusedDuringDiscovery as DesktopRpcError).code).toBe('capabilities_unavailable');
+    expect(client.pendingRequests).toBe(1);
+
+    const capabilities = await discovery;
     expect(capabilities.methods).toContain('get_snapshot');
     expect(client.capabilityState).toBe('ready');
 
@@ -190,9 +281,11 @@ describe('DesktopRpcClient capability discovery', () => {
     expect(client.capabilityState).toBe('ready');
   });
 
-  it('refreshes the contract after the child refuses an advertised method', async () => {
-    const { transport, client } = await createHarness();
+  it('refreshes the contract after the child refuses an advertised method at the pending limit', async () => {
+    const { transport, client } = await createHarness({ maxPendingRequests: 1 });
+    const promptedMethods = observeDesktopMethods(transport);
     await client.probeCapabilities();
+    expect(promptedMethods.filter((method) => method === 'capabilities')).toHaveLength(1);
     expect(client.capabilities?.methods).toContain('set_config');
 
     // The child now advertises less and refuses the method it used to advertise.
@@ -214,10 +307,90 @@ describe('DesktopRpcClient capability discovery', () => {
       () => (client.capabilities?.methods.includes('set_config') === false ? true : undefined),
       'the refreshed capability contract',
     );
+    expect(promptedMethods.filter((method) => method === 'capabilities')).toHaveLength(2);
 
     const gatedAgain = await outcome(client.call('set_config'));
     expect((gatedAgain as DesktopRpcError).code).toBe('unsupported_method');
     expect(client.pendingRequests).toBe(0);
+  });
+
+  it('keeps the cached gate active while an automatic capability refresh is in flight', async () => {
+    const { transport, client } = await createHarness({ maxPendingRequests: 1 });
+    await control(transport, {
+      type: 'desktop_capabilities',
+      methods: ['capabilities', 'get_snapshot', 'list_jobs'],
+    });
+    const cachedCapabilities = await client.probeCapabilities();
+    await control(transport, {
+      type: 'desktop_capabilities',
+      methods: ['capabilities', 'get_snapshot', 'list_jobs', 'set_config'],
+    });
+    await control(transport, {
+      type: 'desktop_plan',
+      method: 'get_snapshot',
+      ok: false,
+      error: { code: 'unsupported_method', message: 'Unsupported Desktop RPC method' },
+    });
+    await control(transport, { type: 'desktop_plan', method: 'capabilities', delayMs: 200 });
+
+    const refusedByChild = await outcome(client.call('get_snapshot'));
+    expect((refusedByChild as DesktopRpcError).code).toBe('unsupported_method');
+    await waitFor(
+      () => (client.pendingRequests === 1 ? true : undefined),
+      'the automatic capability refresh to remain in flight',
+    );
+
+    // The refresh keeps ready and the cached contract installed, so the normal
+    // gate decides this call from that contract instead of allowing discovery.
+    expect(client.capabilityState).toBe('ready');
+    expect(client.capabilities).toBe(cachedCapabilities);
+    const gatedDuringRefresh = await outcome(client.call('set_config'));
+    expect((gatedDuringRefresh as DesktopRpcError).code).toBe('unsupported_method');
+    expect(client.pendingRequests).toBe(1);
+
+    await waitFor(
+      () => (client.capabilities?.methods.includes('set_config') ? true : undefined),
+      'the refreshed contract to advertise set_config',
+    );
+    expect(await client.call('set_config')).toMatchObject({ method: 'set_config' });
+  });
+
+  it('keeps the cached contract when automatic capability refresh fails at the pending limit', async () => {
+    const { transport, client, logs } = await createHarness({ maxPendingRequests: 1 });
+    const promptedMethods = observeDesktopMethods(transport);
+    const cachedCapabilities = await client.probeCapabilities();
+    expect(promptedMethods.filter((method) => method === 'capabilities')).toHaveLength(1);
+    await control(transport, {
+      type: 'desktop_capabilities',
+      methods: ['capabilities', 'get_snapshot'],
+    });
+    await control(transport, {
+      type: 'desktop_plan',
+      method: 'set_config',
+      ok: false,
+      error: { code: 'unsupported_method', message: 'Unsupported Desktop RPC method' },
+    });
+    await control(transport, {
+      type: 'desktop_plan',
+      method: 'capabilities',
+      ok: false,
+      error: { code: 'internal_error', message: 'refresh failed' },
+    });
+
+    const refused = await outcome(client.call('set_config'));
+    expect((refused as DesktopRpcError).code).toBe('unsupported_method');
+    await waitFor(
+      () =>
+        logs.some((line) => line.includes('capability refresh after unsupported_method failed'))
+          ? true
+          : undefined,
+      'the failed automatic capability refresh',
+    );
+    expect(promptedMethods.filter((method) => method === 'capabilities')).toHaveLength(2);
+
+    expect(client.capabilityState).toBe('ready');
+    expect(client.capabilities).toBe(cachedCapabilities);
+    expect(await client.call('list_jobs')).toMatchObject({ method: 'list_jobs' });
   });
 });
 
@@ -299,6 +472,27 @@ describe('DesktopRpcClient correlation', () => {
     expect((rejected as DesktopRpcError).code).toBe('prompt_rejected');
     expect((rejected as DesktopRpcError).outcome).toBe('not-sent');
     expect(client.pendingRequests).toBe(0);
+  });
+
+  it('preserves the transport outcome when a prompt write rejects', async () => {
+    for (const [transportOutcome, expectedOutcome] of [
+      ['unknown', 'unknown'],
+      ['not-sent', 'not-sent'],
+      [undefined, 'unknown'],
+    ] as const) {
+      const client = new DesktopRpcClient({
+        transport: createWriteFailureTransport(transportOutcome),
+        log: () => undefined,
+      });
+      try {
+        await client.probeCapabilities();
+        const rejected = await outcome(client.call('list_jobs'));
+        expect((rejected as DesktopRpcError).code).toBe('prompt_rejected');
+        expect((rejected as DesktopRpcError).outcome).toBe(expectedOutcome);
+      } finally {
+        await client.close();
+      }
+    }
   });
 });
 
@@ -555,6 +749,35 @@ describe('DesktopRpcClient event stream', () => {
       () => events.find((event) => event.kind === 'event' && event.event.seq === 9),
       'the event after resync',
     );
+    expect(client.desynced).toBe(false);
+  });
+
+  it('resets the sequence baseline after a successful session switch', async () => {
+    const { transport, client, events } = await createHarness();
+    await control(transport, {
+      type: 'desktop_capabilities',
+      methods: ['capabilities', 'get_snapshot', 'switch_session'],
+      events: ['session_snapshot'],
+    });
+    await client.probeCapabilities();
+
+    await control(transport, { type: 'desktop_event', seq: 100, event: 'session_snapshot' });
+    await waitFor(
+      () => events.find((event) => event.kind === 'event' && event.event.seq === 100),
+      'the old session event',
+    );
+
+    await client.call('switch_session');
+    expect(client.sequence.lastSeq).toBeNull();
+    expect(client.desynced).toBe(false);
+
+    await control(transport, { type: 'desktop_event', seq: 1, event: 'session_snapshot' });
+    const nextSessionEvent = await waitFor(
+      () => events.find((event) => event.kind === 'event' && event.event.seq === 1),
+      'the new session event',
+    );
+    expect(nextSessionEvent).toMatchObject({ kind: 'event', event: { seq: 1 } });
+    expect(client.sequence.lastSeq).toBe(1);
     expect(client.desynced).toBe(false);
   });
 

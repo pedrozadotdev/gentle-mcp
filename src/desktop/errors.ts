@@ -67,7 +67,7 @@ export const DESKTOP_RPC_ERROR_OUTCOMES: Readonly<
   malformed_payload: 'unknown',
   request_timeout: 'unknown',
   cancelled: 'unknown',
-  prompt_rejected: 'not-sent',
+  prompt_rejected: 'unknown',
   capability_probe_failed: 'unknown',
   transport_failure: 'unknown',
 };

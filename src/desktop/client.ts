@@ -143,12 +143,12 @@ function requirePositiveInteger(value: number, name: string): number {
   return value;
 }
 
-/** The transport's verdict on a write, so a refusal is never reported as unknown. */
-function outcomeOf(error: unknown): DesktopRpcErrorOutcome | undefined {
+/** Keep a transport's known refusal; an unproven write outcome is unknown. */
+function outcomeOf(error: unknown): DesktopRpcErrorOutcome {
   if (error instanceof Error && (error as { outcome?: unknown }).outcome === 'not-sent') {
     return 'not-sent';
   }
-  return undefined;
+  return 'unknown';
 }
 
 /**
@@ -388,7 +388,13 @@ export class DesktopRpcClient {
   // --- capability discovery -------------------------------------------------
 
   async #runProbe(options: DesktopCallOptions): Promise<DesktopCapabilities> {
-    this.#setCapabilityState('discovering', null);
+    const cachedCapabilities = this.#capabilities;
+    // A background refresh keeps the known contract ready so the normal method
+    // gate continues to check that contract. Only first discovery has no
+    // contract to gate against and enters `discovering`.
+    if (cachedCapabilities === null) {
+      this.#setCapabilityState('discovering', null);
+    }
     try {
       const data = await this.call('capabilities', {}, options);
       const capabilities = parseCapabilities(data);
@@ -413,7 +419,10 @@ export class DesktopRpcClient {
               requestId: failure.requestId,
               cause: failure,
             });
-      this.#setCapabilityState('failed', null);
+      this.#setCapabilityState(
+        cachedCapabilities === null ? 'failed' : 'ready',
+        cachedCapabilities,
+      );
       throw probeError;
     }
   }
@@ -633,6 +642,7 @@ export class DesktopRpcClient {
           message: `the child rejected the desktop prompt for ${entry.method} (${entry.requestId})`,
           requestId: entry.requestId,
           method: entry.method,
+          outcome: 'not-sent',
           cause: record['error'],
         }),
       );
@@ -682,6 +692,9 @@ export class DesktopRpcClient {
     }
 
     if (envelope.ok) {
+      if (entry.method === 'switch_session') {
+        this.#sequence.reset();
+      }
       this.#settle(entry, null, envelope.data);
       return;
     }
@@ -691,10 +704,10 @@ export class DesktopRpcClient {
       entry.method,
       envelope.error ?? { code: 'remote_error', message: 'failed response without an error' },
     );
+    this.#settle(entry, error);
     if (error.code === 'unsupported_method') {
       void this.#refreshCapabilities();
     }
-    this.#settle(entry, error);
   }
 
   #describeUnknown(requestId: string | null): void {
