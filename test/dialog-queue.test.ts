@@ -139,6 +139,23 @@ describe('DialogEventQueue', () => {
     expect(Date.now() - startedAt).toBeGreaterThanOrEqual(15);
   });
 
+  it('settles immediately when the wait signal is already aborted', async () => {
+    const events = queue();
+    const controller = new AbortController();
+    controller.abort();
+
+    let guard: ReturnType<typeof setTimeout> | undefined;
+    const result = await Promise.race([
+      events.wait({ timeoutMs: 50, signal: controller.signal }),
+      new Promise<null>((resolve) => {
+        guard = setTimeout(() => resolve(null), 100);
+      }),
+    ]);
+    if (guard !== undefined) clearTimeout(guard);
+
+    expect(result?.kind).toBe('aborted');
+  });
+
   it('aborts one wait without mutating the queue', async () => {
     const events = queue();
     const controller = new AbortController();

@@ -287,6 +287,8 @@ export class DialogEventQueue {
       }, timeoutMs);
       waiter.timer.unref();
 
+      this.#waiters.add(waiter);
+
       if (input.signal !== undefined) {
         const signal = input.signal;
         const onAbort = (): void => {
@@ -306,8 +308,6 @@ export class DialogEventQueue {
           return;
         }
       }
-
-      this.#waiters.add(waiter);
     });
   }
 
