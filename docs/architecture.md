@@ -1,13 +1,18 @@
 # gentle-mcp architecture
 
-> **Status: Wave 2 — transport, sessions, and the Pi RPC command plane implemented.**
+> **Status: Wave 2 — transport, sessions, the Pi RPC command plane, and the Desktop RPC client
+> implemented.**
 > `src/transport/` is implemented as a library module by issue #2: the managed child-process
 > transport that owns spawning, JSONL framing, request correlation, event routing, and shutdown.
 > `src/sessions/` is implemented as a library module by issue #3: the registry that mints session
 > ids, enforces the workspace allow-list, gates every spawn on the version probe, and owns
 > per-session lifecycle. `src/rpc/` is implemented as a library module by issue #4: the Pi RPC
 > command client that submits `prompt`, `steer`, and `abort`, reads `get_state`, and reports
-> acceptance rather than completion. Every other runtime component described here is still planned.
+> acceptance rather than completion. `src/desktop/` is implemented as a library module by issue #5:
+> the Gentle Shell Desktop RPC client that discovers a session's advertised methods and events,
+> correlates the domain reply by the inner `requestId` on `setWidget` records, keeps a bounded
+> pending table with deadlines and cancellation, and tracks the `session_snapshot` sequence. Every
+> other runtime component described here is still planned.
 > Issue #1 delivered the design, the supported Gentle Shell contract, and the package skeleton (a
 > bare stdio MCP server plus configuration and compatibility parsing).
 >
@@ -20,8 +25,9 @@
 > - `shipped (Wave 1, #3)` — present in this repository under `src/sessions/`; the binary does not
 >   wire it up yet, and the MCP surface that drives it is #8.
 > - `shipped (Wave 2, #4)` — present in this repository under `src/rpc/` as the Pi RPC command
->   client; the Desktop RPC half and its capability discovery are still #5, and the binary does not
->   wire it up yet.
+>   client; the binary does not wire it up yet.
+> - `shipped (Wave 2, #5)` — present in this repository under `src/desktop/` as the Desktop RPC
+>   client with mandatory capability discovery; the binary does not wire it up yet.
 > - `planned (#N)` — not implemented; the named roadmap issue delivers it.
 >
 > Related documents: [`./protocols.md`](./protocols.md) owns wire-level detail (frames,
@@ -90,9 +96,9 @@ until the release issue #13.
 
 The module layout mirrors the roadmap waves. Wave 0 delivered exactly three source modules —
 `src/index.ts`, `src/config.ts`, `src/compat.ts` — plus the package and tooling configuration;
-Wave 1 (#2) adds `src/transport/` and (#3) `src/sessions/` as library modules, and Wave 2 (#4) adds
-the Pi RPC half of `src/rpc/`. The remaining directory rows below are **planned and do not exist
-yet**; nothing may import them until the named issue lands.
+Wave 1 (#2) adds `src/transport/` and (#3) `src/sessions/` as library modules, and Wave 2 adds
+`src/rpc/` (#4) and `src/desktop/` (#5) as library modules. The remaining directory rows below are
+**planned and do not exist yet**; nothing may import them until the named issue lands.
 
 | Module           | Single responsibility                                                                                                                                                                                                                                                                                                                   | MUST NOT                                                                                                                                                                  | Delivered by                                                        |
 | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
