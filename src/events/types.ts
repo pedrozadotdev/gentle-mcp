@@ -216,10 +216,37 @@ export interface SessionEventPage {
   readonly cursor: number;
   readonly firstSeq: number | null;
   readonly lastSeq: number;
-  /** True when any event after the requested cursor has been dropped (S4). */
+  /**
+   * True when this page cannot be a complete picture of what happened after the
+   * requested cursor (S4):
+   *
+   * - a loss range inside that window is listed in {@link SessionEventPage.lost};
+   * - retained history begins after a gap (`firstSeq > after + 1`);
+   * - loss metadata older than the cursor was forgotten, so even a listed range is
+   *   not the whole of what was dropped (`lostComplete` is `false`).
+   *
+   * `false` therefore means every sequence number after the cursor is either in
+   * {@link SessionEventPage.events} or described by a listed loss range — the only
+   * case in which the page may be read as a complete replay.
+   */
   readonly truncated: boolean;
-  /** The lost ranges the caller's cursor depended on. */
+  /** The lost ranges the caller's cursor depended on, newest last. */
   readonly lost: readonly LossRange[];
+  /**
+   * Whether {@link SessionEventPage.lost} lists every loss range at or after the
+   * requested cursor.
+   *
+   * `true` means the page's loss list is exact for that cursor: summing `lost`
+   * accounts for everything dropped after it. `false` means the stream's bounded
+   * loss history evicted older ranges (`MAX_LOSS_RANGES`), so a cursor before the
+   * forgotten boundary can only be told "something here is gone, and no longer
+   * describable": `lost` then starts strictly after the cursor, the ranges below
+   * that boundary are unknowable, and only the cumulative
+   * {@link SessionEventStatus.dropped} still counts them exactly. A caller must not
+   * treat such a page as a complete replay, and must not infer the size of the gap
+   * from `lost` (S4, `docs/architecture.md` §6.1).
+   */
+  readonly lostComplete: boolean;
   readonly status: SessionEventStatus;
 }
 
@@ -239,7 +266,34 @@ export interface SessionEventStatus {
    * among them, or a protected slot had to be given up (S6, D3).
    */
   readonly droppedCritical: number;
+  /**
+   * The loss ranges this stream still remembers, oldest first, bounded by
+   * `MAX_LOSS_RANGES` so a long overflow cannot grow memory without bound (S7).
+   */
   readonly losses: readonly LossRange[];
+  /**
+   * Whether {@link SessionEventStatus.losses} holds every range this stream ever
+   * recorded.
+   *
+   * `true` until the bounded loss history has to evict: `losses` is then the whole
+   * history and `dropped` equals the sum of its `count`s. `false` means older ranges
+   * were forgotten to keep the bound — the remembered list is a suffix and the
+   * forgotten ranges are not reconstructible from it. Only `dropped` and
+   * `droppedCritical` stay exact and cumulative in that state, so a caller that needs
+   * the size of the gap reads those counters and never assumes a complete list
+   * (S4, `docs/architecture.md` §6.1).
+   */
+  readonly lossesComplete: boolean;
+  /**
+   * The `from` of the oldest loss range still remembered, or `null` when nothing was
+   * ever dropped.
+   *
+   * It is the boundary the status can still describe: ranges before it — if any were
+   * forgotten, which {@link SessionEventStatus.lossesComplete} reports — are counted
+   * in `dropped` only. Comparing it with a cursor is how a caller decides whether its
+   * own loss list can be complete.
+   */
+  readonly lossesFrom: number | null;
   readonly pendingDialogs: readonly PendingDialog[];
   readonly waiters: number;
   readonly task: TaskRunObservation;
@@ -297,6 +351,18 @@ export interface WaitResult {
   readonly status: SessionEventStatus;
   /** Non-empty only for `cursor_lost`: what the waiter could not observe. */
   readonly lost: readonly LossRange[];
+  /**
+   * Whether {@link WaitResult.lost} lists every loss range at or after the cursor
+   * this wait was given.
+   *
+   * A wait reports the caller's own cursor, never a match's sequence number, so the
+   * same rule as a page applies: `false` means the loss metadata before this cursor
+   * was forgotten, and `lost` is only the suffix the stream still remembers. In that
+   * state a `cursor_lost` outcome names a gap it cannot size, so the caller may
+   * resume, re-read, or start over, but must not conclude that `lost` is all it
+   * missed (S4, S7).
+   */
+  readonly lostComplete: boolean;
   readonly elapsedMs: number;
 }
 

@@ -45,7 +45,6 @@ import { lostWithin, matchesTarget } from './wait.js';
 
 /** How many loss ranges one status keeps; older ranges are merged into the newest. */
 const MAX_LOSS_RANGES = 32;
-
 /** A logger that does nothing: the module is silent unless a caller opts in. */
 const SILENT_LOG: EventsLog = () => {
   // Intentionally empty: without a sink there is nothing to write to, and
@@ -102,6 +101,15 @@ export class SessionEventStream {
   #lastSeq = 0;
   #dropped = 0;
   #droppedCritical = 0;
+  /**
+   * The highest sequence number whose loss range the bounded loss history forgot.
+   *
+   * `0` until a range is shifted out, and monotone afterwards, so it names the
+   * boundary between what this stream can still describe and what it only counts
+   * (`docs/architecture.md` §6.1). A cursor at or after it can be served a complete
+   * loss list; a cursor before it cannot, and must never be told otherwise (S4).
+   */
+  #forgottenThrough = 0;
   #nextWaiterId = 1;
   #closed = false;
   #closeReason: string | null = null;
@@ -197,14 +205,22 @@ export class SessionEventStream {
    * what names the run a `prompt_accepted` starts. It is not the sequence number the
    * `task` event itself receives: that one is assigned at publish time, and the
    * returned observation carries it, so a caller can compare the result with
-   * {@link SessionEventStream.status} and cite the event it can read back.
+   * {@link SessionEventStream.status} and cite the event it can read back. A caller
+   * with no sequence to cite falls back to the newest sequence this stream assigned,
+   * so a run id never depends on process-global state and two streams cannot
+   * influence each other's identity.
    *
    * Returns `null` when the evidence changed nothing. Evidence that arrives after
    * {@link SessionEventStream.close} is stored and returned but never published: the
    * observation stays current, while no history may grow past the session's end.
    */
   trackTask(evidence: TaskEvidence, seq: number | null = null): TaskRunObservation | null {
-    const next = applyTaskEvidence(this.#task, { evidence, at: this.#iso(), seq });
+    const observed = seq ?? this.#lastSeq;
+    const next = applyTaskEvidence(this.#task, {
+      evidence,
+      at: this.#iso(),
+      seq: observed,
+    });
     if (next === null) {
       return null;
     }
@@ -228,6 +244,11 @@ export class SessionEventStream {
    * marked `truncated` and carries the lost ranges the caller skipped (S4), even
    * when a protected older event remains at the head of the ring. It never
    * silently starts from retained history as if the caller had asked for that.
+   *
+   * A cursor older than the bounded loss history is the one case the stream cannot
+   * describe: `lost` then lists only the ranges it still remembers and
+   * `lostComplete` is `false`, so the page says what it no longer knows instead of
+   * presenting a partial loss list as the whole of what was dropped.
    */
   read(query: SessionEventQuery = {}): SessionEventPage {
     const after = query.after ?? 0;
@@ -259,8 +280,11 @@ export class SessionEventStream {
       firstSeq,
       lastSeq: this.#lastSeq,
       truncated:
-        lost.length > 0 || (firstSeq === null ? this.#lastSeq > after : firstSeq > after + 1),
+        lost.length > 0 ||
+        (firstSeq === null ? this.#lastSeq > after : firstSeq > after + 1) ||
+        this.#forgottenThrough > after,
       lost,
+      lostComplete: this.#forgottenThrough <= after,
       status: this.status(),
     };
   }
@@ -278,6 +302,8 @@ export class SessionEventStream {
       dropped: this.#dropped,
       droppedCritical: this.#droppedCritical,
       losses: [...this.#losses],
+      lossesComplete: this.#forgottenThrough === 0,
+      lossesFrom: this.#losses.at(0)?.from ?? null,
       pendingDialogs: this.#pendingDialogs(),
       waiters: this.#waiters.size,
       task: this.#task,
@@ -516,7 +542,12 @@ export class SessionEventStream {
     }
     this.#losses.push(range);
     if (this.#losses.length > MAX_LOSS_RANGES) {
-      this.#losses.shift();
+      // Memory stays bounded; the range that leaves is remembered only as its
+      // boundary, so no later cursor can be told the list is complete for it.
+      const forgotten = this.#losses.shift();
+      if (forgotten !== undefined) {
+        this.#forgottenThrough = forgotten.to;
+      }
     }
   }
 
@@ -621,7 +652,9 @@ export class SessionEventStream {
    *
    * The cursor is the caller's own `since`: a wait observes, it never advances a read
    * cursor, so resuming `read({ after: result.cursor })` still returns the events the
-   * wait did not match. A match keeps its own `seq` inside `events`.
+   * wait did not match. A match keeps its own `seq` inside `events`. `lostComplete`
+   * says whether `lost` lists every range after that cursor, so a `cursor_lost` for a
+   * cursor older than the bounded loss history is never mistaken for the whole gap.
    */
   #result(resolution: WaitResolution): WaitResult {
     return {
@@ -631,6 +664,7 @@ export class SessionEventStream {
       cursor: resolution.since,
       status: this.status(),
       lost: resolution.lost,
+      lostComplete: this.#forgottenThrough <= resolution.since,
       elapsedMs: this.#now() - resolution.startedAt,
     };
   }

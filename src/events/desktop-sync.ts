@@ -293,8 +293,21 @@ export class DesktopSequenceSync {
         this.#requestResync();
         return;
       case 'desync_settled':
-        // The client only emits this after a snapshot re-baselined its tracker, so
-        // the next desynchronisation gets a whole attempt budget again.
+        // The client emits this from its own `resync()`, before that request
+        // settles — including for a snapshot that carried no `seq`, because
+        // `applySnapshot(null)` clears `desynced` without proving a position
+        // (`src/desktop/sequence.ts`). A settlement that answers an attempt this
+        // bridge started therefore proves no baseline, so it must not give the
+        // budget back: the attempt's own outcome is what says whether one was
+        // proven. A settlement that answers no attempt of ours is an external
+        // re-baseline, and that one does restore the whole budget.
+        if (this.#running) {
+          this.#log(
+            'debug',
+            `desktop sequence settlement at ${describeBaseline(event.state.lastSeq)} answers the attempt in flight; that attempt's outcome decides the budget`,
+          );
+          return;
+        }
         this.#attempts = 0;
         this.#log(
           'debug',
@@ -333,9 +346,9 @@ export class DesktopSequenceSync {
    * `#running` is the single-flight latch: a gap that arrives while a request is
    * outstanding never starts a second one, and it is not dropped either — it
    * schedules exactly one more attempt after the current one settles. The attempt
-   * bound is a consecutive-failure bound: a success or the client's own
-   * `desync_settled` clears it, so a session that recovers is never left unable
-   * to recover again.
+   * bound is a consecutive-failure bound: a proven baseline, or a `desync_settled`
+   * that answers no attempt of this bridge's own, clears it, so a session that
+   * recovers is never left unable to recover again.
    */
   #requestResync(): void {
     // A closed stream cannot record the outcome of a snapshot, so requesting one

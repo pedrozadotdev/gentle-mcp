@@ -153,6 +153,62 @@ function kinds(stream: SessionEventStream): readonly string[] {
   return retained(stream).map((event) => event.kind);
 }
 
+/** Every `desktop_resync` outcome the stream recorded, in publish order. */
+function resyncOutcomes(stream: SessionEventStream): readonly string[] {
+  return retained(stream).flatMap((event) =>
+    event.kind === 'desktop_resync' ? [event.outcome] : [],
+  );
+}
+
+/**
+ * Runs one attempt that rejects with `rejection` and returns the
+ * `desktop_resync` event the bridge published for it.
+ */
+async function rejectedAttempt(rejection: unknown): Promise<SessionEvent> {
+  const { stream, source, detach } = createHarness();
+  source.emit(gap(2, 5));
+  source.fail(0, rejection);
+  await flush();
+  const published = retained(stream).find((event) => event.kind === 'desktop_resync');
+  detach();
+  if (published === undefined) {
+    throw new Error('the bridge published no desktop_resync for a rejected attempt');
+  }
+  return published;
+}
+
+/**
+ * Settles one outstanding request only after the bridge was stopped.
+ *
+ * `stop` ends the bridge or its stream while the request is still open, and
+ * `settle` delivers the answer afterwards. The `flush()` turn is what makes an
+ * escaped rejection observable: an unhandled one fails the test run.
+ */
+async function answerAfterStop(
+  stop: (harness: Harness) => void,
+  settle: (source: FakeDesktopSyncSource) => void,
+): Promise<Harness> {
+  const harness = createHarness();
+  harness.source.emit(gap(5, 9));
+  expect(harness.source.callCount).toBe(1);
+  stop(harness);
+  settle(harness.source);
+  await flush();
+  return harness;
+}
+
+/** Asserts a late answer published nothing beyond the gap it answered. */
+function expectSilent(harness: Harness): void {
+  expect(kinds(harness.stream)).toEqual(['desktop_sequence_gap']);
+  expect(harness.stream.lastSeq).toBe(1);
+  expect(harness.source.callCount).toBe(1);
+  const page = harness.stream.read({ after: 0 });
+  expect(page.events).toHaveLength(1);
+  expect(page.truncated).toBe(false);
+  expect(page.lost).toEqual([]);
+  expect(page.status).toMatchObject({ retained: 1, lastSeq: 1, dropped: 0 });
+}
+
 describe('DesktopSequenceSync observations', () => {
   it('maps a client event to one desktop_event, keeping known and its payload', () => {
     const { stream, source, detach } = createHarness();
@@ -508,5 +564,332 @@ describe('DesktopSequenceSync observations', () => {
     // constructed and no child is spawned.
     const asSource = (client: DesktopRpcClient): DesktopSyncSource => client;
     expect(typeof asSource).toBe('function');
+  });
+});
+
+describe('DesktopSequenceSync recovery properties', () => {
+  it('starts exactly one resync for ten gaps delivered while one request is outstanding', async () => {
+    const { stream, source, detach } = createHarness();
+
+    for (let index = 0; index < 10; index += 1) {
+      source.emit(gap(2 + index, 4 + index));
+    }
+
+    // Each gap is still its own observation, in the client's order (S3).
+    expect(kinds(stream)).toEqual(Array.from({ length: 10 }, () => 'desktop_sequence_gap'));
+    expect(source.callCount).toBe(1);
+    expect(source.peakInFlight).toBe(1);
+
+    // The nine gaps seen in flight are one coalesced follow-up, not nine.
+    source.succeed(0, 20);
+    await flush();
+    expect(source.peakInFlight).toBe(1);
+    expect(source.callCount).toBe(2);
+
+    source.succeed(1, 20);
+    await flush();
+    expect(source.callCount).toBe(2);
+    expect(source.peakInFlight).toBe(1);
+    expect(resyncOutcomes(stream)).toEqual(['applied', 'applied']);
+    detach();
+  });
+
+  it('coalesces every gap during a request into one follow-up and starts none without a gap', async () => {
+    const { stream, source, detach } = createHarness();
+
+    source.emit(gap(2, 4));
+    for (let index = 0; index < 5; index += 1) {
+      source.emit(gap(4 + index, 6 + index));
+    }
+    expect(source.callCount).toBe(1);
+    expect(kinds(stream).filter((kind) => kind === 'desktop_sequence_gap')).toHaveLength(6);
+
+    // Six observed gaps settle as exactly one follow-up, never one per gap.
+    source.fail(
+      0,
+      new DesktopRpcError({ code: 'request_timeout', message: 'no desktop reply within 1000ms' }),
+    );
+    await flush();
+    expect(source.callCount).toBe(2);
+    expect(source.peakInFlight).toBe(1);
+
+    // No gap arrived while the follow-up was open, so nothing claims a third attempt.
+    source.succeed(1, 12);
+    await flush();
+    expect(source.callCount).toBe(2);
+    expect(source.peakInFlight).toBe(1);
+
+    // A single later gap gets exactly one attempt of its own, never two.
+    source.emit(gap(12, 14));
+    expect(source.callCount).toBe(3);
+    await flush();
+    expect(source.callCount).toBe(3);
+    source.succeed(2, 14);
+    await flush();
+    detach();
+
+    expect(resyncOutcomes(stream)).toEqual(['failed', 'applied', 'applied']);
+    const resyncs = retained(stream).filter((event) => event.kind === 'desktop_resync');
+    expect(resyncs[1]).toMatchObject({ outcome: 'applied', snapshotSeq: 12, error: null });
+    expect(resyncs[2]).toMatchObject({ outcome: 'applied', snapshotSeq: 14, error: null });
+  });
+
+  it('publishes an applied baseline, gives the budget back, and recovers again afterwards', async () => {
+    // A budget of one: only a proven baseline can authorise a second request.
+    const { stream, source, detach } = createHarness({ maxResyncAttempts: 1 });
+
+    source.emit(gap(2, 5));
+    source.succeed(0, 42);
+    await flush();
+
+    // The snapshot's own `seq` is a baseline, so this later gap recovers again (S14).
+    source.emit(gap(43, 45));
+    expect(source.callCount).toBe(2);
+    source.succeed(1, 45);
+    await flush();
+    detach();
+
+    expect(kinds(stream)).toEqual([
+      'desktop_sequence_gap',
+      'desktop_resync',
+      'desktop_sequence_gap',
+      'desktop_resync',
+    ]);
+    // The stream keeps its own dense ordering whatever the snapshot reported (S3).
+    expect(retained(stream).map((event) => event.seq)).toEqual([1, 2, 3, 4]);
+    const resyncs = retained(stream).filter((event) => event.kind === 'desktop_resync');
+    expect(resyncs[0]).toMatchObject({
+      outcome: 'applied',
+      requested: true,
+      snapshotSeq: 42,
+      error: null,
+    });
+    expect(resyncs[1]).toMatchObject({
+      outcome: 'applied',
+      requested: true,
+      snapshotSeq: 45,
+      error: null,
+    });
+  });
+
+  it('never treats a snapshot without a seq as recovery, even when the client settles it', async () => {
+    const { stream, source, detach } = createHarness();
+
+    // The real client emits `desync_settled` from `resync()` before that request
+    // resolves, and `applySnapshot(null)` clears `desynced` for a snapshot that
+    // names no position (`src/desktop/sequence.ts`). A settlement answering the
+    // bridge's own attempt therefore proves no baseline, so it must not give the
+    // attempt budget back.
+    for (let attempt = 0; attempt < DEFAULT_MAX_RESYNC_ATTEMPTS; attempt += 1) {
+      source.emit(gap(attempt + 2, attempt + 4));
+      source.emit(settled(null));
+      source.succeed(attempt, null);
+      await flush();
+    }
+
+    // Three answers with `seq: null` are the whole budget: a fourth gap is
+    // published and asks for nothing.
+    source.emit(gap(9, 11));
+    await flush();
+    expect(source.callCount).toBe(DEFAULT_MAX_RESYNC_ATTEMPTS);
+
+    expect(resyncOutcomes(stream)).toEqual(['failed', 'failed', 'failed']);
+    for (const event of retained(stream).filter((event) => event.kind === 'desktop_resync')) {
+      expect(event).toMatchObject({
+        requested: true,
+        snapshotSeq: null,
+        error: {
+          code: 'snapshot_without_seq',
+          message: 'the snapshot carried no seq, so no baseline was proven',
+        },
+      });
+    }
+    // The gap stays on the stream, unresolved and unclosed (S15).
+    expect(retained(stream).at(-1)).toMatchObject({
+      kind: 'desktop_sequence_gap',
+      expected: 9,
+      received: 11,
+    });
+    detach();
+  });
+
+  it('reports unsupported only for an unadvertised method and every other rejection as failed', async () => {
+    const unsupported = await rejectedAttempt(
+      new DesktopRpcError({
+        code: 'unsupported_method',
+        message: "get_snapshot is not advertised by this session's capabilities",
+      }),
+    );
+    expect(unsupported).toMatchObject({
+      kind: 'desktop_resync',
+      outcome: 'unsupported',
+      requested: true,
+      snapshotSeq: null,
+      error: { code: 'unsupported_method' },
+    });
+
+    const failures: readonly (readonly [unknown, string])[] = [
+      [
+        new DesktopRpcError({
+          code: 'capabilities_unavailable',
+          message: 'capabilities must be discovered before calling get_snapshot (state: unknown)',
+        }),
+        'capabilities_unavailable',
+      ],
+      [
+        new DesktopRpcError({ code: 'request_timeout', message: 'no desktop reply within 1000ms' }),
+        'request_timeout',
+      ],
+      [
+        new DesktopRpcError({ code: 'internal_error', message: 'the snapshot call failed' }),
+        'internal_error',
+      ],
+      [new Error('transport went away'), 'unknown'],
+      // A plain object that claims a client code is not a client error: no code
+      // nobody observed is borrowed for it.
+      [{ code: 'unsupported_method', message: 'not a DesktopRpcError' }, 'unknown'],
+    ];
+    for (const [rejection, code] of failures) {
+      const event = await rejectedAttempt(rejection);
+      expect(event).toMatchObject({
+        kind: 'desktop_resync',
+        outcome: 'failed',
+        requested: true,
+        snapshotSeq: null,
+        error: { code },
+      });
+    }
+  });
+
+  it('leaves the gap unresolved once the bound is spent, without requesting again', async () => {
+    const { stream, source, detach } = createHarness({ maxResyncAttempts: 2 });
+
+    source.emit(gap(2, 4));
+    source.fail(
+      0,
+      new DesktopRpcError({ code: 'request_timeout', message: 'no desktop reply within 1000ms' }),
+    );
+    await flush();
+    source.emit(gap(4, 6));
+    source.fail(
+      1,
+      new DesktopRpcError({ code: 'internal_error', message: 'the snapshot call failed' }),
+    );
+    await flush();
+    expect(source.callCount).toBe(2);
+
+    // The budget is spent: every further gap is still observed and published, and
+    // none of them is reported as recovered (S14, S15).
+    for (let index = 0; index < 3; index += 1) {
+      source.emit(gap(6 + index, 8 + index));
+    }
+    await flush();
+    expect(source.callCount).toBe(2);
+
+    expect(kinds(stream)).toEqual([
+      'desktop_sequence_gap',
+      'desktop_resync',
+      'desktop_sequence_gap',
+      'desktop_resync',
+      'desktop_sequence_gap',
+      'desktop_sequence_gap',
+      'desktop_sequence_gap',
+    ]);
+    expect(resyncOutcomes(stream)).toEqual(['failed', 'failed']);
+    expect(retained(stream).slice(-3)).toMatchObject([
+      { expected: 6, received: 8 },
+      { expected: 7, received: 9 },
+      { expected: 8, received: 10 },
+    ]);
+    detach();
+  });
+
+  it('publishes nothing when a late answer settles after detach or after the stream closed', async () => {
+    const detachedThenAnswered = await answerAfterStop(
+      ({ detach }) => {
+        detach();
+      },
+      (source) => {
+        source.succeed(0, 7);
+      },
+    );
+    const detachedThenRejected = await answerAfterStop(
+      ({ detach }) => {
+        detach();
+      },
+      (source) => {
+        source.fail(
+          0,
+          new DesktopRpcError({ code: 'request_timeout', message: 'late desktop timeout' }),
+        );
+      },
+    );
+    const closedThenAnswered = await answerAfterStop(
+      ({ stream }) => {
+        stream.close('session ended');
+      },
+      (source) => {
+        source.succeed(0, 7);
+      },
+    );
+    const closedThenRejected = await answerAfterStop(
+      ({ stream }) => {
+        stream.close('session ended');
+      },
+      (source) => {
+        source.fail(0, new Error('late transport failure'));
+      },
+    );
+
+    for (const harness of [detachedThenAnswered, detachedThenRejected]) {
+      expect(harness.stream.closed).toBe(false);
+      expectSilent(harness);
+    }
+    for (const harness of [closedThenAnswered, closedThenRejected]) {
+      expect(harness.stream.closed).toBe(true);
+      expectSilent(harness);
+    }
+  });
+
+  it('stays inert when re-attached after a detach that happened during a request', async () => {
+    const { stream, source, sync, detach } = createHarness();
+
+    source.emit(gap(2, 4));
+    expect(source.callCount).toBe(1);
+    detach();
+    expect(source.listening).toBe(false);
+
+    // Nothing is left to resume: the bridge stays detached, so the second attach
+    // subscribes nothing and starts no request.
+    const reattached = sync.attach();
+    expect(typeof reattached).toBe('function');
+    expect(source.listening).toBe(false);
+    expect(source.callCount).toBe(1);
+
+    // The attempt that was in flight when the caller detached resolves to silence.
+    source.succeed(0, 7);
+    await flush();
+    expect(kinds(stream)).toEqual(['desktop_sequence_gap']);
+    expect(source.callCount).toBe(1);
+
+    // Emitted directly, since the bridge no longer holds a subscription: neither
+    // a gap nor an event is published and no snapshot is requested.
+    source.emit(gap(7, 9));
+    source.emit(desktopEvent(8));
+    await flush();
+    expect(kinds(stream)).toEqual(['desktop_sequence_gap']);
+    expect(source.callCount).toBe(1);
+    expect(() => {
+      reattached();
+    }).not.toThrow();
+
+    // A detach is terminal and idempotent, so a further attach is equally inert.
+    const again = sync.attach();
+    expect(source.listening).toBe(false);
+    expect(() => {
+      again();
+    }).not.toThrow();
+    expect(source.callCount).toBe(1);
+    expect(sync.closed).toBe(false);
   });
 });

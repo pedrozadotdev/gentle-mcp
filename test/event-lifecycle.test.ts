@@ -1,12 +1,15 @@
 /**
  * The task/run lifecycle model and its bridges (issue #7, S2, S11, S12, S13).
  *
- * These tests pin the two properties the roadmap makes non-negotiable: a state
- * exists only when some evidence produced it (`S11`, `S12`), and acceptance is
- * never presented as completion (`S13`). The third group covers the wiring: one
- * transport frame becomes one published event, in the session's order, and the
- * task transition it caused follows it. Both bridges feed the stream's single
- * task observation, so no evidence source can leave it behind.
+ * These tests pin the properties the roadmap makes non-negotiable: a state
+ * exists only when some evidence produced it (`S11`, `S12`), acceptance is never
+ * presented as completion (`S13`), and a run's identity comes from the sequence
+ * number the stream assigned — never from module state, so two sessions cannot
+ * influence each other. The wiring groups cover one transport frame becoming one
+ * published event, in the session's order, with the task transition it caused
+ * following it, and one open turn keeping one run id across the prompts appended
+ * to it. Both bridges feed the stream's single task observation, so no evidence
+ * source can leave it behind.
  */
 import { describe, expect, it } from 'vitest';
 
@@ -65,10 +68,16 @@ function stderrTail(): StderrTailSnapshot {
   return { text: '', bytes: 0, droppedBytes: 0, totalBytes: 0 };
 }
 
-function exitEvent(): TransportEvent {
+/** A process exit; the default is a clean one, so a test names death on purpose. */
+function exitEvent(
+  exit: { readonly code: number | null; readonly signal: NodeJS.Signals | null } = {
+    code: 0,
+    signal: null,
+  },
+): TransportEvent {
   return {
     kind: 'exit',
-    exit: { code: 0, signal: null, at: AT },
+    exit: { ...exit, at: AT },
     stderr: stderrTail(),
     state: 'stopped',
   };
@@ -85,7 +94,7 @@ const BASE_COMMAND = {
   settledAt: AT,
 } as const;
 
-function commandResult(overrides: Partial<Omit<CommandResult, 'disposition'>> = {}): CommandResult {
+function commandResult(overrides: Partial<CommandResult> = {}): CommandResult {
   return {
     ...BASE_COMMAND,
     command: 'prompt',
@@ -253,7 +262,17 @@ describe('normalizing the transport and command planes', () => {
   });
 
   it('treats an accepted prompt as acceptance evidence and nothing more', () => {
-    expect(taskEvidenceForCommand(commandResult())).toBe('prompt_accepted');
+    expect(taskEvidenceForCommand(commandResult())).toEqual({ kind: 'prompt', startsRun: true });
+    // `handled` names a prompt the running turn consumed, which is still new work.
+    expect(taskEvidenceForCommand(commandResult({ disposition: 'handled' }))).toEqual({
+      kind: 'prompt',
+      startsRun: true,
+    });
+    // `queued` is the documented word for work appended to the open turn (S11).
+    expect(taskEvidenceForCommand(commandResult({ disposition: 'queued' }))).toEqual({
+      kind: 'prompt',
+      startsRun: false,
+    });
     expect(taskEvidenceForCommand(rejectedResult())).toBe('command_rejected');
     // A status read describes a moment, so it starts no run (S11).
     expect(
@@ -278,7 +297,7 @@ describe('the task/run lifecycle reducer', () => {
   function apply(
     current: TaskRunObservation,
     evidence: TaskEvidence,
-    seq: number | null = 2,
+    seq = 2,
   ): TaskRunObservation | null {
     return applyTaskEvidence(current, { evidence, at: AT, seq });
   }
@@ -346,14 +365,15 @@ describe('the task/run lifecycle reducer', () => {
     expect(apply({ ...open, state: 'running' }, 'command_rejected')).toBe(null);
   });
 
-  it('names a run by its sequence, and counts only when nothing can name it', () => {
-    const first = apply(initialTaskObservation(AT), 'prompt_accepted', null);
-    const second = apply(initialTaskObservation(AT), 'prompt_accepted', null);
+  it('names a run by its sequence alone, so the reducer stays a pure function', () => {
+    const first = apply(initialTaskObservation(AT), 'prompt_accepted', 9);
+    const second = apply(initialTaskObservation(AT), 'prompt_accepted', 9);
 
-    expect(first?.runId).toMatch(/^run-unknown-\d+$/);
-    expect(second?.runId).toMatch(/^run-unknown-\d+$/);
-    expect(first?.runId).not.toBe(second?.runId);
-    expect(apply(open, 'prompt_accepted', 9)?.runId).toBe('run-9');
+    expect(first?.runId).toBe('run-9');
+    // Same arguments, same observation: no counter moved underneath.
+    expect(second).toEqual(first);
+    // A sequence names a run even when the previous observation named another.
+    expect(apply(open, 'prompt_accepted', 4)?.runId).toBe('run-4');
   });
 
   it('never yields completed or aborted from any evidence sequence (S12, S13)', () => {
@@ -551,6 +571,33 @@ describe('attaching a session to the event stream', () => {
     expect(stream.status().task.state).toBe('none');
   });
 
+  it('keeps one run when the child queues a prompt into the open turn (S11)', () => {
+    const time = clock();
+    const stream = createSessionEventStream({ sessionId: SESSION_ID, now: time.now });
+    const source = new FakeSource(SESSION_ID);
+    const detach = attachSessionEvents(source, stream);
+
+    publishCommandResult(stream, commandResult({ disposition: 'started' }));
+    source.emit(stateEvent('busy', 'ready'));
+    const working = stream.status().task;
+    expect(working).toMatchObject({ runId: 'run-1', state: 'running', terminal: false });
+
+    // The prompt was appended to the turn already running, so the run keeps its
+    // id and its state; only the `command` event records the arrival.
+    publishCommandResult(stream, commandResult({ requestId: 'req-2', disposition: 'queued' }));
+    expect(stream.status().task).toEqual(working);
+
+    const queued = stream.read({ after: 4, limit: 10 }).events;
+    expect(kinds(queued)).toEqual(['command']);
+    expect(first(queued)).toMatchObject({ state: 'accepted', disposition: 'queued' });
+
+    // A prompt that starts a turn of its own names a new run.
+    publishCommandResult(stream, commandResult({ requestId: 'req-3', disposition: 'started' }));
+    expect(stream.status().task).toMatchObject({ runId: 'run-6', state: 'accepted' });
+
+    detach();
+  });
+
   it('tracks one task no matter which bridge published the evidence', () => {
     // The defect this pins: the attach path used a private tracker while the
     // command path took an optional one, so an accepted prompt could reach no
@@ -586,5 +633,200 @@ describe('attaching a session to the event stream', () => {
     };
 
     expect(typeof assign).toBe('function');
+  });
+});
+
+describe('run identity across independent streams', () => {
+  it('derives every run id from the sequence its own stream assigned', () => {
+    const firstStream = createSessionEventStream({ sessionId: 'session-a', now: clock().now });
+    const secondStream = createSessionEventStream({ sessionId: 'session-b', now: clock().now });
+
+    publishCommandResult(firstStream, commandResult());
+    publishCommandResult(secondStream, commandResult());
+
+    // Both prompts are the first of their own session, so both cite local sequence
+    // 1: two streams share no identity space at all.
+    expect(firstStream.status().task.runId).toBe('run-1');
+    expect(secondStream.status().task.runId).toBe('run-1');
+
+    const untouched = secondStream.status().task;
+    publishCommandResult(firstStream, commandResult({ requestId: 'req-2' }));
+
+    // Accepting again in A names A's own next sequence and leaves B where it was.
+    expect(firstStream.status().task.runId).toBe('run-3');
+    expect(secondStream.status().task).toEqual(untouched);
+    expect(secondStream.lastSeq).toBe(2);
+  });
+
+  it('cites an assigned sequence when the caller supplies none, with no process-wide counter', () => {
+    const firstStream = createSessionEventStream({ sessionId: 'session-a', now: clock().now });
+    const secondStream = createSessionEventStream({ sessionId: 'session-b', now: clock().now });
+
+    firstStream.publish({ kind: 'truncated', bytes: 4_096 });
+    secondStream.publish({ kind: 'truncated', bytes: 4_096 });
+
+    // The reducer has no counter to fall back on: the newest sequence the stream
+    // assigned names the run, so two sessions cannot influence each other.
+    expect(firstStream.trackTask('prompt_accepted')?.runId).toBe('run-1');
+    expect(secondStream.trackTask('prompt_accepted')?.runId).toBe('run-1');
+  });
+});
+
+describe('terminal lifecycle evidence', () => {
+  it('reports exit code 0 as process_exited, never as a completed task (S12, S13)', () => {
+    const time = clock();
+    const stream = createSessionEventStream({ sessionId: SESSION_ID, now: time.now });
+    const source = new FakeSource(SESSION_ID);
+    const detach = attachSessionEvents(source, stream);
+
+    source.emit(exitEvent({ code: 0, signal: null }));
+
+    const task = stream.status().task;
+    // No run was started, and none is invented to end now (S12).
+    expect(task).toMatchObject({
+      runId: null,
+      state: 'process_exited',
+      evidence: 'child_exit',
+      terminal: true,
+    });
+    expect(task.state).not.toBe('completed');
+    expect(isTerminalTaskState(task.state)).toBe(true);
+    // A clean exit is an exit, not a completion signal: the outcome stays unknown.
+    expect(describeTaskState(task.state)).toContain('unknown');
+    expect(taskStates(stream.read({ limit: 100 }).events)).toEqual(['process_exited']);
+
+    detach();
+  });
+
+  it('reports a non-zero code and a signalled exit as process_exited, never failed or completed', () => {
+    const exits = [
+      { code: 3, signal: null },
+      { code: null, signal: 'SIGTERM' },
+    ] as const;
+
+    for (const exit of exits) {
+      const time = clock();
+      const stream = createSessionEventStream({ sessionId: SESSION_ID, now: time.now });
+      const source = new FakeSource(SESSION_ID);
+      const detach = attachSessionEvents(source, stream);
+
+      publishCommandResult(stream, commandResult());
+      source.emit(exitEvent(exit));
+
+      const task = stream.status().task;
+      expect(task).toMatchObject({ runId: 'run-1', state: 'process_exited', terminal: true });
+      expect(task.state).not.toBe('completed');
+      expect(task.state).not.toBe('failed');
+      expect(describeTaskState(task.state)).toContain('unknown');
+
+      detach();
+    }
+  });
+
+  it('reports a failed session state and a desync as failed, and terminal', () => {
+    const failedTime = clock();
+    const failed = createSessionEventStream({ sessionId: SESSION_ID, now: failedTime.now });
+    const failedSource = new FakeSource(SESSION_ID);
+    const detachFailed = attachSessionEvents(failedSource, failed);
+
+    publishCommandResult(failed, commandResult());
+    failedSource.emit(stateEvent('failed', 'busy'));
+
+    expect(failed.status().task).toMatchObject({
+      runId: 'run-1',
+      state: 'failed',
+      evidence: 'session_failed',
+      terminal: true,
+    });
+    expect(failed.status().task.state).not.toBe('completed');
+    detachFailed();
+
+    const desyncTime = clock();
+    const desync = createSessionEventStream({ sessionId: SESSION_ID, now: desyncTime.now });
+    const desyncSource = new FakeSource(SESSION_ID);
+    const detachDesync = attachSessionEvents(desyncSource, desync);
+
+    publishCommandResult(desync, commandResult());
+    desyncSource.emit({
+      kind: 'desync',
+      cause: 'protocol_desync',
+      detail: 'unparseable frame',
+      raw: 'not json',
+    });
+
+    expect(desync.status().task).toMatchObject({
+      runId: 'run-1',
+      state: 'failed',
+      evidence: 'session_failed',
+      terminal: true,
+    });
+
+    detachDesync();
+  });
+
+  it('keeps the run an accepted prompt started when the process exits after it', () => {
+    const time = clock();
+    const stream = createSessionEventStream({ sessionId: SESSION_ID, now: time.now });
+    const source = new FakeSource(SESSION_ID);
+    const detach = attachSessionEvents(source, stream);
+
+    publishCommandResult(stream, commandResult());
+    expect(stream.status().task).toMatchObject({
+      runId: 'run-1',
+      state: 'accepted',
+      terminal: false,
+    });
+
+    source.emit(exitEvent());
+
+    // Same run, now closed: an exit never renames the run it ends.
+    expect(stream.status().task).toMatchObject({
+      runId: 'run-1',
+      state: 'process_exited',
+      terminal: true,
+    });
+    expect(isTerminalTaskState(stream.status().task.state)).toBe(true);
+
+    detach();
+  });
+
+  it('publishes one task event for a repeated fact and none after a terminal one', () => {
+    const time = clock();
+    const stream = createSessionEventStream({ sessionId: SESSION_ID, now: time.now });
+    const source = new FakeSource(SESSION_ID);
+    const detach = attachSessionEvents(source, stream);
+
+    publishCommandResult(stream, commandResult());
+    source.emit(stateEvent('busy', 'ready'));
+    // The same fact twice, and a record that says nothing new: one transition.
+    source.emit(stateEvent('busy', 'busy'));
+    source.emit(recordEvent({ type: 'event', name: 'tool-execution-start' }));
+    expect(taskStates(stream.read({ limit: 100 }).events)).toEqual(['accepted', 'running']);
+
+    source.emit(exitEvent());
+    const afterTerminal = stream.read({ limit: 100 }).events.length;
+    const settled = stream.status().task;
+
+    // Late evidence is still observed on the stream, but the task model refuses
+    // to reopen or advance a run that already ended (S12).
+    source.emit(recordEvent({ type: 'event', name: 'late-tool' }));
+    source.emit(stateEvent('busy', 'idle'));
+    source.emit(dialogEvent('late-dialog', 'confirm'));
+    source.emit(exitEvent());
+
+    expect(taskStates(stream.read({ limit: 100 }).events)).toEqual([
+      'accepted',
+      'running',
+      'process_exited',
+    ]);
+    expect(stream.status().task).toEqual(settled);
+    expect(kinds(stream.read({ after: afterTerminal, limit: 100 }).events)).toEqual([
+      'child_record',
+      'session_state',
+      'dialog_requested',
+      'process_exit',
+    ]);
+
+    detach();
   });
 });

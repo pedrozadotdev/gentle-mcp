@@ -16,8 +16,10 @@
  *    produces `completed` or `aborted`. A child that reports `idle` is reported
  *    as `unknown`, never as a job well done (`S13`).
  *
- * Only one thing here is not a pure function of its arguments: the fallback run
- * counter, documented at its declaration.
+ * Every function here is a pure function of its arguments. Identity is part of
+ * that: a run is named by the sequence number its evidence carried (`run-7`),
+ * never by a counter, so two sessions cannot influence each other's ids and the
+ * same input always produces the same observation.
  */
 import type { TaskEvidence, TaskRunObservation, TaskRunState } from './types.js';
 
@@ -58,22 +60,11 @@ const DESCRIPTIONS: Readonly<Record<TaskRunState, string>> = {
 };
 
 /**
- * How many runs were started by evidence that carried no sequence number.
- *
- * Evidence normally arrives with the sequence number of the event that
- * delivered it, which is what names its run (`run-7`). Evidence applied outside
- * a stream — a command bridge used before any attachment exists — has no such
- * number, so the module counts instead of inventing a stable identity it does
- * not have. The counter only ever appears in ids whose sequence was absent, so
- * it never renames a run that a retained event can cite.
- */
-let fallbackRuns = 0;
-
-/**
  * The observation of a session that has produced no task evidence yet.
  *
  * `state` is `none` rather than `unknown`: nothing was started, so nothing is
- * indeterminate (`S12`).
+ * indeterminate (`S12`). No run id exists either, because no evidence has named
+ * one — an observation only ever carries an identity its evidence supplied.
  */
 export function initialTaskObservation(at: string): TaskRunObservation {
   return {
@@ -95,14 +86,16 @@ export function initialTaskObservation(at: string): TaskRunObservation {
  *
  * `seq` is the sequence number of the event that delivered the evidence; it
  * names the run a `prompt_accepted` starts, so a controller can cite the event it
- * read (`docs/architecture.md` §6).
+ * read (`docs/architecture.md` §6). It is required, not optional: the stream
+ * always has assigned one by the time it holds evidence, and a reducer that
+ * invented an id when it lacked one would be reading state it does not own.
  */
 export function applyTaskEvidence(
   current: TaskRunObservation,
   input: {
     readonly evidence: TaskEvidence;
     readonly at: string;
-    readonly seq: number | null;
+    readonly seq: number;
   },
 ): TaskRunObservation | null {
   const { evidence, at, seq } = input;
@@ -152,16 +145,18 @@ interface TaskTransition {
   readonly state: TaskRunState;
   readonly evidence: TaskEvidence;
   readonly at: string;
-  readonly seq: number | null;
+  readonly seq: number;
 }
 
-/** The run id a run started by `seq` carries, counting only when nothing can name it. */
-function runIdFor(seq: number | null): string {
-  if (seq !== null) {
-    return `run-${String(seq)}`;
-  }
-  fallbackRuns += 1;
-  return `run-unknown-${String(fallbackRuns)}`;
+/**
+ * The run id evidence with sequence `seq` names.
+ *
+ * The sequence is the identity: it was assigned once, at publish time (S3), so
+ * the id is reproducible from the event a controller can read back, and nothing
+ * outside the arguments can change it.
+ */
+function runIdFor(seq: number): string {
+  return `run-${String(seq)}`;
 }
 
 /** Advances an open run, or reports no change when it cannot or already is there. */

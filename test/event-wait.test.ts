@@ -17,6 +17,35 @@ function record(index: number): SessionEventPayload {
   return { kind: 'child_record', record: { type: 'note', index } };
 }
 
+function dialog(dialogId: string): SessionEventPayload {
+  return {
+    kind: 'dialog_requested',
+    dialogId,
+    method: 'confirm',
+    record: { type: 'extension_ui_request', id: dialogId, method: 'confirm' },
+  };
+}
+
+/**
+ * Drives the loss history past its bound: capacity 8 with every dialog protected,
+ * alternating one dialog with one record so each eviction drops a single event and
+ * every drop becomes its own range. 80 events drop 72 events as 72 ranges, of which
+ * the bounded loss history remembers the newest 32, so loss metadata through seq 33
+ * has been forgotten.
+ */
+function overrunLossHistory(): SessionEventStream {
+  const stream = new SessionEventStream({
+    sessionId: SESSION_ID,
+    capacity: 8,
+    protectedDialogs: 8,
+  });
+  for (let index = 0; index < 40; index += 1) {
+    stream.publish(dialog(`dialog-${String(index)}`));
+    stream.publish(record(index));
+  }
+  return stream;
+}
+
 function exit(): SessionEventPayload {
   return {
     kind: 'process_exit',
@@ -43,6 +72,7 @@ describe('wait for a future event', () => {
     expect(result.cursor).toBe(0);
     expect(result.status.lastSeq).toBe(1);
     expect(result.lost).toEqual([]);
+    expect(result.lostComplete).toBe(true);
   });
 
   it('collects up to the requested number of matches', async () => {
@@ -400,6 +430,52 @@ describe('cursor loss is explicit', () => {
 
     expect(result.outcome).toBe('timeout');
     expect(result.lost).toEqual([]);
+    expect(result.lostComplete).toBe(true);
+  });
+
+  it('marks a cursor inside the forgotten region as an incomplete loss list', async () => {
+    const stream = overrunLossHistory();
+
+    // 0 predates every range; 10 sits inside the forgotten region (through seq 33).
+    for (const since of [0, 10]) {
+      const result = await stream.wait({
+        since,
+        target: { kind: 'process_exit' },
+        timeoutMs: 50,
+      });
+
+      expect(result.outcome).toBe('cursor_lost');
+      expect(result.cursor).toBe(since);
+      expect(result.lostComplete).toBe(false);
+      expect(result.status.lossesComplete).toBe(false);
+      expect(result.lost.length).toBeGreaterThan(0);
+      expect(result.lost[0]?.from ?? 0).toBeGreaterThan(since + 1);
+    }
+  });
+
+  it('keeps a recent cursor complete while still reporting the ranges after it', async () => {
+    const stream = overrunLossHistory();
+    const since = 40;
+
+    const result = await stream.wait({
+      since,
+      target: { kind: 'process_exit' },
+      timeoutMs: 50,
+    });
+
+    expect(result.outcome).toBe('cursor_lost');
+    expect(result.lostComplete).toBe(true);
+    expect(result.lost).toEqual(stream.status().losses.filter((range) => range.to > since));
+    expect(result.lost.length).toBeGreaterThan(0);
+
+    const upToDate = await stream.wait({
+      since: stream.lastSeq,
+      target: { kind: 'process_exit' },
+      timeoutMs: 0,
+    });
+    expect(upToDate.outcome).toBe('timeout');
+    expect(upToDate.lost).toEqual([]);
+    expect(upToDate.lostComplete).toBe(true);
   });
 });
 

@@ -86,19 +86,47 @@ export function normalizeCommandResult(result: CommandResult): SessionEventPaylo
 }
 
 /**
+ * What one command result tells the task model (S2, S11, S13).
+ *
+ * A `TaskEvidence` value is applied exactly as it stands. The object form exists
+ * for the one result whose effect depends on how the child took it: an accepted
+ * prompt (see {@link taskEvidenceForCommand}).
+ */
+export type CommandTaskEvidence =
+  | TaskEvidence
+  | {
+      readonly kind: 'prompt';
+      /** Whether this acceptance begins a run of its own (S11). */
+      readonly startsRun: boolean;
+    };
+
+/**
  * The task evidence a command result carries, if any.
  *
  * Acceptance of a `prompt` is evidence that the child took the work — nothing
  * more. The protocol reports acceptance, never completion, so this evidence
  * starts a run and can never end one (`docs/architecture.md` §7, S13): reading
  * `accepted` as "done" is exactly the misrepresentation #14 forbids.
+ *
+ * The documented disposition decides what an acceptance is evidence *of*
+ * (`docs/protocols.md` §3.2, S11). `queued` is the child's word for work
+ * appended to the turn already running, so it belongs to the run that turn owns:
+ * a second id would split one turn across two identities and reset the state of
+ * the run that is still working. `started` (a turn began) and `handled` (the
+ * current turn consumed it) name new work and therefore start a run. A result
+ * that reports no disposition is not the documented evidence of queueing, so it
+ * is reported as a start rather than guessed to be an append.
+ *
+ * Whether a run is already open is not known here — this projection is stateless —
+ * so the decision travels to the bridge as `startsRun` and `./attach.ts` applies
+ * it.
  */
-export function taskEvidenceForCommand(result: CommandResult): TaskEvidence | null {
+export function taskEvidenceForCommand(result: CommandResult): CommandTaskEvidence | null {
   if (result.state === 'rejected') {
     return 'command_rejected';
   }
   if (result.command === 'prompt' && result.state === 'accepted') {
-    return 'prompt_accepted';
+    return { kind: 'prompt', startsRun: result.disposition !== 'queued' };
   }
   return null;
 }

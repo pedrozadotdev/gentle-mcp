@@ -83,7 +83,7 @@ export function attachSessionEvents(
 }
 
 /**
- * Publishes one command result and the task evidence it carries (S2, S13).
+ * Publishes one command result and the task evidence it carries (S2, S11, S13).
  *
  * The `command` event is published first, so the evidence it produces cites an
  * event that is already retained. A rejected command publishes only the refusal:
@@ -94,6 +94,16 @@ export function attachSessionEvents(
  * observation whether or not an attachment exists yet, and a later attachment
  * advances that same run instead of starting a second one.
  *
+ * A prompt the child **queued** is the one acceptance that does not reach
+ * `stream.trackTask`. The documented disposition says the prompt was appended to
+ * the turn already running (`docs/protocols.md` §3.2), so the work belongs to the
+ * run that turn owns: minting a second id would split one turn across two
+ * identities and, worse, reset the observation of the run that is still working
+ * back to `accepted`. The `command` event still records the arrival and its
+ * `disposition`, so the queued prompt is observed — only the task model declines
+ * to move (S11). A `started` or `handled` acceptance names new work and starts a
+ * run.
+ *
  * Unlike {@link attachSessionEvents}, this call refuses a closed stream by
  * throwing the stream's own typed error: it is a direct call whose result the
  * caller is about to report, so a lost event would be a silent lie, whereas a
@@ -101,10 +111,18 @@ export function attachSessionEvents(
  */
 export function publishCommandResult(stream: SessionEventStream, result: CommandResult): void {
   const event = stream.publish(normalizeCommandResult(result));
-  const evidence = taskEvidenceForCommand(result);
-  if (evidence !== null) {
-    stream.trackTask(evidence, event.seq);
+  const projection = taskEvidenceForCommand(result);
+  if (projection === null) {
+    return;
   }
+  if (typeof projection === 'string') {
+    stream.trackTask(projection, event.seq);
+    return;
+  }
+  if (!projection.startsRun) {
+    return;
+  }
+  stream.trackTask('prompt_accepted', event.seq);
 }
 
 /**
