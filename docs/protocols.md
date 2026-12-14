@@ -189,6 +189,9 @@ Consequences for `gentle-mcp`:
   response.
 - A state that cannot be derived from observed events is reported as **`unknown`**, never
   as success and never as idle.
+- The local event stream (`docs/architecture.md` §6.1) records acceptance as a `command`
+  event with state `accepted`. No documented child record marks completion or abort, so the
+  stream never derives `completed`/`aborted`; a missing completion signal stays `unknown`.
 
 ### 3.4 UI dialogs
 
@@ -357,6 +360,14 @@ the response of the request that caused them (`:332-334`):
   "data": {}
 }
 ```
+
+A gap in that `seq` is not silence. `src/events/` publishes `desktop_sequence_gap` and requests
+exactly one fresh snapshot through `get_snapshot` (the client's `resync()`), coalescing gaps that
+arrive while the request is in flight and bounding consecutive failed attempts. The outcome is
+published as `desktop_resync` with `applied` (the snapshot `seq` became the new baseline),
+`unsupported` (the session does not advertise the method, so the gap stays open), or `failed`
+(the request was made and did not produce a baseline). A gap is never reported as closed
+without a snapshot.
 
 ### 5.5 Capability discovery
 
