@@ -6,14 +6,19 @@ The intended design: the client speaks MCP over stdio, while one gentle-mcp proc
 long-lived Gentle Shell runtime per managed session and proxies requests to it. It is a bridge,
 not an orchestrator.
 
-## Status: Wave 0 foundations only
+## Status: Wave 1 transport library
 
-This repository currently contains the package skeleton, tooling, CI, and the two pure modules
-that later waves build on. There is **no runtime yet**: the binary starts an MCP server over
-stdio and registers zero tools. Do not expect a working bridge from this checkout.
+This repository contains the package skeleton, tooling, CI, the two pure modules that later waves
+build on (`src/config.ts`, `src/compat.ts`), and the Wave 1 managed child-process transport.
+`src/transport/` is implemented and tested as a library module: it spawns
+`gentle-shell --mode rpc`, frames and reads newline-delimited JSON on the child's stdin and
+stdout, correlates responses by outer request id, routes unsolicited records to subscribers, and
+owns the shutdown cascade. The binary does **not** wire it up yet — session management is issue
+#3 — so there is still **no working bridge from this checkout**: the binary starts an MCP server
+over stdio and registers zero tools.
 
 Design and policy documents live in [`docs/`](docs/): architecture, protocol, and security. They
-describe the target design, not shipped behaviour.
+describe shipped transport behaviour alongside the target design of the later waves.
 
 ## Prerequisites
 
@@ -36,6 +41,10 @@ unknown, never assumed compatible.
 
 The server reads these environment variables at startup. Invalid values stop startup with an
 error naming the variable and the accepted values; there are no silent fallbacks.
+
+The Wave 1 transport adds no variable to this list: it takes every timing and bound as constructor
+input, and it forces `GENTLE_SHELL_INTERACTIVE_HOST=1` onto the child it spawns rather than
+reading a configured value (see the security note below).
 
 | Variable                     | Default        | Accepted values                                                   |
 | ---------------------------- | -------------- | ----------------------------------------------------------------- |
@@ -70,14 +79,25 @@ src/
   config.ts   pure parser for GENTLE_SHELL_BIN, GENTLE_MCP_LOG_LEVEL, GENTLE_MCP_WORKSPACE_ROOTS
   compat.ts   pure parser and gate for the `gentle-shell --version --json` contract
   index.ts    bin entry: McpServer over StdioServerTransport, diagnostics on stderr only
-test/         vitest suites for the pure modules
+  transport/  the child-process plane: owns one child's stdin, stdout, and stderr, nothing else
+    errors.ts              typed failures with a stable code and a not-sent/unknown outcome
+    jsonl.ts               record encoder and streaming, LF-only stdout reader
+    write-queue.ts         serialized, bounded writes to the child's stdin
+    request-correlator.ts  outer Pi RPC `id` to `response` correlation, timeout, cancellation
+    stderr-tail.ts         bounded stderr ring that counts what it dropped
+    subscribers.ts         ordered, failure-isolated fan-out of transport events
+    process-transport.ts   one managed child: spawn, readiness, state, shutdown cascade
+    index.ts               barrel: the single import surface of the transport plane
+test/         vitest suites: the pure modules, plus transport suites that spawn a fake RPC child
+  fixtures/fake-rpc-child.mjs  test double for `gentle-shell --mode rpc`
 docs/         architecture, protocol, and security documents
 .github/      CI workflow (format, lint, typecheck, test, build on Node 22 and 24)
 ```
 
-Later waves add transport, RPC, session, and tool modules under `src/`, mirroring the roadmap
-waves. `src/index.ts` deliberately stays small and prints every diagnostic to stderr, because
-stdout carries the MCP protocol (see spec S10).
+Later waves add RPC, session, event, and tool modules under `src/`, mirroring the roadmap waves;
+`src/transport/` is the first of them and nothing imports it from `src/index.ts` yet.
+`src/index.ts` deliberately stays small and prints every diagnostic to stderr, because stdout
+carries the MCP protocol (see spec S10).
 
 ## Non-goals
 

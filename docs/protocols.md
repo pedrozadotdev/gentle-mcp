@@ -1,9 +1,12 @@
 # Protocol contract
 
-> **Status: Wave 0 — design contract.** Nothing described here is implemented yet. The
-> repository contains documentation and a package skeleton only; the runtime lands in
-> Wave 1+. Read `./architecture.md` for process ownership and event routing, and
-> `./security.md` for trust boundaries and the stdio transport model.
+> **Status: Wave 1 — JSONL transport shipped.** The transport plane in `src/transport/`
+> (issue #2) implements the framing rules of §3.1, the generic outer `id` → `response` pairing of
+> §6 without interpreting any command, and the desync and partial-line rows of the failure
+> matrix. Everything above the transport plane — the Desktop RPC client, the event router,
+> dialogs, and the tool surface — is not implemented yet. Read `./architecture.md` for process
+> ownership and event routing, and `./security.md` for trust boundaries and the stdio transport
+> model.
 
 This document is the contract a `gentle-mcp` implementer codes against. It defines two
 protocols that are **not** interchangeable, and two correlation layers that must never be

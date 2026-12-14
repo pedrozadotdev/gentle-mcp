@@ -1,13 +1,16 @@
 # gentle-mcp security
 
-> **Status: Wave 0 — design only.** No enforcement control in this document is implemented yet.
-> Issue #1 fixes the boundaries and ships only the bare stdio MCP server with configuration
-> parsing; the runtime that enforces them starts at issue #2 (Wave 1).
+> **Status: Wave 1 — transport limits enforced.** `src/transport/` ships the managed child-process
+> transport with the resource bounds of §7 (issue #2); every other enforcement control in this
+> document is still planned. Issue #1 fixed the boundaries and shipped the bare stdio MCP server
+> with configuration parsing; the runtime that enforces the rest starts at issue #3.
 >
 > Status labels used in this document:
 >
 > - `shipped (Wave 0)` — present in this repository as part of the issue #1 skeleton (tooling,
 >   package metadata, and the three Wave 0 source modules).
+> - `shipped (Wave 1, #2)` — enforced inside `src/transport/`; the binary does not wire that module
+>   up yet.
 > - `planned (#N)` — not implemented; the named roadmap issue delivers it.
 >
 > Related documents: [`./architecture.md`](./architecture.md) owns components, process ownership,
@@ -175,7 +178,9 @@ spawn, and later path parameters are re-validated. Stronger filesystem-race hard
 
 ### 5.2 Per-session process isolation
 
-- One child per managed session `planned (#2, #3)`. A child is never shared between sessions, and
+- One child per managed session: the child process and its transport ship in `src/transport/`
+  `shipped (Wave 1, #2)`, and the per-session registry that binds a child to a workspace is
+  `planned (#3)`. A child is never shared between sessions, and
   events, dialogs, and responses are routed only to the session that owns the child.
 - Each session has its own id, workspace binding, and lifecycle token; see
   [`./architecture.md`](./architecture.md) §4.3.
@@ -183,8 +188,8 @@ spawn, and later path parameters are re-validated. Stronger filesystem-race hard
 
 ### 5.3 No shell interpolation
 
-- Children are spawned with an argument vector and `shell: false`
-  `planned (#2)`. The server MUST NOT use `exec`, `execSync`, `spawn` with `shell: true`, or any
+- Children are spawned with an argument vector and `shell: false`, through the handle owned by
+  `src/transport/` `shipped (Wave 1, #2)`. The server MUST NOT use `exec`, `execSync`, `spawn` with `shell: true`, or any
   command string assembled from MCP input, prompts, workspace paths, or dialog text.
 - Prompts, steering text, and dialog answers travel as JSON frames on the child's stdin, where they
   are data, not syntax.
@@ -229,10 +234,14 @@ Rules:
 - Prompt and dialog payloads are transported because that is the product's function. They may
   contain sensitive content, and the server does not persist them beyond the pending-dialog table.
   Handling and retention on the client side are the controller's responsibility.
+- The one mandated exception is a protocol desync: `docs/protocols.md:451` requires the offending
+  stdout line to be logged truncated and redacted. The transport follows that mandate and redacts
+  credential-named members only, so a real redaction policy for that line stays with #11.
 - Raw payload logging is prohibited at `info` and above. Redaction rules are fixed in #11; Wave 0
   fixes the rule that diagnostics are captured, bounded, and never promoted to protocol data.
 
-What may appear in logs, by level `planned (#2, #11)`:
+What may appear in logs, by level: the transport's own `debug`/`info`/`warn`/`error` calls ship in
+`src/transport/` `shipped (Wave 1, #2)`; redaction policy and retention are `planned (#11)`:
 
 | Level   | Allowed content                                                                                 | Prohibited content                                         |
 | ------- | ----------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
@@ -255,33 +264,33 @@ Retention guidance:
 Every limit fails closed: hitting it either refuses the operation with a typed error or terminates
 the affected session with a reported cause. No limit degrades silently.
 
-| Limit                            | Bound                                                          | On breach                                                                                      |
-| -------------------------------- | -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| Concurrent sessions              | Configurable maximum, fixed in #3/#11                          | New session creation is refused with a typed error; existing sessions are unaffected.          |
-| Per-session event buffer         | Fixed-capacity ring, fixed in #7/#11                           | Drop-oldest with an explicit loss record carrying the dropped sequence range and count.        |
-| Per-session captured stderr      | Fixed byte ring                                                | Drop-oldest and increment a truncation counter; truncation is visible in diagnostics.          |
-| Desktop RPC request size         | 64 KiB, the documented protocol bound (`lib/desktop-rpc.ts:5`) | The server refuses to send an oversized request and rejects an oversized inbound reply.        |
-| Child stdout line length         | Fixed cap on buffered bytes per line, fixed in #2              | Oversized line is a protocol desync: the session fails closed rather than buffering unbounded. |
-| Dialog answer deadline           | Configurable deadline, fixed in #6/#11                         | The dialog stays visibly unanswered/pending; it is never auto-answered or defaulted.           |
-| Outstanding commands per session | Bounded queue, fixed in #2/#11                                 | Further commands are refused with a typed error; the queue never grows without bound.          |
-| Tool input size                  | Configurable cap, fixed in #8/#11                              | Oversized input is rejected before validation reaches the child.                               |
+| Limit                            | Bound                                                                                                      | On breach                                                                                                                                                       |
+| -------------------------------- | ---------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Concurrent sessions              | Configurable maximum, fixed in #3/#11                                                                      | New session creation is refused with a typed error; existing sessions are unaffected.                                                                           |
+| Per-session event buffer         | Fixed-capacity ring, fixed in #7/#11; the transport's handoff queue is 1 024 events `shipped (Wave 1, #2)` | Drop-oldest with an explicit loss record carrying the dropped sequence range and count; the transport evicts non-critical events first and logs every eviction. |
+| Per-session captured stderr      | 8 KiB (8 192 bytes) per session `shipped (Wave 1, #2)`; size may be tuned in #11                           | Drop-oldest and increment a truncation counter; truncation is visible in diagnostics.                                                                           |
+| Desktop RPC request size         | 64 KiB, the documented protocol bound (`lib/desktop-rpc.ts:5`)                                             | The server refuses to send an oversized request and rejects an oversized inbound reply.                                                                         |
+| Child stdout line length         | 1 MiB (1 048 576 bytes) per buffered line `shipped (Wave 1, #2)`                                           | Oversized line is a protocol desync: the session fails closed rather than buffering unbounded.                                                                  |
+| Dialog answer deadline           | Configurable deadline, fixed in #6/#11                                                                     | The dialog stays visibly unanswered/pending; it is never auto-answered or defaulted.                                                                            |
+| Outstanding commands per session | 64 outstanding commands `shipped (Wave 1, #2)`; the `src/config.ts` wiring is #11                          | Further commands are refused with a typed error; the queue never grows without bound.                                                                           |
+| Tool input size                  | Configurable cap, fixed in #8/#11                                                                          | Oversized input is rejected before validation reaches the child.                                                                                                |
 
 The 64 KiB bound is the reference: the server must never rely on the child's validation alone to
 protect its own memory, and must never let an oversized reply be parsed as if it were valid.
 
 ## 8. Threat table
 
-| Threat                                               | Boundary | Impact                                                                              | Mitigation                                                                                                                                                                                                                                                                | Enforced by                  |
-| ---------------------------------------------------- | -------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
-| Unauthenticated local attacker reaches the server    | B1       | Control of sessions, workspace writes, dialog spoofing                              | Stdio only, no listener; OS user boundary is the authentication boundary; workspace allow-list; no privilege elevation; the operator must not hand the client to untrusted users. Multi-user hosts are out of scope.                                                      | `planned (#2, #3, #11)`      |
-| MCP client injects instructions into child prompts   | B1, B2   | Workspace disclosure or destruction through the agent                               | The connected client is trusted as the controller by design; prompts travel as data, never as argv; workspace allow-list bounds reachable roots; the server adds no privileges; command metadata is logged; there is no sandbox claim.                                    | `planned (#2, #3, #11)`      |
-| Malicious workspace content manipulates the agent    | B3       | Agent performs harmful actions or leaks data while working in the repository        | Workspace must be inside an allowed root; the server never auto-approves dialogs or destructive actions; approval stays with Gentle Shell's own policy and the controller's escalation duty; workspace content is treated as untrusted input.                             | `planned (#3, #6, #10, #11)` |
-| Child process escape or orphan                       | B2       | Uncontrolled process keeps working or holds workspace state after the server dies   | Shutdown cascade with `SIGTERM`/`SIGKILL`; stdin EOF on parent death; no pid adoption after restart; ids never reused; operator cleanup documented.                                                                                                                       | `planned (#2, #3, #11)`      |
-| Log-based secret leakage                             | B5       | Credentials or private code exposed through diagnostics or retained logs            | Bounded capture buffers; no raw payloads at `info` or above; redaction and truncation; no log files by default; retention guidance.                                                                                                                                       | `planned (#2, #11)`          |
-| Dialog spoofing (fabricated `setWidget` reply)       | B2       | Forged domain response changes status/control decisions, or is mistaken for consent | Correlate Desktop RPC replies only on the server-minted inner `requestId`; ignore unknown, duplicate, or expired ids; accept replies only from the owning child's stdout; Desktop RPC replies are never consent, and dialog answers use the Pi RPC response channel only. | `planned (#5, #11)`          |
-| Denial of service via unbounded output               | B2       | Memory exhaustion, lost events, dropped dialogs                                     | Continuous drain; bounded event and stderr rings with explicit loss records; per-line cap; desync fails the session closed; maximum session count.                                                                                                                        | `planned (#2, #7, #11)`      |
-| Path traversal or symlink escape via workspace input | B1, B3   | Access to files outside the intended workspace                                      | Absolute-path requirement, `realpath` canonicalization, segment-boundary containment check, re-validation per use, fail-closed empty allow-list.                                                                                                                          | `planned (#3, #11)`          |
-| Compromised child or workspace-loaded extension      | B2       | Forged frames, false status, wasted work                                            | The child is operator-chosen, version-gated code; replies are correlated by id; no frame grants extra authority or consent; the server does not treat frame content as authorization.                                                                                     | `planned (#2, #5, #11)`      |
+| Threat                                               | Boundary | Impact                                                                              | Mitigation                                                                                                                                                                                                                                                                | Enforced by                                                                        |
+| ---------------------------------------------------- | -------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| Unauthenticated local attacker reaches the server    | B1       | Control of sessions, workspace writes, dialog spoofing                              | Stdio only, no listener; OS user boundary is the authentication boundary; workspace allow-list; no privilege elevation; the operator must not hand the client to untrusted users. Multi-user hosts are out of scope.                                                      | `planned (#3, #11)`                                                                |
+| MCP client injects instructions into child prompts   | B1, B2   | Workspace disclosure or destruction through the agent                               | The connected client is trusted as the controller by design; prompts travel as data, never as argv; workspace allow-list bounds reachable roots; the server adds no privileges; command metadata is logged; there is no sandbox claim.                                    | `shipped (Wave 1, #2)` prompts travel as data, never argv; `planned (#3, #8, #11)` |
+| Malicious workspace content manipulates the agent    | B3       | Agent performs harmful actions or leaks data while working in the repository        | Workspace must be inside an allowed root; the server never auto-approves dialogs or destructive actions; approval stays with Gentle Shell's own policy and the controller's escalation duty; workspace content is treated as untrusted input.                             | `planned (#3, #6, #10, #11)`                                                       |
+| Child process escape or orphan                       | B2       | Uncontrolled process keeps working or holds workspace state after the server dies   | Shutdown cascade with `SIGTERM`/`SIGKILL`; stdin EOF on parent death; no pid adoption after restart; ids never reused; operator cleanup documented.                                                                                                                       | `shipped (Wave 1, #2)` shutdown cascade; `planned (#3, #11)`                       |
+| Log-based secret leakage                             | B5       | Credentials or private code exposed through diagnostics or retained logs            | Bounded capture buffers; no raw payloads at `info` or above; redaction and truncation; no log files by default; retention guidance.                                                                                                                                       | `shipped (Wave 1, #2)` bounded, redacted child stderr; `planned (#11)`             |
+| Dialog spoofing (fabricated `setWidget` reply)       | B2       | Forged domain response changes status/control decisions, or is mistaken for consent | Correlate Desktop RPC replies only on the server-minted inner `requestId`; ignore unknown, duplicate, or expired ids; accept replies only from the owning child's stdout; Desktop RPC replies are never consent, and dialog answers use the Pi RPC response channel only. | `planned (#5, #11)`                                                                |
+| Denial of service via unbounded output               | B2       | Memory exhaustion, lost events, dropped dialogs                                     | Continuous drain; bounded event and stderr rings with explicit loss records; per-line cap; desync fails the session closed; maximum session count.                                                                                                                        | `shipped (Wave 1, #2)` per-line cap and stderr ring; `planned (#7, #11)`           |
+| Path traversal or symlink escape via workspace input | B1, B3   | Access to files outside the intended workspace                                      | Absolute-path requirement, `realpath` canonicalization, segment-boundary containment check, re-validation per use, fail-closed empty allow-list.                                                                                                                          | `planned (#3, #11)`                                                                |
+| Compromised child or workspace-loaded extension      | B2       | Forged frames, false status, wasted work                                            | The child is operator-chosen, version-gated code; replies are correlated by id; no frame grants extra authority or consent; the server does not treat frame content as authorization.                                                                                     | `shipped (Wave 1, #2)` outer id correlation; `planned (#5, #11)`                   |
 
 The last row is a scope statement, not a solved problem: anything executing inside the child runs
 with the child's authority, and this project does not sandbox it.
