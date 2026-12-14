@@ -36,7 +36,12 @@ import {
   type DesktopEventEnvelope,
   type DesktopParams,
 } from './envelope.js';
-import { DesktopRpcError, desktopErrorFromRemote, type DesktopRpcErrorOutcome } from './errors.js';
+import {
+  DesktopRpcError,
+  desktopErrorFromRemote,
+  type DesktopCapabilitySnapshot,
+  type DesktopRpcErrorOutcome,
+} from './errors.js';
 import { DesktopSequenceTracker, type DesktopSequenceState } from './sequence.js';
 import {
   buildSnapshotParams,
@@ -447,21 +452,22 @@ export class DesktopRpcClient {
               message: `capability probe failed: ${String(error)}`,
               cause: error,
             });
-      const probeError =
-        failure.code === 'capability_probe_failed'
-          ? failure
-          : new DesktopRpcError({
-              code: 'capability_probe_failed',
-              message: `capability probe failed: ${failure.message}`,
-              outcome: failure.outcome,
-              requestId: failure.requestId,
-              cause: failure,
-            });
+      const alreadyProbeFailure = failure.code === 'capability_probe_failed';
       this.#setCapabilityState(
         cachedCapabilities === null ? 'failed' : 'ready',
         cachedCapabilities,
       );
-      throw probeError;
+      throw new DesktopRpcError({
+        code: 'capability_probe_failed',
+        message: alreadyProbeFailure
+          ? failure.message
+          : `capability probe failed: ${failure.message}`,
+        outcome: failure.outcome,
+        requestId: failure.requestId,
+        method: failure.method,
+        cause: alreadyProbeFailure ? failure.cause : failure,
+        capabilities: this.#capabilitySnapshot(),
+      });
     }
   }
 
@@ -494,6 +500,14 @@ export class DesktopRpcClient {
     this.#emit({ kind: 'capabilities_changed', state, capabilities }, true);
   }
 
+  #capabilitySnapshot(): DesktopCapabilitySnapshot {
+    return {
+      state: this.#capabilityState,
+      methods: this.#capabilities === null ? [] : [...this.#capabilities.methods],
+      events: this.#capabilities === null ? [] : [...this.#capabilities.events],
+    };
+  }
+
   #requireSupported(method: string): void {
     if (method === 'capabilities') {
       return;
@@ -503,6 +517,7 @@ export class DesktopRpcClient {
         code: 'capabilities_unavailable',
         message: `capabilities must be discovered before calling ${method} (state: ${this.#capabilityState})`,
         method,
+        capabilities: this.#capabilitySnapshot(),
       });
     }
     if (!isSupportedMethod(this.#capabilities, method)) {
@@ -510,6 +525,7 @@ export class DesktopRpcClient {
         code: 'unsupported_method',
         message: `${method} is not advertised by this session's capabilities`,
         method,
+        capabilities: this.#capabilitySnapshot(),
       });
     }
   }
@@ -754,6 +770,7 @@ export class DesktopRpcClient {
       requestId,
       entry.method,
       envelope.error ?? { code: 'remote_error', message: 'failed response without an error' },
+      this.#capabilitySnapshot(),
     );
     this.#settle(entry, error);
     if (error.code === 'unsupported_method') {

@@ -331,6 +331,75 @@ describe('DesktopRpcClient capability discovery', () => {
     expect(client.capabilityState).toBe('ready');
   });
 
+  it('reports state and empty methods when capabilities have not been discovered', async () => {
+    const { client } = await createHarness();
+
+    const refused = await outcome(client.call('get_snapshot'));
+    expect(refused).toBeInstanceOf(DesktopRpcError);
+    expect((refused as DesktopRpcError).code).toBe('capabilities_unavailable');
+    expect((refused as DesktopRpcError).capabilities).toEqual({
+      state: 'unknown',
+      methods: [],
+      events: [],
+    });
+  });
+
+  it('reports advertised methods and events on a local unsupported_method', async () => {
+    const { transport, client } = await createHarness();
+    await control(transport, {
+      type: 'desktop_capabilities',
+      methods: ['capabilities', 'get_snapshot', 'list_jobs'],
+      events: ['session_snapshot', 'config_changed'],
+    });
+    await client.probeCapabilities();
+
+    const refused = await outcome(client.call('set_config'));
+    expect((refused as DesktopRpcError).code).toBe('unsupported_method');
+    expect((refused as DesktopRpcError).capabilities).toEqual({
+      state: 'ready',
+      methods: ['capabilities', 'get_snapshot', 'list_jobs'],
+      events: ['session_snapshot', 'config_changed'],
+    });
+  });
+
+  it('reports cached capabilities on remote errors and the resulting state on probe failures', async () => {
+    const { transport, client } = await createHarness();
+    await control(transport, {
+      type: 'desktop_capabilities',
+      methods: ['capabilities', 'list_jobs'],
+      events: ['session_snapshot'],
+    });
+    await client.probeCapabilities();
+    await control(transport, {
+      type: 'desktop_plan',
+      method: 'list_jobs',
+      ok: false,
+      error: { code: 'unsupported_method', message: 'Unsupported Desktop RPC method' },
+    });
+
+    const remote = await outcome(client.call('list_jobs'));
+    expect((remote as DesktopRpcError).capabilities).toEqual({
+      state: 'ready',
+      methods: ['capabilities', 'list_jobs'],
+      events: ['session_snapshot'],
+    });
+
+    const failedHarness = await createHarness();
+    await control(failedHarness.transport, {
+      type: 'desktop_plan',
+      method: 'capabilities',
+      ok: false,
+      error: { code: 'internal_error', message: 'probe exploded' },
+    });
+    const failed = await outcome(failedHarness.client.probeCapabilities());
+    expect((failed as DesktopRpcError).code).toBe('capability_probe_failed');
+    expect((failed as DesktopRpcError).capabilities).toEqual({
+      state: 'failed',
+      methods: [],
+      events: [],
+    });
+  });
+
   it('refreshes the contract after the child refuses an advertised method at the pending limit', async () => {
     const { transport, client } = await createHarness({ maxPendingRequests: 1 });
     const promptedMethods = observeDesktopMethods(transport);

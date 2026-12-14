@@ -36,7 +36,7 @@ export function registerChangeTools(server: McpServer, context: ToolContext): vo
     {
       title: 'Read one file diff',
       description:
-        "Read the diff of one changed file: pass a `root` id from gentle_get_changes and the file `path` reported with it. Returns the child's answer under `data`, with `diff` and `truncated` when the text was cut. An absolute or escaping path is refused here; an unknown root or a path outside the change set is refused by the child with `not_found`. Desktop RPC method `get_change_diff`.",
+        "Read the diff of one changed file: pass a `root` id from gentle_get_changes and the file `path` reported with it. Returns the child's answer under `data` normalized with `root`, `path`, `diff`, boolean `truncated`, and UTF-8 `bytes`; oversized diffs are cut on a valid character boundary, and the result carries `truncated` plus `truncation` metadata when cut. An absolute or escaping path is refused here; an unknown root or a path outside the change set is refused by the child with `not_found`. Desktop RPC method `get_change_diff`.",
       inputSchema: {
         sessionId: sessionIdSchema,
         root: changeRootSchema,

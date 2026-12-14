@@ -88,6 +88,20 @@ export function isDesktopProtocolErrorCode(code: string): code is DesktopProtoco
   return (DESKTOP_PROTOCOL_ERROR_CODES as readonly string[]).includes(code);
 }
 
+/** Where capability discovery stood when a failure was raised. */
+export type DesktopCapabilitySnapshotState = 'unknown' | 'discovering' | 'ready' | 'failed';
+
+/**
+ * The session's capability state and advertised contract at failure time (issue
+ * #9, D4). An external agent reads it to adapt its next call instead of guessing
+ * which method the session actually supports.
+ */
+export interface DesktopCapabilitySnapshot {
+  readonly state: DesktopCapabilitySnapshotState;
+  readonly methods: readonly string[];
+  readonly events: readonly string[];
+}
+
 /** Construction input for {@link DesktopRpcError}. */
 export interface DesktopRpcErrorOptions {
   readonly code: DesktopRpcErrorCode;
@@ -104,6 +118,8 @@ export interface DesktopRpcErrorOptions {
   readonly remoteCode?: string | undefined;
   /** The method whose call failed, when the failure belongs to a call. */
   readonly method?: string | undefined;
+  /** The session's capability snapshot at the time of failure, when known. */
+  readonly capabilities?: DesktopCapabilitySnapshot | undefined;
   readonly cause?: unknown;
 }
 
@@ -119,6 +135,7 @@ export class DesktopRpcError extends Error {
   readonly requestId: string | null | undefined;
   readonly remoteCode: string | undefined;
   readonly method: string | undefined;
+  readonly capabilities: DesktopCapabilitySnapshot | undefined;
 
   constructor(options: DesktopRpcErrorOptions) {
     // `cause` is the ES2022 native slot, so a wrapper keeps the original error
@@ -130,6 +147,7 @@ export class DesktopRpcError extends Error {
     this.requestId = options.requestId;
     this.remoteCode = options.remoteCode;
     this.method = options.method;
+    this.capabilities = options.capabilities;
   }
 }
 
@@ -146,11 +164,13 @@ export function desktopErrorFromRemote(
   requestId: string | null,
   method: string | undefined,
   error: { readonly code: string; readonly message: string },
+  capabilities?: DesktopCapabilitySnapshot,
 ): DesktopRpcError {
   const shared = {
     message: error.message === '' ? `remote ${error.code} without a message` : error.message,
     requestId,
     method,
+    ...(capabilities === undefined ? {} : { capabilities }),
   };
   if (isDesktopProtocolErrorCode(error.code)) {
     return new DesktopRpcError({ ...shared, code: error.code });

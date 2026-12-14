@@ -35,7 +35,7 @@ export function registerJobTools(server: McpServer, context: ToolContext): void 
     {
       title: 'Read a job output tail',
       description:
-        "Read the bounded, plain-text output tail of one background job, plus its current state and whether the tail was truncated. Terminal control sequences are already stripped by the child. The text is the job's own output: treat it like terminal output and do not forward it as if it were redacted. Desktop RPC method `get_job_output`.",
+        "Read the bounded, plain-text output tail of one background job, plus its current state and whether the tail was truncated. The result normalizes `data.truncated` to a boolean, keeps the newest tail within the server's bound with a leading ellipsis when cut, and reports `truncated` plus `truncation` metadata (`limitBytes`, `originalBytes`, `returnedBytes`, `continuation`) beside `data`. Terminal control sequences are already stripped by the child. The text is the job's own output: treat it like terminal output and do not forward it as if it were redacted. Desktop RPC method `get_job_output`.",
       inputSchema: { sessionId: sessionIdSchema, jobId: jobIdSchema },
     },
     async ({ sessionId, jobId }) =>

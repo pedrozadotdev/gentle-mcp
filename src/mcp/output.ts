@@ -1,0 +1,240 @@
+/**
+ * Output bounds and normalization at the MCP boundary (issue #9, D5, S9, S13, S19).
+ *
+ * The child already bounds its own payloads, but an external agent must be able
+ * to rely on the MCP answer alone: `truncated` is always a boolean, an oversized
+ * payload is replaced by a bounded preview with explicit byte counts, and a
+ * `continuation` note says whether more content can be fetched without ever
+ * inventing a cursor the child did not return.
+ */
+import type { DesktopParams } from '../desktop/envelope.js';
+
+/** Maximum UTF-16 units of job output returned by `get_job_output`. */
+export const MAX_JOB_OUTPUT_UNITS = 40_019;
+/** Maximum UTF-8 bytes of diff text returned by `get_change_diff`. */
+export const MAX_DIFF_BYTES = 256 * 1024;
+/** Maximum serialized JSON bytes kept for a generic forwarded answer. */
+export const MAX_FORWARDED_JSON_BYTES = 256 * 1024;
+/** Maximum UTF-8 bytes of the safe preview kept for an oversized answer. */
+export const MAX_FORWARDED_PREVIEW_BYTES = 32 * 1024;
+
+/** Explicit metadata attached beside a truncated tool result. */
+export interface TruncationMetadata {
+  readonly limitBytes: number;
+  readonly originalBytes: number;
+  readonly returnedBytes: number;
+  readonly continuation: string;
+}
+
+/** One normalized child answer plus its boundary truncation facts. */
+export interface NormalizedOutput {
+  readonly data: unknown;
+  readonly truncated: boolean;
+  readonly truncation?: TruncationMetadata;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function utf8ByteLength(value: string): number {
+  return Buffer.byteLength(value, 'utf8');
+}
+
+/**
+ * Returns the longest prefix of `value` whose UTF-8 encoding fits `maxBytes`,
+ * never splitting a code point.
+ */
+function utf8Prefix(value: string, maxBytes: number): string {
+  if (maxBytes <= 0) {
+    return '';
+  }
+  if (utf8ByteLength(value) <= maxBytes) {
+    return value;
+  }
+  let result = '';
+  let bytes = 0;
+  for (const char of value) {
+    const size = utf8ByteLength(char);
+    if (bytes + size > maxBytes) {
+      break;
+    }
+    result += char;
+    bytes += size;
+  }
+  return result;
+}
+
+/** Keeps the newest tail within `maxUnits` UTF-16 code units, never splitting a pair. */
+function utf16Tail(value: string, maxUnits: number): { text: string; cut: boolean } {
+  if (value.length <= maxUnits) {
+    return { text: value, cut: false };
+  }
+  const ellipsis = '…';
+  const tailUnits = Math.max(0, maxUnits - ellipsis.length);
+  let start = value.length - tailUnits;
+  const first = value.charCodeAt(start);
+  if (first >= 0xdc00 && first <= 0xdfff) {
+    // Dropping a leading low surrogate would leave an invalid code point.
+    start += 1;
+  }
+  return { text: `${ellipsis}${value.slice(start)}`, cut: true };
+}
+
+function safeSerialize(value: unknown): string {
+  try {
+    const serialized = JSON.stringify(value);
+    return serialized === undefined ? 'null' : serialized;
+  } catch {
+    return '[unserializable payload]';
+  }
+}
+
+function knownBytes(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : fallback;
+}
+
+function continuationFor(data: unknown): string {
+  if (isPlainObject(data)) {
+    const nextCursor = data['nextCursor'];
+    if (
+      (typeof nextCursor === 'string' && nextCursor !== '') ||
+      (typeof nextCursor === 'number' && Number.isFinite(nextCursor))
+    ) {
+      return `Use nextCursor ${JSON.stringify(String(nextCursor))} to request the next page.`;
+    }
+  }
+  return 'not supported';
+}
+
+/**
+ * Normalizes a `get_job_output` reply: `truncated` is always boolean and the
+ * output keeps the newest tail within {@link MAX_JOB_OUTPUT_UNITS}.
+ */
+export function normalizeJobOutput(response: unknown): NormalizedOutput {
+  const base: Record<string, unknown> = isPlainObject(response) ? response : {};
+  const rawOutput = base['output'];
+  const originalOutput =
+    typeof rawOutput === 'string' ? rawOutput : rawOutput == null ? '' : String(rawOutput);
+  const { text: output, cut } = utf16Tail(originalOutput, MAX_JOB_OUTPUT_UNITS);
+  const childTruncated = base['truncated'] === true;
+  const truncated = cut || childTruncated;
+  const data = { ...base, output, truncated };
+  if (!truncated) {
+    return { data, truncated: false };
+  }
+  const returnedBytes = utf8ByteLength(output);
+  const originalBytes = cut
+    ? utf8ByteLength(originalOutput)
+    : knownBytes(base['originalBytes'], returnedBytes);
+  return {
+    data,
+    truncated: true,
+    truncation: {
+      limitBytes: MAX_JOB_OUTPUT_UNITS,
+      originalBytes,
+      returnedBytes,
+      continuation: 'poll gentle_get_job_output to read the newest tail',
+    },
+  };
+}
+
+/** Normalizes a `get_change_diff` reply and caps the diff on a UTF-8 boundary. */
+export function normalizeChangeDiff(
+  response: unknown,
+  request: { readonly root?: string; readonly path?: string },
+): NormalizedOutput {
+  const base: Record<string, unknown> = isPlainObject(response) ? response : {};
+  const root = typeof base['root'] === 'string' ? base['root'] : (request.root ?? '');
+  const path = typeof base['path'] === 'string' ? base['path'] : (request.path ?? '');
+  const rawDiff = base['diff'];
+  const originalDiff =
+    typeof rawDiff === 'string' ? rawDiff : rawDiff == null ? '' : String(rawDiff);
+  const originalBytes = utf8ByteLength(originalDiff);
+  const cut = originalBytes > MAX_DIFF_BYTES;
+  const diff = cut ? utf8Prefix(originalDiff, MAX_DIFF_BYTES) : originalDiff;
+  const returnedBytes = cut ? utf8ByteLength(diff) : originalBytes;
+  const childTruncated = base['truncated'] === true;
+  const truncated = cut || childTruncated;
+  const data = { ...base, root, path, diff, truncated, bytes: returnedBytes };
+  if (!truncated) {
+    return { data, truncated: false };
+  }
+  const reportedOriginal = cut ? originalBytes : knownBytes(base['originalBytes'], returnedBytes);
+  return {
+    data,
+    truncated: true,
+    truncation: {
+      limitBytes: MAX_DIFF_BYTES,
+      originalBytes: reportedOriginal,
+      returnedBytes,
+      continuation: 'not supported',
+    },
+  };
+}
+
+/**
+ * Bounds any other forwarded answer whose serialized JSON exceeds
+ * {@link MAX_FORWARDED_JSON_BYTES}, leaving smaller payloads untouched.
+ */
+export function normalizeForwardedData(method: string, data: unknown): NormalizedOutput {
+  void method;
+  const serialized = safeSerialize(data);
+  const originalBytes = utf8ByteLength(serialized);
+  if (originalBytes <= MAX_FORWARDED_JSON_BYTES) {
+    const childTruncated = isPlainObject(data) && data['truncated'] === true;
+    if (!childTruncated) {
+      return { data, truncated: false };
+    }
+    return {
+      data,
+      truncated: true,
+      truncation: {
+        limitBytes: MAX_FORWARDED_JSON_BYTES,
+        originalBytes: knownBytes(
+          isPlainObject(data) ? data['originalBytes'] : undefined,
+          originalBytes,
+        ),
+        returnedBytes: originalBytes,
+        continuation: continuationFor(data),
+      },
+    };
+  }
+  const preview = utf8Prefix(serialized, MAX_FORWARDED_PREVIEW_BYTES);
+  const returnedBytes = utf8ByteLength(preview);
+  return {
+    data: {
+      truncated: true,
+      preview,
+      originalBytes,
+      limitBytes: MAX_FORWARDED_JSON_BYTES,
+    },
+    truncated: true,
+    truncation: {
+      limitBytes: MAX_FORWARDED_JSON_BYTES,
+      originalBytes,
+      returnedBytes,
+      continuation: continuationFor(data),
+    },
+  };
+}
+
+/** Picks the method-specific normalization, then the generic bound. */
+export function normalizeDesktopOutput(
+  method: string,
+  data: unknown,
+  params: DesktopParams = {},
+): NormalizedOutput {
+  if (method === 'get_job_output') {
+    return normalizeJobOutput(data);
+  }
+  if (method === 'get_change_diff') {
+    const root = params['root'];
+    const path = params['path'];
+    return normalizeChangeDiff(data, {
+      ...(typeof root === 'string' ? { root } : {}),
+      ...(typeof path === 'string' ? { path } : {}),
+    });
+  }
+  return normalizeForwardedData(method, data);
+}

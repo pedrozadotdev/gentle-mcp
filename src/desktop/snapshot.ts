@@ -119,20 +119,26 @@ export function parseSnapshot(
 ): DesktopSnapshot {
   const unparsed = !isPlainObject(data);
   const payload: Record<string, unknown> = unparsed ? {} : (data as Record<string, unknown>);
+  // Current Gentle Shell snapshots wrap sections in `state.session`; legacy
+  // flat payloads keep them at the top level. A non-object `state.session` is
+  // treated as absent so the legacy shape stays readable.
+  const state = payload['state'];
+  const session = isPlainObject(state) ? state['session'] : undefined;
+  const source: Record<string, unknown> = isPlainObject(session) ? session : payload;
   const candidates: readonly DesktopSnapshotSection[] =
     requested.length === 0 ? DESKTOP_SNAPSHOT_SECTIONS : requested;
 
   const sections: Partial<Record<DesktopSnapshotSection, unknown>> = {};
   const missing: DesktopSnapshotSection[] = [];
   for (const section of candidates) {
-    if (Object.hasOwn(payload, section)) {
-      sections[section] = payload[section];
+    if (Object.hasOwn(source, section)) {
+      sections[section] = source[section];
     } else if (requested.length > 0) {
       missing.push(section);
     }
   }
 
-  const rawSeq = payload['seq'];
+  const rawSeq = payload['seq'] !== undefined ? payload['seq'] : payload['sequence'];
   const seq = typeof rawSeq === 'number' && Number.isSafeInteger(rawSeq) ? rawSeq : null;
 
   return {

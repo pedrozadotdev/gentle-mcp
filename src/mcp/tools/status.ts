@@ -106,6 +106,11 @@ async function resolveCapabilities(
         code: 'capability_probe_failed',
         message:
           'the capability probe of this session already failed, so its Desktop RPC surface is unavailable; reopen the session to probe again',
+        capabilities: {
+          state: 'failed',
+          methods: [],
+          events: [],
+        },
       },
     };
   }

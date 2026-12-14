@@ -69,6 +69,38 @@ describe('toToolErrorBody', () => {
     });
   });
 
+  it('copies a desktop capability snapshot only when the error carries one', () => {
+    const capabilities = {
+      state: 'ready' as const,
+      methods: ['capabilities', 'list_jobs'],
+      events: ['session_snapshot'],
+    };
+    const withCapabilities = toToolErrorBody(
+      new DesktopRpcError({
+        code: 'unsupported_method',
+        message: 'not advertised',
+        method: 'set_config',
+        capabilities,
+      }),
+    );
+    expect(withCapabilities).toEqual({
+      code: 'unsupported_method',
+      message: 'not advertised [unsupported_method]',
+      method: 'set_config',
+      outcome: 'not-sent',
+      capabilities,
+    });
+
+    const withoutCapabilities = toToolErrorBody(
+      new DesktopRpcError({
+        code: 'unsupported_method',
+        message: 'not advertised',
+        method: 'set_config',
+      }),
+    );
+    expect(Object.hasOwn(withoutCapabilities, 'capabilities')).toBe(false);
+  });
+
   it('maps a transport and a command refusal with their own codes', () => {
     expect(
       toToolErrorBody(new RpcError({ code: 'invalid_command_input', message: 'bad' })),

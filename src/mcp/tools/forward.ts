@@ -12,6 +12,7 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { DesktopParams } from '../../desktop/envelope.js';
 import type { ToolContext } from '../context.js';
 import { guarded } from '../context.js';
+import { normalizeDesktopOutput } from '../output.js';
 import { toolResultWithSummary } from '../results.js';
 
 /**
@@ -32,6 +33,13 @@ export async function forwardDesktop(
   return guarded(context, async () => {
     const runtime = context.runtimes.runtime(sessionId);
     const data = await runtime.callDesktop(method, params, context.log);
-    return toolResultWithSummary(summary, { sessionId: runtime.id, method, data });
+    const normalized = normalizeDesktopOutput(method, data, params);
+    return toolResultWithSummary(summary, {
+      sessionId: runtime.id,
+      method,
+      data: normalized.data,
+      truncated: normalized.truncated,
+      ...(normalized.truncation === undefined ? {} : { truncation: normalized.truncation }),
+    });
   });
 }
