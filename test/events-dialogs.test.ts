@@ -1,0 +1,691 @@
+import { fileURLToPath } from 'node:url';
+
+import { afterEach, describe, expect, it } from 'vitest';
+
+import type { DialogAnswer } from '../src/events/dialog-frame.js';
+import { SessionDialogs, type DialogTransport } from '../src/events/dialogs.js';
+import { DialogError } from '../src/events/errors.js';
+import type { DialogEvent } from '../src/events/dialog-queue.js';
+import { ProcessTransport } from '../src/transport/index.js';
+import type { TransportEvent } from '../src/transport/index.js';
+import { TransportError } from '../src/transport/errors.js';
+
+const FIXTURE = fileURLToPath(new URL('./fixtures/fake-rpc-child.mjs', import.meta.url));
+
+interface Harness {
+  readonly transport: ProcessTransport;
+  readonly dialogs: SessionDialogs;
+  readonly events: TransportEvent[];
+}
+
+const created: Harness[] = [];
+let requestSeq = 0;
+
+function nextRequestId(prefix: string): string {
+  requestSeq += 1;
+  return `${prefix}-${requestSeq}`;
+}
+
+async function open(
+  options: {
+    readonly sessionId?: string;
+    readonly dialogTimeoutMs?: number;
+    readonly maxPendingDialogs?: number;
+    readonly maxDialogEvents?: number;
+  } = {},
+): Promise<Harness> {
+  const transport = new ProcessTransport({
+    executable: FIXTURE,
+    workspaceRoot: process.cwd(),
+    startupTimeoutMs: 2_000,
+    shutdownGraceMs: 500,
+    killGraceMs: 500,
+    requestTimeoutMs: 2_000,
+  });
+  await transport.start();
+
+  const events: TransportEvent[] = [];
+  transport.subscribe((event) => events.push(event));
+
+  const dialogs = new SessionDialogs({
+    sessionId: options.sessionId ?? 'sess-dialogs',
+    transport,
+    ...(options.dialogTimeoutMs === undefined ? {} : { dialogTimeoutMs: options.dialogTimeoutMs }),
+    ...(options.maxPendingDialogs === undefined
+      ? {}
+      : { maxPendingDialogs: options.maxPendingDialogs }),
+    ...(options.maxDialogEvents === undefined ? {} : { maxDialogEvents: options.maxDialogEvents }),
+  });
+
+  const harness: Harness = { transport, dialogs, events };
+  created.push(harness);
+  return harness;
+}
+
+afterEach(async () => {
+  const openHarness = created.splice(0);
+  for (const harness of openHarness) {
+    harness.dialogs.dispose();
+    await harness.transport.shutdown();
+  }
+});
+
+/** Sends one dialog command to the child. */
+async function sendDialog(harness: Harness, command: Record<string, unknown>): Promise<void> {
+  await harness.transport.send({ type: 'dialog', ...command });
+}
+
+/** Sends several dialogs in one stdout write, as a question batch does. */
+async function sendBatch(
+  harness: Harness,
+  requests: readonly Record<string, unknown>[],
+): Promise<void> {
+  await harness.transport.send({ type: 'dialogs', requests });
+}
+
+/** Asks the child what it actually received on stdin. */
+async function childAnswers(harness: Harness): Promise<readonly Record<string, unknown>[]> {
+  const record = await harness.transport.request({
+    id: nextRequestId('ui-answers'),
+    type: 'ui_answers',
+  });
+  const data = record['data'] as { answers?: readonly Record<string, unknown>[] } | null;
+  return [...(data?.answers ?? [])];
+}
+
+/** The dialog events the controller buffered, in sequence order. */
+function eventsOf(harness: Harness): readonly DialogEvent[] {
+  return harness.dialogs.eventsSince(0).events;
+}
+
+async function rejectsWith(promise: Promise<unknown>, code: string): Promise<DialogError> {
+  const error = await promise.then(
+    () => {
+      throw new Error('the call resolved but a rejection was expected');
+    },
+    (reason: unknown) => reason,
+  );
+  expect(error).toBeInstanceOf(DialogError);
+  expect((error as DialogError).code).toBe(code);
+  return error as DialogError;
+}
+
+describe('dialog answers over the child stdin', () => {
+  it('answers a select dialog once with the exact frame Pi documents', async () => {
+    const harness = await open();
+    await sendDialog(harness, {
+      dialogId: 'q1',
+      method: 'select',
+      title: 'Which branch?',
+      options: ['main', 'feature/x'],
+      timeout: 60_000,
+      extra: {
+        multiSelect: true,
+        toolName: 'ask_user_question',
+        toolCallId: 'call-7',
+        initialValue: 'main',
+      },
+    });
+    await expect.poll(() => harness.dialogs.pendingCount, { timeout: 2_000 }).toBe(1);
+
+    const pending = harness.dialogs.listPending()[0];
+    expect(pending).toMatchObject({
+      id: 'q1',
+      sessionId: 'sess-dialogs',
+      method: 'select',
+      title: 'Which branch?',
+      options: ['main', 'feature/x'],
+      message: null,
+      placeholder: null,
+      prefill: null,
+      advertisedTimeoutMs: 60_000,
+      multiSelect: true,
+      state: 'pending',
+      answer: null,
+      context: { toolName: 'ask_user_question', toolCallId: 'call-7', questionIndex: null },
+      metadata: { initialValue: 'main' },
+    });
+    if (pending === undefined) throw new Error('expected a pending dialog');
+    expect(new Date(pending.deadlineAt).getTime()).toBeGreaterThan(
+      new Date(pending.receivedAt).getTime(),
+    );
+
+    const result = await harness.dialogs.respond('q1', { kind: 'value', value: 'feature/x' });
+
+    expect(result.state).toBe('answered');
+    expect(result.frame).toEqual({
+      type: 'extension_ui_response',
+      id: 'q1',
+      value: 'feature/x',
+    });
+    expect(harness.dialogs.pendingCount).toBe(0);
+    expect(harness.dialogs.get('q1')).toMatchObject({
+      state: 'answered',
+      answer: { kind: 'value', value: 'feature/x' },
+      answerOutcome: 'sent',
+    });
+    expect(await childAnswers(harness)).toEqual([
+      { type: 'extension_ui_response', id: 'q1', value: 'feature/x' },
+    ]);
+    expect(eventsOf(harness).map((event) => [event.kind, event.dialogId])).toEqual([
+      ['admitted', 'q1'],
+      ['answered', 'q1'],
+    ]);
+  });
+
+  it('answers an input dialog with free text and preserves the initial value', async () => {
+    const harness = await open();
+    await sendDialog(harness, {
+      dialogId: 'name',
+      method: 'input',
+      title: 'New branch name',
+      placeholder: 'feature/x',
+      extra: { initialValue: 'main' },
+    });
+    await expect.poll(() => harness.dialogs.pendingCount, { timeout: 2_000 }).toBe(1);
+
+    expect(harness.dialogs.get('name')).toMatchObject({
+      method: 'input',
+      placeholder: 'feature/x',
+      message: null,
+      options: null,
+      metadata: { initialValue: 'main' },
+    });
+
+    await harness.dialogs.respond('name', { kind: 'value', value: 'feat/headless-dialogs' });
+
+    expect(await childAnswers(harness)).toEqual([
+      { type: 'extension_ui_response', id: 'name', value: 'feat/headless-dialogs' },
+    ]);
+  });
+
+  it('writes confirmed and cancelled exactly as Pi documents them', async () => {
+    const harness = await open();
+    await sendDialog(harness, {
+      dialogId: 'c1',
+      method: 'confirm',
+      title: 'Proceed?',
+      message: 'This rewrites history.',
+    });
+    await sendDialog(harness, {
+      dialogId: 'c2',
+      method: 'confirm',
+      title: 'Delete the branch?',
+      message: 'It cannot be recovered.',
+    });
+    await expect.poll(() => harness.dialogs.pendingCount, { timeout: 2_000 }).toBe(2);
+
+    const first = await harness.dialogs.respond('c1', { kind: 'confirm', confirmed: false });
+    const second = await harness.dialogs.respond('c2', { kind: 'cancel' });
+
+    // The exact key sets matter: Pi's union has no extra field to carry.
+    expect(Object.keys(first.frame).sort()).toEqual(['confirmed', 'id', 'type']);
+    expect(Object.keys(second.frame).sort()).toEqual(['cancelled', 'id', 'type']);
+    expect(await childAnswers(harness)).toEqual([
+      { type: 'extension_ui_response', id: 'c1', confirmed: false },
+      { type: 'extension_ui_response', id: 'c2', cancelled: true },
+    ]);
+    expect(harness.dialogs.get('c1')?.state).toBe('answered');
+    expect(harness.dialogs.get('c2')?.state).toBe('cancelled');
+  });
+
+  it('answers every dialog of one batch independently, out of order', async () => {
+    const harness = await open();
+    await sendBatch(harness, [
+      {
+        type: 'extension_ui_request',
+        id: 'b1',
+        method: 'select',
+        title: 'First',
+        options: ['a', 'b'],
+      },
+      {
+        type: 'extension_ui_request',
+        id: 'b2',
+        method: 'select',
+        title: 'Second',
+        options: ['c', 'd'],
+      },
+      { type: 'extension_ui_request', id: 'b3', method: 'input', title: 'Third' },
+    ]);
+    await expect.poll(() => harness.dialogs.pendingCount, { timeout: 2_000 }).toBe(3);
+    expect(harness.dialogs.listPending().map((dialog) => dialog.id)).toEqual(['b1', 'b2', 'b3']);
+
+    await harness.dialogs.respond('b2', { kind: 'value', value: 'd' });
+    await harness.dialogs.respond('b1', { kind: 'value', value: 'a' });
+    await harness.dialogs.respond('b3', { kind: 'value', value: 'third answer' });
+
+    // A multi-select flow is a sequence of independent select requests; each one
+    // is answered with its own single value and its own id.
+    expect(await childAnswers(harness)).toEqual([
+      { type: 'extension_ui_response', id: 'b2', value: 'd' },
+      { type: 'extension_ui_response', id: 'b1', value: 'a' },
+      { type: 'extension_ui_response', id: 'b3', value: 'third answer' },
+    ]);
+    expect(harness.dialogs.pendingCount).toBe(0);
+    expect(eventsOf(harness).map((event) => event.kind)).toEqual([
+      'admitted',
+      'admitted',
+      'admitted',
+      'answered',
+      'answered',
+      'answered',
+    ]);
+  });
+
+  it('refuses a duplicate or late answer without writing a second frame', async () => {
+    const harness = await open();
+    await sendDialog(harness, {
+      dialogId: 'once',
+      method: 'select',
+      title: 'Pick',
+      options: ['Allow', 'Deny'],
+    });
+    await expect.poll(() => harness.dialogs.pendingCount, { timeout: 2_000 }).toBe(1);
+    await harness.dialogs.respond('once', { kind: 'value', value: 'Allow' });
+
+    const duplicate = await rejectsWith(
+      harness.dialogs.respond('once', { kind: 'value', value: 'Deny' }),
+      'dialog_already_answered',
+    );
+    expect(duplicate.dialogState).toBe('answered');
+    expect(await childAnswers(harness)).toHaveLength(1);
+
+    const cancelled = await open();
+    await sendDialog(cancelled, {
+      dialogId: 'gone',
+      method: 'confirm',
+      title: 'Proceed?',
+      message: 'Now?',
+    });
+    await expect.poll(() => cancelled.dialogs.pendingCount, { timeout: 2_000 }).toBe(1);
+    await cancelled.dialogs.respond('gone', { kind: 'cancel' });
+
+    const late = await rejectsWith(
+      cancelled.dialogs.respond('gone', { kind: 'confirm', confirmed: true }),
+      'dialog_already_answered',
+    );
+    expect(late.dialogState).toBe('cancelled');
+    expect(await childAnswers(cancelled)).toEqual([
+      { type: 'extension_ui_response', id: 'gone', cancelled: true },
+    ]);
+  });
+
+  it('refuses a mismatched answer without consuming the dialog', async () => {
+    const harness = await open();
+    await sendDialog(harness, {
+      dialogId: 'pick',
+      method: 'select',
+      title: 'Pick',
+      options: ['Allow', 'Deny'],
+    });
+    await expect.poll(() => harness.dialogs.pendingCount, { timeout: 2_000 }).toBe(1);
+
+    const mismatch = await rejectsWith(
+      harness.dialogs.respond('pick', { kind: 'confirm', confirmed: true }),
+      'invalid_dialog_answer',
+    );
+    expect(mismatch.dialogId).toBe('pick');
+    const unknownLabel = await rejectsWith(
+      harness.dialogs.respond('pick', { kind: 'value', value: 'Maybe' }),
+      'invalid_dialog_answer',
+    );
+    expect(unknownLabel.message).toContain('not one of the options');
+    expect(harness.dialogs.pendingCount).toBe(1);
+    expect(await childAnswers(harness)).toEqual([]);
+
+    // The dialog was never consumed, so the correct answer still goes through.
+    await harness.dialogs.respond('pick', { kind: 'value', value: 'Deny' });
+    expect(await childAnswers(harness)).toEqual([
+      { type: 'extension_ui_response', id: 'pick', value: 'Deny' },
+    ]);
+  });
+});
+
+describe('dialog expiry and admission limits', () => {
+  it('expires a dialog by deadline and never answers it', async () => {
+    const harness = await open({ dialogTimeoutMs: 40 });
+    await sendDialog(harness, {
+      dialogId: 'slow',
+      method: 'confirm',
+      title: 'Proceed?',
+      message: 'Quickly.',
+    });
+
+    await expect
+      .poll(() => eventsOf(harness).some((event) => event.kind === 'expired'), { timeout: 2_000 })
+      .toBe(true);
+    expect(harness.dialogs.listPending()).toEqual([]);
+    expect(harness.dialogs.get('slow')?.state).toBe('expired');
+
+    const expired = await rejectsWith(
+      harness.dialogs.respond('slow', { kind: 'confirm', confirmed: true }),
+      'dialog_expired',
+    );
+    expect(expired.dialogState).toBe('expired');
+    // Expiry is a state, never an answer: nothing reached the child.
+    expect(await childAnswers(harness)).toEqual([]);
+    expect(eventsOf(harness).map((event) => event.kind)).toEqual(['admitted', 'expired']);
+  });
+
+  it('honours a timeout the child advertises even when the server bound is longer', async () => {
+    const harness = await open({ dialogTimeoutMs: 60_000 });
+    await sendDialog(harness, {
+      dialogId: 'short',
+      method: 'input',
+      title: 'Name',
+      timeout: 30,
+    });
+
+    await expect
+      .poll(() => harness.dialogs.get('short')?.state, { timeout: 2_000 })
+      .toBe('expired');
+    const view = harness.dialogs.get('short');
+    if (view === null) throw new Error('expected the dialog to be retained');
+    expect(view.advertisedTimeoutMs).toBe(30);
+    expect(new Date(view.deadlineAt).getTime() - new Date(view.receivedAt).getTime()).toBe(30);
+  });
+
+  it('reports an untrackable request instead of hiding it', async () => {
+    const harness = await open();
+    await harness.transport.send({
+      type: 'emit',
+      record: {
+        type: 'extension_ui_request',
+        id: 'bad-options',
+        method: 'select',
+        title: 'Pick',
+        options: [],
+      },
+    });
+    await expect.poll(() => eventsOf(harness).length, { timeout: 2_000 }).toBe(1);
+
+    const refused = eventsOf(harness)[0];
+    expect(refused?.kind).toBe('refused');
+    expect(refused?.refusal).toMatchObject({
+      code: 'invalid_request',
+      dialogId: 'bad-options',
+      method: 'select',
+    });
+    expect(harness.dialogs.pendingCount).toBe(0);
+    expect(harness.dialogs.get('bad-options')).toBeNull();
+
+    // A fire-and-forget request is not a question and is not a refusal either.
+    await harness.transport.send({
+      type: 'emit',
+      record: {
+        type: 'extension_ui_request',
+        id: 'note',
+        method: 'notify',
+        message: 'heads up',
+      },
+    });
+    await childAnswers(harness); // a FIFO barrier: the child processed the notify
+    expect(eventsOf(harness)).toHaveLength(1);
+
+    await harness.transport.send({
+      type: 'emit',
+      record: {
+        type: 'extension_ui_request',
+        id: 'unknown',
+        method: 'teleport',
+        title: 'Nowhere',
+      },
+    });
+    await expect.poll(() => eventsOf(harness).length, { timeout: 2_000 }).toBe(2);
+    expect(eventsOf(harness)[1]?.refusal?.code).toBe('unsupported_method');
+
+    await sendDialog(harness, {
+      dialogId: 'twice',
+      method: 'confirm',
+      title: 'Proceed?',
+      message: 'Once.',
+    });
+    await expect.poll(() => harness.dialogs.pendingCount, { timeout: 2_000 }).toBe(1);
+    await sendDialog(harness, {
+      dialogId: 'twice',
+      method: 'confirm',
+      title: 'Proceed again?',
+      message: 'Twice.',
+    });
+    await expect
+      .poll(() => eventsOf(harness).filter((event) => event.kind === 'refused').length, {
+        timeout: 2_000,
+      })
+      .toBe(3);
+    expect(harness.dialogs.get('twice')?.title).toBe('Proceed?');
+    expect(eventsOf(harness).at(-1)?.refusal?.code).toBe('duplicate_id');
+    expect(harness.dialogs.pendingCount).toBe(1);
+
+    await harness.dialogs.respond('twice', { kind: 'cancel' });
+    expect(await childAnswers(harness)).toEqual([
+      { type: 'extension_ui_response', id: 'twice', cancelled: true },
+    ]);
+  });
+
+  it('reports a full pending table without discarding or answering', async () => {
+    const harness = await open({ maxPendingDialogs: 2 });
+    await sendBatch(harness, [
+      { type: 'extension_ui_request', id: 'd1', method: 'select', title: 'One', options: ['a'] },
+      { type: 'extension_ui_request', id: 'd2', method: 'select', title: 'Two', options: ['a'] },
+      { type: 'extension_ui_request', id: 'd3', method: 'select', title: 'Three', options: ['a'] },
+    ]);
+    await expect.poll(() => eventsOf(harness).length, { timeout: 2_000 }).toBe(3);
+
+    expect(harness.dialogs.pendingCount).toBe(2);
+    expect(harness.dialogs.listPending().map((dialog) => dialog.id)).toEqual(['d1', 'd2']);
+    const refused = eventsOf(harness).find((event) => event.kind === 'refused');
+    expect(refused?.refusal).toMatchObject({ code: 'capacity_exceeded', dialogId: 'd3' });
+    expect(harness.dialogs.snapshot()).toMatchObject({ pending: 2, capacityExceeded: 1 });
+    expect(harness.dialogs.get('d3')).toBeNull();
+    await rejectsWith(
+      harness.dialogs.respond('d3', { kind: 'value', value: 'a' }),
+      'dialog_not_found',
+    );
+    expect(await childAnswers(harness)).toEqual([]);
+
+    await harness.dialogs.respond('d1', { kind: 'value', value: 'a' });
+    expect(await childAnswers(harness)).toEqual([
+      { type: 'extension_ui_response', id: 'd1', value: 'a' },
+    ]);
+  });
+});
+
+describe('waiting for dialogs', () => {
+  it('resolves a wait that was already running when a dialog arrived', async () => {
+    const harness = await open();
+    const waiting = harness.dialogs.waitForChange({ timeoutMs: 2_000 });
+
+    await sendDialog(harness, {
+      dialogId: 'waited',
+      method: 'confirm',
+      title: 'Proceed?',
+      message: 'Arrived while waiting.',
+    });
+
+    const result = await waiting;
+    expect(result.kind).toBe('events');
+    if (result.kind !== 'events') return;
+    expect(result.events.map((event) => [event.kind, event.dialogId])).toEqual([
+      ['admitted', 'waited'],
+    ]);
+    expect(result.closed).toBe(false);
+
+    const idle = await harness.dialogs.waitForChange({
+      afterSeq: result.nextSeq,
+      timeoutMs: 20,
+    });
+    expect(idle.kind).toBe('timeout');
+    expect(idle.nextSeq).toBe(result.nextSeq);
+
+    const controller = new AbortController();
+    const aborted = harness.dialogs.waitForChange({
+      afterSeq: result.nextSeq,
+      timeoutMs: 2_000,
+      signal: controller.signal,
+    });
+    controller.abort();
+    expect((await aborted).kind).toBe('aborted');
+    expect(harness.dialogs.get('waited')?.state).toBe('pending');
+  });
+
+  it('closes pending dialogs when the child exits and refuses their answers', async () => {
+    const harness = await open();
+    await sendDialog(harness, {
+      dialogId: 'orphan',
+      method: 'select',
+      title: 'Pick',
+      options: ['a'],
+    });
+    await expect.poll(() => harness.dialogs.pendingCount, { timeout: 2_000 }).toBe(1);
+
+    await harness.transport.send({ type: 'exit' });
+    await expect.poll(() => harness.dialogs.closure, { timeout: 2_000 }).not.toBeNull();
+
+    expect(harness.dialogs.closure?.reason).toBe('the session child exited');
+    expect(harness.dialogs.get('orphan')?.state).toBe('closed');
+    const refused = await rejectsWith(
+      harness.dialogs.respond('orphan', { kind: 'value', value: 'a' }),
+      'dialog_session_closed',
+    );
+    expect(refused.dialogState).toBe('closed');
+
+    const afterExit = await harness.dialogs.waitForChange({ timeoutMs: 50 });
+    expect(afterExit.kind).toBe('closed');
+    expect(afterExit.closed).toBe(true);
+  });
+
+  it('keeps each session\u2019s pending table and answers separate', async () => {
+    const first = await open({ sessionId: 'sess-a' });
+    const second = await open({ sessionId: 'sess-b' });
+
+    await sendDialog(first, {
+      dialogId: 'shared-id',
+      method: 'select',
+      title: 'Pick',
+      options: ['a', 'b'],
+    });
+    await expect.poll(() => first.dialogs.pendingCount, { timeout: 2_000 }).toBe(1);
+
+    expect(second.dialogs.pendingCount).toBe(0);
+    expect(second.dialogs.get('shared-id')).toBeNull();
+    await rejectsWith(
+      second.dialogs.respond('shared-id', { kind: 'value', value: 'a' }),
+      'dialog_not_found',
+    );
+    expect(await childAnswers(first)).toEqual([]);
+    expect(await childAnswers(second)).toEqual([]);
+
+    await first.dialogs.respond('shared-id', { kind: 'value', value: 'a' });
+    expect(await childAnswers(first)).toEqual([
+      { type: 'extension_ui_response', id: 'shared-id', value: 'a' },
+    ]);
+    expect(await childAnswers(second)).toEqual([]);
+  });
+});
+
+describe('answer delivery failures', () => {
+  interface FakeHarness {
+    readonly transport: DialogTransport;
+    emit(record: Record<string, unknown>): void;
+    failWith(error: TransportError | null): void;
+    readonly attempts: readonly Record<string, unknown>[];
+  }
+
+  function fakeTransport(): FakeHarness {
+    const handlers = new Set<(event: TransportEvent) => void>();
+    const attempts: Record<string, unknown>[] = [];
+    let failure: TransportError | null = null;
+    const transport: DialogTransport = {
+      send: (frame) => {
+        attempts.push(frame);
+        return failure === null ? Promise.resolve() : Promise.reject(failure);
+      },
+      subscribe: (handler) => {
+        handlers.add(handler);
+        return () => {
+          handlers.delete(handler);
+        };
+      },
+    };
+    return {
+      transport,
+      emit: (record) => {
+        for (const handler of handlers) handler({ kind: 'record', record });
+      },
+      failWith: (error) => {
+        failure = error;
+      },
+      attempts,
+    };
+  }
+
+  function openFake(sessionId: string): { fake: FakeHarness; dialogs: SessionDialogs } {
+    const fake = fakeTransport();
+    const dialogs = new SessionDialogs({
+      sessionId,
+      transport: fake.transport,
+      now: () => new Date(),
+    });
+    fake.emit({
+      type: 'extension_ui_request',
+      id: 'q1',
+      method: 'confirm',
+      title: 'Proceed?',
+      message: 'Really?',
+    });
+    return { fake, dialogs };
+  }
+
+  it('returns a provably unsent dialog to pending', async () => {
+    const { fake, dialogs } = openFake('sess-write-failed');
+    fake.failWith(new TransportError({ code: 'not_ready', message: 'the child is not ready' }));
+
+    const failed = await rejectsWith(
+      dialogs.respond('q1', { kind: 'confirm', confirmed: true }),
+      'dialog_write_failed',
+    );
+    expect(failed.outcome).toBe('not-sent');
+    expect(dialogs.get('q1')?.state).toBe('pending');
+    expect(fake.attempts).toHaveLength(1);
+
+    fake.failWith(null);
+    const answer: DialogAnswer = { kind: 'confirm', confirmed: true };
+    await dialogs.respond('q1', answer);
+    expect(fake.attempts).toEqual([
+      { type: 'extension_ui_response', id: 'q1', confirmed: true },
+      { type: 'extension_ui_response', id: 'q1', confirmed: true },
+    ]);
+    expect(dialogs.get('q1')?.answerOutcome).toBe('sent');
+    dialogs.close();
+  });
+
+  it('consumes a dialog whose delivery is unknown and never retries it', async () => {
+    const { fake, dialogs } = openFake('sess-write-unknown');
+    fake.failWith(
+      new TransportError({ code: 'write_timeout', message: 'the write may have been applied' }),
+    );
+
+    const unknown = await rejectsWith(
+      dialogs.respond('q1', { kind: 'confirm', confirmed: true }),
+      'dialog_write_unknown',
+    );
+    expect(unknown.outcome).toBe('unknown');
+    expect(dialogs.get('q1')).toMatchObject({
+      state: 'answered',
+      answerOutcome: 'unknown',
+    });
+    expect(fake.attempts).toHaveLength(1);
+
+    await rejectsWith(
+      dialogs.respond('q1', { kind: 'confirm', confirmed: true }),
+      'dialog_already_answered',
+    );
+    expect(fake.attempts).toHaveLength(1);
+    expect(dialogs.eventsSince(0).events.map((event) => event.kind)).toEqual([
+      'admitted',
+      'answer_unknown',
+    ]);
+    dialogs.close();
+  });
+});

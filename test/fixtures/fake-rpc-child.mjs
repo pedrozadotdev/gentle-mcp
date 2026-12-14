@@ -22,6 +22,13 @@
  * - `--ignore-signals` ignores both stdin EOF and SIGTERM, which is the only way
  *   to reach the forced-termination branch.
  *
+ * - `dialog` emits an `extension_ui_request` with the requested method, and
+ *   `dialogs` emits several in one write, so multi-question sequences and
+ *   out-of-order answers are observable.
+ * - `ui_answers` reports every `extension_ui_response` the child received, and
+ *   each one is echoed as a `dialog_answer` event, so a test can prove the exact
+ *   frame that reached stdin.
+ *
  * Diagnostics go to stderr only; stdout carries protocol records only.
  */
 
@@ -39,6 +46,9 @@ function argValue(name) {
 }
 
 const globalDelayMs = Number(argValue('--delay') ?? 0);
+
+/** Every `extension_ui_response` the fixture received, in arrival order. */
+const uiAnswers = [];
 
 process.stdin.setEncoding('utf8');
 
@@ -65,6 +75,15 @@ function respond(command, data) {
 
 function handle(command) {
   const delayMs = Number(command.delayMs ?? globalDelayMs);
+
+  // Answers to a dialog come back on stdin with no command envelope, exactly as a
+  // real RPC host sends them. Echo the received frame so a test can prove what
+  // reached the child, and keep the record for the `ui_answers` query.
+  if (command.type === 'extension_ui_response') {
+    uiAnswers.push(command);
+    write({ type: 'event', name: 'dialog_answer', answer: command });
+    return;
+  }
 
   switch (command.type) {
     case 'probe':
@@ -169,13 +188,46 @@ function handle(command) {
       return;
     }
 
-    case 'dialog':
-      write({
+    case 'dialog': {
+      const method = command.method ?? 'confirm';
+      const request = {
         type: 'extension_ui_request',
         id: command.dialogId ?? 'dialog-1',
-        method: 'confirm',
-        title: 'Proceed?',
-      });
+        method,
+        title: command.title ?? 'Proceed?',
+      };
+      if (method === 'select') request.options = command.options ?? ['Allow', 'Deny'];
+      if (method === 'input' && command.placeholder !== undefined) {
+        request.placeholder = command.placeholder;
+      }
+      if (method === 'editor' && command.prefill !== undefined) {
+        request.prefill = command.prefill;
+      }
+      if (method === 'confirm' && command.message !== undefined) {
+        request.message = command.message;
+      }
+      if (command.timeout !== undefined) request.timeout = command.timeout;
+      if (command.extra !== undefined) Object.assign(request, command.extra);
+      write(request);
+      return;
+    }
+
+    case 'dialogs': {
+      // Several requests in one write: a multi-question batch, or two dialogs that
+      // must be answerable out of order.
+      const requests = Array.isArray(command.requests) ? command.requests : [];
+      const lines = requests.map((request) => JSON.stringify(request));
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+
+    case 'emit':
+      // Writes one record verbatim, including a deliberately malformed UI request.
+      write(command.record);
+      return;
+
+    case 'ui_answers':
+      respond(command, { count: uiAnswers.length, answers: [...uiAnswers] });
       return;
 
     case 'stderr':
