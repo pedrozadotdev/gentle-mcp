@@ -1,13 +1,18 @@
 # gentle-mcp architecture
 
-> **Status: Wave 2 — transport, sessions, and the Pi RPC command plane implemented.**
+> **Status: Wave 2 — transport, sessions, the Pi RPC command plane, and the Desktop RPC client
+> implemented.**
 > `src/transport/` is implemented as a library module by issue #2: the managed child-process
 > transport that owns spawning, JSONL framing, request correlation, event routing, and shutdown.
 > `src/sessions/` is implemented as a library module by issue #3: the registry that mints session
 > ids, enforces the workspace allow-list, gates every spawn on the version probe, and owns
 > per-session lifecycle. `src/rpc/` is implemented as a library module by issue #4: the Pi RPC
 > command client that submits `prompt`, `steer`, and `abort`, reads `get_state`, and reports
-> acceptance rather than completion. Every other runtime component described here is still planned.
+> acceptance rather than completion. `src/desktop/` is implemented as a library module by issue #5:
+> the Gentle Shell Desktop RPC client that discovers a session's advertised methods and events,
+> correlates the domain reply by the inner `requestId` on `setWidget` records, keeps a bounded
+> pending table with deadlines and cancellation, and tracks the `session_snapshot` sequence. Every
+> other runtime component described here is still planned.
 > Issue #1 delivered the design, the supported Gentle Shell contract, and the package skeleton (a
 > bare stdio MCP server plus configuration and compatibility parsing).
 >
@@ -20,8 +25,9 @@
 > - `shipped (Wave 1, #3)` — present in this repository under `src/sessions/`; the binary does not
 >   wire it up yet, and the MCP surface that drives it is #8.
 > - `shipped (Wave 2, #4)` — present in this repository under `src/rpc/` as the Pi RPC command
->   client; the Desktop RPC half and its capability discovery are still #5, and the binary does not
->   wire it up yet.
+>   client; the binary does not wire it up yet.
+> - `shipped (Wave 2, #5)` — present in this repository under `src/desktop/` as the Desktop RPC
+>   client with mandatory capability discovery; the binary does not wire it up yet.
 > - `planned (#N)` — not implemented; the named roadmap issue delivers it.
 >
 > Related documents: [`./protocols.md`](./protocols.md) owns wire-level detail (frames,
@@ -90,20 +96,21 @@ until the release issue #13.
 
 The module layout mirrors the roadmap waves. Wave 0 delivered exactly three source modules —
 `src/index.ts`, `src/config.ts`, `src/compat.ts` — plus the package and tooling configuration;
-Wave 1 (#2) adds `src/transport/` and (#3) `src/sessions/` as library modules, and Wave 2 (#4) adds
-the Pi RPC half of `src/rpc/`. The remaining directory rows below are **planned and do not exist
-yet**; nothing may import them until the named issue lands.
+Wave 1 (#2) adds `src/transport/` and (#3) `src/sessions/` as library modules, and Wave 2 adds
+`src/rpc/` (#4) and `src/desktop/` (#5) as library modules. The remaining directory rows below are
+**planned and do not exist yet**; nothing may import them until the named issue lands.
 
-| Module           | Single responsibility                                                                                                                                                                                                                               | MUST NOT                                                                                                                                                          | Delivered by                                                        |
-| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
-| `src/index.ts`   | Bin entry and composition root: read config, build the `McpServer`, connect `StdioServerTransport`, report configuration errors on stderr, install signal handlers for shutdown. Tool registration is planned.                                      | Parse child protocol frames; write anything other than MCP frames to stdout; contain business logic.                                                              | shipped (Wave 0) bare stdio server; tool surface `planned (#8, #9)` |
-| `src/config.ts`  | Parse and validate the environment-driven configuration: Wave 0 covers `GENTLE_SHELL_BIN`, `GENTLE_MCP_LOG_LEVEL`, and `GENTLE_MCP_WORKSPACE_ROOTS`; resource limits and the child environment allow-list arrive with the issues that consume them. | Spawn processes; read protocol or session state; default a security-relevant setting to a permissive value.                                                       | shipped (Wave 0)                                                    |
-| `src/compat.ts`  | Parse the `gentle-shell --version --json` probe (`gentle-shell.version/v1`) and produce a compatibility verdict with an actionable diagnostic.                                                                                                      | Spawn a session; interpret protocol frames; guess when the probe output is missing or unparseable.                                                                | shipped (Wave 0)                                                    |
-| `src/transport/` | Own exactly one child process: spawn, JSONL framing on stdin/stdout, stderr capture, write queue, exit and error observation.                                                                                                                       | Correlate the wire-level `id` ↔ `response` pairing and own the §4.2 process state; it MUST NOT interpret command semantics, derive task state, or answer dialogs. | `shipped (Wave 1, #2)`                                              |
-| `src/rpc/`       | Pi RPC command client (outer `id` correlation): validate `prompt`/`steer`/`abort`/`get_state`, build the documented frames, and project each answer into an acceptance result. Desktop RPC client and runtime capability discovery join it in #5.   | Spawn or kill children; mint session ids; answer dialogs; turn acceptance into completion; assume a Desktop RPC method exists.                                    | `shipped (Wave 2, #4)` Pi client; Desktop RPC `planned (#5)`        |
-| `src/sessions/`  | Session registry and workspace lifecycle: mint ids, bind workspace root + child + lifecycle token, derive the per-session state from transport evidence, tear down.                                                                                 | Decide dialog answers; infer task completion; share one child between sessions.                                                                                   | `shipped (Wave 1, #3)`                                              |
-| `src/tools/`     | One thin MCP tool per operation: zod input schema, session resolution, delegation to sessions/rpc/events, typed result.                                                                                                                             | Turn `unknown` into success; hide retries; fabricate consent or completion.                                                                                       | `planned (#8, #9)`                                                  |
-| `src/events/`    | Per-session ordered event stream with sequence numbers, bounded buffers and loss accounting, pending-dialog table, wait primitives, status snapshots.                                                                                               | Block the child stdout reader on a slow MCP client; drop a dialog silently; buffer without a bound.                                                               | `planned (#7; dialog transport #6)`                                 |
+| Module           | Single responsibility                                                                                                                                                                                                                                                                                                                   | MUST NOT                                                                                                                                                                  | Delivered by                                                        |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| `src/index.ts`   | Bin entry and composition root: read config, build the `McpServer`, connect `StdioServerTransport`, report configuration errors on stderr, install signal handlers for shutdown. Tool registration is planned.                                                                                                                          | Parse child protocol frames; write anything other than MCP frames to stdout; contain business logic.                                                                      | shipped (Wave 0) bare stdio server; tool surface `planned (#8, #9)` |
+| `src/config.ts`  | Parse and validate the environment-driven configuration: Wave 0 covers `GENTLE_SHELL_BIN`, `GENTLE_MCP_LOG_LEVEL`, and `GENTLE_MCP_WORKSPACE_ROOTS`; resource limits and the child environment allow-list arrive with the issues that consume them.                                                                                     | Spawn processes; read protocol or session state; default a security-relevant setting to a permissive value.                                                               | shipped (Wave 0)                                                    |
+| `src/compat.ts`  | Parse the `gentle-shell --version --json` probe (`gentle-shell.version/v1`) and produce a compatibility verdict with an actionable diagnostic.                                                                                                                                                                                          | Spawn a session; interpret protocol frames; guess when the probe output is missing or unparseable.                                                                        | shipped (Wave 0)                                                    |
+| `src/transport/` | Own exactly one child process: spawn, JSONL framing on stdin/stdout, stderr capture, write queue, exit and error observation.                                                                                                                                                                                                           | Correlate the wire-level `id` ↔ `response` pairing and own the §4.2 process state; it MUST NOT interpret command semantics, derive task state, or answer dialogs.         | `shipped (Wave 1, #2)`                                              |
+| `src/rpc/`       | Pi RPC command client (outer `id` correlation): validate `prompt`/`steer`/`abort`/`get_state`, build the documented frames, and project each answer into an acceptance result.                                                                                                                                                          | Spawn or kill children; mint session ids; answer dialogs; turn acceptance into completion; assume a Desktop RPC method exists.                                            | `shipped (Wave 2, #4)`                                              |
+| `src/desktop/`   | Gentle Shell Desktop RPC client: typed envelope and local refusals, mandatory capability discovery and per-session gating, inner `requestId` correlation of asynchronous `setWidget` replies, bounded pending table with deadlines and cancellation, snapshot model, and the `session_snapshot` sequence with gap reporting and resync. | Write a `setWidget` record or any `extension_ui_request`; read the outer Pi response as the domain result; assume a method exists; infer support from the schema version. | `shipped (Wave 2, #5)`                                              |
+| `src/sessions/`  | Session registry and workspace lifecycle: mint ids, bind workspace root + child + lifecycle token, derive the per-session state from transport evidence, tear down.                                                                                                                                                                     | Decide dialog answers; infer task completion; share one child between sessions.                                                                                           | `shipped (Wave 1, #3)`                                              |
+| `src/tools/`     | One thin MCP tool per operation: zod input schema, session resolution, delegation to sessions/rpc/events, typed result.                                                                                                                                                                                                                 | Turn `unknown` into success; hide retries; fabricate consent or completion.                                                                                               | `planned (#8, #9)`                                                  |
+| `src/events/`    | Per-session ordered event stream with sequence numbers, bounded buffers and loss accounting, pending-dialog table, wait primitives, status snapshots.                                                                                                                                                                                   | Block the child stdout reader on a slow MCP client; drop a dialog silently; buffer without a bound.                                                                       | `planned (#7; dialog transport #6)`                                 |
 
 Dependency direction (binding, not a suggestion):
 
@@ -599,6 +606,8 @@ payload, and never turns a spawn error, a timeout, or a non-zero exit into a ver
 exposes the probe as a constructor seam (`probe`), whose only legitimate replacement is a verdict
 the caller already holds; there is no flag that skips the gate. The verdict is
 recorded on the session and reported in its snapshot. Desktop RPC capability discovery is a
-separate, per-session runtime step (#5): it answers "which optional methods does this child
-advertise", not "is this version supported". Version gating is not replaced by discovery, and
+separate, per-session runtime step (#5), shipped in `src/desktop/client.ts`
+(`shipped (Wave 2, #5)`): it answers "which optional methods does this child advertise", not "is
+this version supported". Until it succeeds the client refuses every method except `capabilities`,
+and an unadvertised method is refused locally. Version gating is not replaced by discovery, and
 discovery is never assumed to succeed.

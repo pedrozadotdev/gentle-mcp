@@ -20,9 +20,16 @@ exactly one child per session, derives the session state from transport evidence
 waiters, and shuts down idempotently. `src/rpc/` turns `prompt`, `steer`, `abort`, and `get_state`
 into the documented Pi RPC frames, validates input without rewriting a single byte of the message,
 mints one request id per command, and reports `accepted`, `rejected`, `observed`, or `unknown` — an
-accepted prompt is acceptance, never completion. The binary does **not** wire any of these modules
-up yet — the MCP tool surface is issue #8 — so there is still **no working bridge from this
-checkout**: the binary starts an MCP server over stdio and registers zero tools.
+accepted prompt is acceptance, never completion. `src/desktop/` speaks the Desktop RPC protocol
+through that transport: it builds and validates the request envelope (including the 64 KiB cap)
+before anything is written, discovers the session's methods and events with `capabilities` and
+refuses every other method until discovery succeeds, correlates the domain reply by the inner
+`requestId` on `setWidget` records while reading the outer Pi response as command acceptance only,
+bounds and times out pending calls, retrieves snapshots with a caller chosen section selection, and
+tracks the `session_snapshot` event sequence with explicit gap reporting and snapshot resync. The
+binary does **not** wire any of these modules up yet — the MCP tool surface is issue #8 — so there
+is still **no working bridge from this checkout**: the binary starts an MCP server over stdio and
+registers zero tools.
 
 Design and policy documents live in [`docs/`](docs/): architecture, protocol, and security. They
 describe shipped transport behaviour alongside the target design of the later waves.

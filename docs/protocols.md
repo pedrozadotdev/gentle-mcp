@@ -1,12 +1,17 @@
 # Protocol contract
 
-> **Status: Wave 1 — JSONL transport shipped.** The transport plane in `src/transport/`
-> (issue #2) implements the framing rules of §3.1, the generic outer `id` → `response` pairing of
-> §6 without interpreting any command, and the desync and partial-line rows of the failure
-> matrix. Everything above the transport plane — the Desktop RPC client, the event router,
-> dialogs, and the tool surface — is not implemented yet. Read `./architecture.md` for process
-> ownership and event routing, and `./security.md` for trust boundaries and the stdio transport
-> model.
+> **Status: Wave 2 — JSONL transport, Pi RPC command plane, and Desktop RPC client shipped.** The transport plane in
+> `src/transport/` (issue #2) implements the framing rules of §3.1, the generic outer `id` →
+> `response` pairing of §6 without interpreting any command, and the desync and partial-line rows
+> of the failure matrix. The Pi RPC command plane in `src/rpc/` (issue #4) implements §2-§4 on top of
+> it, reporting command acceptance instead of completion. The Desktop RPC client in `src/desktop/`
+> (issue #5) implements §5-§8: the
+> typed envelope and its local refusals, mandatory per-session capability discovery and gating,
+> inner `requestId` correlation of asynchronous `setWidget` replies, a bounded pending table with
+> deadlines and cancellation, the snapshot model, and the `session_snapshot` sequence and gap
+> reporting. Everything above it — the event router, dialogs, and the tool surface — is not
+> implemented yet. Read `./architecture.md` for process ownership and event routing, and
+> `./security.md` for trust boundaries and the stdio transport model.
 
 This document is the contract a `gentle-mcp` implementer codes against. It defines two
 protocols that are **not** interchangeable, and two correlation layers that must never be
