@@ -142,6 +142,41 @@ in-scope hardening, not as a Judgment Day fix batch:
   says "desktop types".
 - `JD-A-014` — two runtime assertions only re-state that `tsc` accepted a type.
 
+## Adversarial hardening pass (PR #21)
+
+A second adversarial pass ran on `19e1a34` across six areas: loss-history expiration, task
+lifecycle and process exit, run identity and isolation, Desktop RPC recovery, dialog/overflow
+semantics, and final verification. Four defects were confirmed with failing tests before their fix;
+the rest of the areas were verified and pinned by new regression tests.
+
+| ID    | Severity | Finding                                                                                                                                                                             | Resolution                                                                                                                                                                                                 |
+| ----- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| H-1   | CRITICAL | The loss history keeps 32 ranges; a 33rd distinct range shifted the oldest out, so a caller whose cursor predated it received a `lost` list with no signal that it was incomplete — an apparently complete replay after real loss. | `#forgottenThrough` latches the highest forgotten sequence; `status().lossesComplete`/`lossesFrom`, `page.lostComplete`, `wait().lostComplete` and a third `truncated` disjunct report it. `dropped` stays exact. |
+| H-2   | CRITICAL | `DesktopRpcClient.resync()` emits `desync_settled` before its promise settles, and the bridge reset the attempt budget on every settle — so a session answering `{seq:null}` received a fresh budget each time and the "bounded" recovery was unbounded. | The settle resets the budget only when it answers no attempt of this bridge (`#running` is false); the attempt's own outcome decides otherwise. Bounds and capability mapping unchanged.                      |
+| H-3   | CRITICAL | A `queued` prompt acceptance minted a new run id and reset a `running` observation back to `accepted`, splitting one turn across two identities and losing the run that was working. | `taskEvidenceForCommand` projects `{ kind: 'prompt', startsRun: disposition !== 'queued' }`; `publishCommandResult` still publishes the `command` event and only moves the task model for a run-starting acceptance. |
+| H-4   | WARNING  | `fallbackRuns` was a module-scoped counter used when evidence carried no sequence, so two streams shared mutable task identity and a "pure" reducer was not pure.                     | The counter is gone: `applyTaskEvidence` requires `seq: number` and names runs `run-<seq>`; `trackTask` supplies the stream's newest assigned sequence when its caller has none.                             |
+
+Verified without a defect, and now pinned by tests: exit code 0, a non-zero exit, and a signalled
+exit all stay `process_exited` and never `completed`; `failed`/`desync` stay `failed`; exit after
+an accepted prompt keeps the prompt's run id; late or repeated evidence publishes nothing and never
+reopens a terminal run; Desktop recovery is single-flight, coalesces one follow-up, re-uses
+recovered state, leaves a gap unresolved when the request fails, and publishes nothing after detach
+or stream closure; protected dialogs survive ordinary overflow; a dialog lost beyond the quota is
+a critical loss that leaves the pending set and matches no dialog wait; retired dialogs do not
+reappear; `lost` never spans a retained event.
+
+Regression tests added: loss history (`test/event-stream.test.ts` 5, `test/event-wait.test.ts` 3),
+lifecycle and identity (`test/event-lifecycle.test.ts` 8), dialog-loss recognition (1), Desktop
+recovery properties (`test/desktop-sync.test.ts` 8). `pnpm vitest run` at the tip: 22 files,
+422 tests.
+
+Remaining limitations, deliberate and documented: `status().losses` keeps 32 ranges, so once
+`lossesComplete` is false the size of a forgotten gap is unknowable while `dropped` stays exact; a
+`queued` acceptance whose run is not open in this tracker (a bridge attached mid-turn) records its
+`command` event but does not move the task model, because the disposition proves an append, not a
+start; run identity is `run-<seq>`, so a caller that supplies a synthetic sequence gets a synthetic
+id, which is the caller's contract to keep honest.
+
 ## Log
 
 - L1 (user, request): "Following the Roadmap(Issue #14), let's implement Issue #7. When
@@ -205,6 +240,12 @@ in-scope hardening, not as a Judgment Day fix batch:
   remain the user's decisions.
 - L13 (user, delivery): PR #21 opened from `issue-7` against `main` with `Closes #7. Refs #14`. CI
   (`node 22`, `node 24`: format, lint, typecheck, test, build) passed on run 49331419670.
+- L14 (adversarial pass, PR #21): four defects confirmed and fixed (H-1 loss-metadata
+  completeness, H-2 defeatable recovery bound, H-3 queued prompt replacing the open run, H-4 shared
+  run-identity counter), each with a failing test first; five areas verified and pinned. Findings,
+  resolutions, and limitations are in the "Adversarial hardening pass" section above.
+- L15 (evidence): `pnpm format:check` clean, `pnpm lint` clean, `pnpm typecheck` clean,
+  `pnpm build` clean, `pnpm test` → 22 files, 422 tests passed.
 - L3 (orchestrator, decision): dialog answer transport stays out of scope (#6, parallel workstream).
   The stream observes dialog arrivals and exposes them as protected events plus a `dialog_pending`
   wait target, so acceptance criterion "wait for dialog arrival" is met without inventing a pending
