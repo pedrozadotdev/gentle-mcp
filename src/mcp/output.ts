@@ -9,8 +9,12 @@
  */
 import type { DesktopParams } from '../desktop/envelope.js';
 
-/** Maximum UTF-16 units of job output returned by `get_job_output`. */
-export const MAX_JOB_OUTPUT_UNITS = 40_019;
+/**
+ * Maximum UTF-8 bytes of job output returned by `get_job_output`. The child
+ * already tails job output around 40k; this boundary enforces the same round
+ * bound in UTF-8 bytes so returned/limit metadata always uses one unit.
+ */
+export const MAX_JOB_OUTPUT_BYTES = 40 * 1024;
 /** Maximum UTF-8 bytes of diff text returned by `get_change_diff`. */
 export const MAX_DIFF_BYTES = 256 * 1024;
 /** Maximum serialized JSON bytes kept for a generic forwarded answer. */
@@ -65,20 +69,35 @@ function utf8Prefix(value: string, maxBytes: number): string {
   return result;
 }
 
-/** Keeps the newest tail within `maxUnits` UTF-16 code units, never splitting a pair. */
-function utf16Tail(value: string, maxUnits: number): { text: string; cut: boolean } {
-  if (value.length <= maxUnits) {
+/** Reads an optional text field strictly: only a string is text, never a coercion. */
+function textValue(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+/**
+ * Keeps the newest tail of `value` within `maxBytes` UTF-8 bytes with a leading
+ * ellipsis, never splitting a code point. The ellipsis counts toward the budget.
+ */
+function utf8Tail(value: string, maxBytes: number): { text: string; cut: boolean } {
+  if (utf8ByteLength(value) <= maxBytes) {
     return { text: value, cut: false };
   }
   const ellipsis = '…';
-  const tailUnits = Math.max(0, maxUnits - ellipsis.length);
-  let start = value.length - tailUnits;
-  const first = value.charCodeAt(start);
-  if (first >= 0xdc00 && first <= 0xdfff) {
-    // Dropping a leading low surrogate would leave an invalid code point.
-    start += 1;
+  const budget = maxBytes - utf8ByteLength(ellipsis);
+  if (budget < 0) {
+    return { text: '', cut: true };
   }
-  return { text: `${ellipsis}${value.slice(start)}`, cut: true };
+  const kept: string[] = [];
+  let bytes = 0;
+  for (const char of Array.from(value).reverse()) {
+    const size = utf8ByteLength(char);
+    if (bytes + size > budget) {
+      break;
+    }
+    bytes += size;
+    kept.push(char);
+  }
+  return { text: `${ellipsis}${kept.reverse().join('')}`, cut: true };
 }
 
 function safeSerialize(value: unknown): string {
@@ -109,14 +128,12 @@ function continuationFor(data: unknown): string {
 
 /**
  * Normalizes a `get_job_output` reply: `truncated` is always boolean and the
- * output keeps the newest tail within {@link MAX_JOB_OUTPUT_UNITS}.
+ * output keeps the newest tail within {@link MAX_JOB_OUTPUT_BYTES} UTF-8 bytes.
  */
 export function normalizeJobOutput(response: unknown): NormalizedOutput {
   const base: Record<string, unknown> = isPlainObject(response) ? response : {};
-  const rawOutput = base['output'];
-  const originalOutput =
-    typeof rawOutput === 'string' ? rawOutput : rawOutput == null ? '' : String(rawOutput);
-  const { text: output, cut } = utf16Tail(originalOutput, MAX_JOB_OUTPUT_UNITS);
+  const originalOutput = textValue(base['output']);
+  const { text: output, cut } = utf8Tail(originalOutput, MAX_JOB_OUTPUT_BYTES);
   const childTruncated = base['truncated'] === true;
   const truncated = cut || childTruncated;
   const data = { ...base, output, truncated };
@@ -131,10 +148,12 @@ export function normalizeJobOutput(response: unknown): NormalizedOutput {
     data,
     truncated: true,
     truncation: {
-      limitBytes: MAX_JOB_OUTPUT_UNITS,
+      limitBytes: MAX_JOB_OUTPUT_BYTES,
       originalBytes,
       returnedBytes,
-      continuation: 'poll gentle_get_job_output to read the newest tail',
+      continuation: cut
+        ? 'poll gentle_get_job_output for newer output only; already-dropped earlier output is gone'
+        : 'not supported',
     },
   };
 }
@@ -147,9 +166,7 @@ export function normalizeChangeDiff(
   const base: Record<string, unknown> = isPlainObject(response) ? response : {};
   const root = typeof base['root'] === 'string' ? base['root'] : (request.root ?? '');
   const path = typeof base['path'] === 'string' ? base['path'] : (request.path ?? '');
-  const rawDiff = base['diff'];
-  const originalDiff =
-    typeof rawDiff === 'string' ? rawDiff : rawDiff == null ? '' : String(rawDiff);
+  const originalDiff = textValue(base['diff']);
   const originalBytes = utf8ByteLength(originalDiff);
   const cut = originalBytes > MAX_DIFF_BYTES;
   const diff = cut ? utf8Prefix(originalDiff, MAX_DIFF_BYTES) : originalDiff;
@@ -177,8 +194,7 @@ export function normalizeChangeDiff(
  * Bounds any other forwarded answer whose serialized JSON exceeds
  * {@link MAX_FORWARDED_JSON_BYTES}, leaving smaller payloads untouched.
  */
-export function normalizeForwardedData(method: string, data: unknown): NormalizedOutput {
-  void method;
+export function normalizeForwardedData(data: unknown): NormalizedOutput {
   const serialized = safeSerialize(data);
   const originalBytes = utf8ByteLength(serialized);
   if (originalBytes <= MAX_FORWARDED_JSON_BYTES) {
@@ -236,5 +252,5 @@ export function normalizeDesktopOutput(
       ...(typeof path === 'string' ? { path } : {}),
     });
   }
-  return normalizeForwardedData(method, data);
+  return normalizeForwardedData(data);
 }

@@ -51,8 +51,9 @@ export interface DesktopSnapshot {
   /** True when the payload was not an object, so no section could be read. */
   readonly unparsed: boolean;
   /**
-   * A sequence baseline, only when the payload carried an integer `seq`.
-   * The protocol does not document one, so its absence is normal, not a defect.
+   * A sequence baseline from `seq`, or `sequence` when no valid `seq` is
+   * present; only a safe integer is adopted. The protocol does not document
+   * one, so its absence is normal, not a defect.
    */
   readonly seq: number | null;
 }
@@ -138,8 +139,10 @@ export function parseSnapshot(
     }
   }
 
-  const rawSeq = payload['seq'] !== undefined ? payload['seq'] : payload['sequence'];
-  const seq = typeof rawSeq === 'number' && Number.isSafeInteger(rawSeq) ? rawSeq : null;
+  const rawSeq = [payload['seq'], payload['sequence']].find(
+    (value): value is number => typeof value === 'number' && Number.isSafeInteger(value),
+  );
+  const seq = rawSeq ?? null;
 
   return {
     requested: [...requested],

@@ -109,6 +109,12 @@ describe('parseSnapshot', () => {
     expect(flat.seq).toBe(5);
   });
 
+  it('falls back to sequence when seq is present but not a safe integer', () => {
+    expect(parseSnapshot({ seq: null, sequence: 12 }, [])['seq']).toBe(12);
+    expect(parseSnapshot({ seq: '3', sequence: 12 }, [])['seq']).toBe(12);
+    expect(parseSnapshot({ seq: 3.5, sequence: 12 }, [])['seq']).toBe(12);
+  });
+
   it('reads only the sections the caller asked for', () => {
     const snapshot = parseSnapshot({ project: { root: '/work' }, jobs: [1, 2] }, ['jobs']);
 

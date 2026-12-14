@@ -695,6 +695,43 @@ describe('DesktopRpcClient deadlines and bounds', () => {
     expect(late).toEqual({ kind: 'unknown_response', requestId: 'desktop-2' });
   });
 
+  it('attaches the capability snapshot to local timeout and queue_full failures', async () => {
+    const { transport, client } = await createHarness({ maxPendingRequests: 1 });
+    await control(transport, {
+      type: 'desktop_capabilities',
+      methods: ['capabilities', 'list_jobs'],
+      events: ['session_snapshot'],
+    });
+    await client.probeCapabilities();
+
+    await control(transport, { type: 'desktop_plan', method: 'list_jobs', delayMs: 120 });
+    const timedOut = await outcome(client.call('list_jobs', {}, { timeoutMs: 30 }));
+    expect((timedOut as DesktopRpcError).code).toBe('request_timeout');
+    expect((timedOut as DesktopRpcError).capabilities).toEqual({
+      state: 'ready',
+      methods: ['capabilities', 'list_jobs'],
+      events: ['session_snapshot'],
+    });
+
+    await control(transport, {
+      type: 'desktop_plan',
+      method: 'list_jobs',
+      omitWidget: true,
+      delayMs: 5_000,
+    });
+    const pending = client.call('list_jobs', {}, { timeoutMs: 5_000 });
+    const pendingOutcome = outcome(pending);
+    const queued = await outcome(client.call('list_jobs'));
+    expect((queued as DesktopRpcError).code).toBe('queue_full');
+    expect((queued as DesktopRpcError).capabilities).toEqual({
+      state: 'ready',
+      methods: ['capabilities', 'list_jobs'],
+      events: ['session_snapshot'],
+    });
+    await client.close();
+    await pendingOutcome;
+  });
+
   it('cancels through an AbortSignal and reports it as unknown', async () => {
     const { transport, client } = await createHarness();
     await client.probeCapabilities();

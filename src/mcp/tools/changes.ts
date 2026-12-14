@@ -4,7 +4,9 @@
  * `gentle_get_changes` lists the session's changed files across its Git roots and
  * `gentle_get_diff` reads one file's diff. Both forward the documented Desktop RPC
  * methods — `get_changes` and `get_change_diff` — and return the child's answer
- * under `data`, so no path or hunk is reshaped on the way through.
+ * under `data`. `get_diff` normalizes `root`, `path`, `diff`, boolean `truncated`,
+ * and UTF-8 `bytes`, cutting oversized diffs on a character boundary; both replies
+ * pass through the shared MCP output bound with explicit truncation metadata.
  *
  * A root id is opaque and scoped to the child's answer: it is not a path, and a
  * stale one is refused by the child with `not_found` rather than resolved here.

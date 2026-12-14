@@ -89,7 +89,7 @@ export function isDesktopProtocolErrorCode(code: string): code is DesktopProtoco
 }
 
 /** Where capability discovery stood when a failure was raised. */
-export type DesktopCapabilitySnapshotState = 'unknown' | 'discovering' | 'ready' | 'failed';
+export type DesktopCapabilityState = 'unknown' | 'discovering' | 'ready' | 'failed';
 
 /**
  * The session's capability state and advertised contract at failure time (issue
@@ -97,9 +97,14 @@ export type DesktopCapabilitySnapshotState = 'unknown' | 'discovering' | 'ready'
  * which method the session actually supports.
  */
 export interface DesktopCapabilitySnapshot {
-  readonly state: DesktopCapabilitySnapshotState;
+  readonly state: DesktopCapabilityState;
   readonly methods: readonly string[];
   readonly events: readonly string[];
+}
+
+/** An empty capability snapshot for a session with no discovered contract. */
+export function emptyCapabilitySnapshot(state: DesktopCapabilityState): DesktopCapabilitySnapshot {
+  return { state, methods: [], events: [] };
 }
 
 /** Construction input for {@link DesktopRpcError}. */

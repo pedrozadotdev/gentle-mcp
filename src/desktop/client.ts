@@ -39,9 +39,13 @@ import {
 import {
   DesktopRpcError,
   desktopErrorFromRemote,
+  emptyCapabilitySnapshot,
   type DesktopCapabilitySnapshot,
+  type DesktopCapabilityState,
+  type DesktopRpcErrorOptions,
   type DesktopRpcErrorOutcome,
 } from './errors.js';
+export type { DesktopCapabilityState } from './errors.js';
 import { DesktopSequenceTracker, type DesktopSequenceState } from './sequence.js';
 import {
   buildSnapshotParams,
@@ -58,9 +62,6 @@ export const DEFAULT_DESKTOP_MAX_PENDING_REQUESTS = 64;
 export const DESKTOP_SETTLED_ID_MEMORY = 1024;
 /** Prefix of the ids this client mints. */
 export const DEFAULT_DESKTOP_REQUEST_ID_PREFIX = 'desktop';
-
-/** Where capability discovery stands for one session. */
-export type DesktopCapabilityState = 'unknown' | 'discovering' | 'ready' | 'failed';
 
 /** Log levels, matching the transport's. */
 export type DesktopLogLevel = 'debug' | 'info' | 'warn' | 'error';
@@ -286,18 +287,26 @@ export class DesktopRpcClient {
     options: DesktopCallOptions = {},
   ): Promise<unknown> {
     if (this.#closed) {
-      throw new DesktopRpcError({ code: 'client_closed', message: 'the client is closed', method });
+      throw this.#createError({ code: 'client_closed', message: 'the client is closed', method });
     }
 
     // Built and validated first: an invalid method name is `invalid_request`, not
     // an unadvertised method, and an oversized payload never reaches the child.
     const requestId = this.#nextRequestId();
-    const encoded = encodeDesktopCall({ requestId, method, params });
+    let encoded;
+    try {
+      encoded = encodeDesktopCall({ requestId, method, params });
+    } catch (error) {
+      if (error instanceof DesktopRpcError) {
+        throw this.#withCapabilities(error);
+      }
+      throw error;
+    }
 
     this.#requireSupported(method);
 
     if (this.#pending.size >= this.#maxPendingRequests) {
-      throw new DesktopRpcError({
+      throw this.#createError({
         code: 'queue_full',
         message: `too many Desktop RPC calls in flight (${String(this.#maxPendingRequests)}); request ${requestId} was not sent`,
         requestId,
@@ -313,7 +322,7 @@ export class DesktopRpcClient {
     // It is provably `not-sent` because this branch is the only path that
     // returns before the frame reaches the transport.
     if (signal !== undefined && signal.aborted) {
-      throw new DesktopRpcError({
+      throw this.#createError({
         code: 'cancelled',
         message: `the caller cancelled ${method} (${requestId}) before it was written`,
         outcome: 'not-sent',
@@ -350,7 +359,7 @@ export class DesktopRpcClient {
         }
         this.#settle(
           entry,
-          new DesktopRpcError({
+          this.#createError({
             code: 'prompt_rejected',
             message: `the transport refused the desktop prompt (${String(error)})`,
             outcome: outcomeOf(error),
@@ -372,7 +381,15 @@ export class DesktopRpcClient {
    * documented default request (`{}`), never a selection the caller did not make.
    */
   async getSnapshot(options: DesktopSnapshotOptions = {}): Promise<DesktopSnapshot> {
-    const requested = normalizeSnapshotSections(options.sections);
+    let requested;
+    try {
+      requested = normalizeSnapshotSections(options.sections);
+    } catch (error) {
+      if (error instanceof DesktopRpcError) {
+        throw this.#withCapabilities(error);
+      }
+      throw error;
+    }
     const data = await this.call('get_snapshot', buildSnapshotParams(requested), {
       ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
@@ -414,7 +431,7 @@ export class DesktopRpcClient {
     for (const entry of [...this.#pending.values()]) {
       this.#settle(
         entry,
-        new DesktopRpcError({
+        this.#createError({
           code: 'cancelled',
           outcome: entry.writeStarted ? 'unknown' : 'not-sent',
           message: entry.writeStarted
@@ -447,7 +464,7 @@ export class DesktopRpcClient {
       const failure =
         error instanceof DesktopRpcError
           ? error
-          : new DesktopRpcError({
+          : this.#createError({
               code: 'capability_probe_failed',
               message: `capability probe failed: ${String(error)}`,
               cause: error,
@@ -457,7 +474,7 @@ export class DesktopRpcClient {
         cachedCapabilities === null ? 'failed' : 'ready',
         cachedCapabilities,
       );
-      throw new DesktopRpcError({
+      throw this.#createError({
         code: 'capability_probe_failed',
         message: alreadyProbeFailure
           ? failure.message
@@ -501,11 +518,50 @@ export class DesktopRpcClient {
   }
 
   #capabilitySnapshot(): DesktopCapabilitySnapshot {
+    if (this.#capabilities === null) {
+      return emptyCapabilitySnapshot(this.#capabilityState);
+    }
     return {
       state: this.#capabilityState,
-      methods: this.#capabilities === null ? [] : [...this.#capabilities.methods],
-      events: this.#capabilities === null ? [] : [...this.#capabilities.events],
+      methods: [...this.#capabilities.methods],
+      events: [...this.#capabilities.events],
     };
+  }
+
+  /**
+   * Builds a client-owned failure carrying the session's capability snapshot.
+   * Every error raised by the client includes it when known (issue #9, D4), so
+   * an external agent can adapt its next call instead of guessing.
+   */
+  #createError(
+    options: Omit<DesktopRpcErrorOptions, 'capabilities'> & {
+      readonly capabilities?: DesktopCapabilitySnapshot | undefined;
+    },
+  ): DesktopRpcError {
+    return new DesktopRpcError({
+      ...options,
+      capabilities: options.capabilities ?? this.#capabilitySnapshot(),
+    });
+  }
+
+  /** Adds the current capability snapshot to an error that arrived without one. */
+  #withCapabilities(error: DesktopRpcError): DesktopRpcError {
+    if (error.capabilities !== undefined) {
+      return error;
+    }
+    const suffix = ` [${error.code}]`;
+    const message = error.message.endsWith(suffix)
+      ? error.message.slice(0, -suffix.length)
+      : error.message;
+    return this.#createError({
+      code: error.code,
+      message,
+      outcome: error.outcome,
+      requestId: error.requestId,
+      remoteCode: error.remoteCode,
+      method: error.method,
+      cause: error.cause,
+    });
   }
 
   #requireSupported(method: string): void {
@@ -513,7 +569,7 @@ export class DesktopRpcClient {
       return;
     }
     if (this.#capabilityState !== 'ready' || this.#capabilities === null) {
-      throw new DesktopRpcError({
+      throw this.#createError({
         code: 'capabilities_unavailable',
         message: `capabilities must be discovered before calling ${method} (state: ${this.#capabilityState})`,
         method,
@@ -521,7 +577,7 @@ export class DesktopRpcClient {
       });
     }
     if (!isSupportedMethod(this.#capabilities, method)) {
-      throw new DesktopRpcError({
+      throw this.#createError({
         code: 'unsupported_method',
         message: `${method} is not advertised by this session's capabilities`,
         method,
@@ -568,7 +624,7 @@ export class DesktopRpcClient {
       entry.timer = setTimeout(() => {
         this.#settle(
           entry,
-          new DesktopRpcError({
+          this.#createError({
             code: 'request_timeout',
             message: `no desktop reply for ${method} (${requestId}) within ${String(timeoutMs)}ms; its outcome is unknown`,
             requestId,
@@ -583,7 +639,7 @@ export class DesktopRpcClient {
         const onAbort = (): void => {
           this.#settle(
             entry,
-            new DesktopRpcError({
+            this.#createError({
               code: 'cancelled',
               // The frame may already be in the child's stdin, so a cancellation
               // after the write can never claim the method did not run.
@@ -622,7 +678,7 @@ export class DesktopRpcClient {
     this.#rememberSettled(entry.requestId);
 
     if (error !== null) {
-      entry.reject(error);
+      entry.reject(this.#withCapabilities(error));
       return;
     }
     entry.resolve(value);
@@ -648,7 +704,7 @@ export class DesktopRpcClient {
         return;
       case 'exit':
         this.#failAll(
-          new DesktopRpcError({
+          this.#createError({
             code: 'transport_failure',
             message: `the child exited before answering ${String(this.#pending.size)} desktop call(s)`,
             cause: event.exit,
@@ -657,7 +713,7 @@ export class DesktopRpcClient {
         return;
       case 'desync':
         this.#failAll(
-          new DesktopRpcError({
+          this.#createError({
             code: 'transport_failure',
             message: `the child stream desynchronised (${event.cause}); in-flight desktop calls are unknown`,
             cause: event.detail,
@@ -704,7 +760,7 @@ export class DesktopRpcClient {
       }
       this.#settle(
         entry,
-        new DesktopRpcError({
+        this.#createError({
           code: 'prompt_rejected',
           message: `the child rejected the desktop prompt for ${entry.method} (${entry.requestId})`,
           requestId: entry.requestId,
@@ -829,11 +885,13 @@ export class DesktopRpcClient {
     for (const entry of [...this.#pending.values()]) {
       this.#settle(
         entry,
-        new DesktopRpcError({
+        this.#createError({
           code: error.code,
+          outcome: error.outcome,
           message: error.message,
           requestId: entry.requestId,
           method: entry.method,
+          capabilities: error.capabilities ?? this.#capabilitySnapshot(),
           cause: error,
         }),
       );

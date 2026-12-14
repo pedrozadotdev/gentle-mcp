@@ -4,7 +4,7 @@ import {
   MAX_DIFF_BYTES,
   MAX_FORWARDED_JSON_BYTES,
   MAX_FORWARDED_PREVIEW_BYTES,
-  MAX_JOB_OUTPUT_UNITS,
+  MAX_JOB_OUTPUT_BYTES,
   normalizeChangeDiff,
   normalizeDesktopOutput,
   normalizeForwardedData,
@@ -30,18 +30,18 @@ describe('job output normalization', () => {
   });
 
   it('caps a large output to the newest tail with a leading ellipsis and explicit metadata', () => {
-    const original = `old-${'a'.repeat(MAX_JOB_OUTPUT_UNITS)}-newest`;
+    const original = `old-${'a'.repeat(MAX_JOB_OUTPUT_BYTES)}-newest`;
     const normalized = normalizeJobOutput({ job: { id: 'job-1' }, output: original });
     const data = normalized.data as { output: string; truncated: boolean; job: unknown };
 
     expect(data.job).toEqual({ id: 'job-1' });
-    expect(data.output.length).toBeLessThanOrEqual(MAX_JOB_OUTPUT_UNITS);
+    expect(data.output.length).toBeLessThanOrEqual(MAX_JOB_OUTPUT_BYTES);
     expect(data.output.startsWith('…')).toBe(true);
     expect(data.output.endsWith('-newest')).toBe(true);
     expect(data.truncated).toBe(true);
     expect(normalized.truncated).toBe(true);
     expect(normalized.truncation).toMatchObject({
-      limitBytes: MAX_JOB_OUTPUT_UNITS,
+      limitBytes: MAX_JOB_OUTPUT_BYTES,
       originalBytes: Buffer.byteLength(original, 'utf8'),
       returnedBytes: Buffer.byteLength(data.output, 'utf8'),
     });
@@ -57,15 +57,55 @@ describe('job output normalization', () => {
   });
 
   it('does not split a surrogate pair when taking the tail', () => {
-    const original = `${'😀'.repeat(MAX_JOB_OUTPUT_UNITS)}tail`;
+    const original = `${'😀'.repeat(MAX_JOB_OUTPUT_BYTES)}tail`;
     const normalized = normalizeJobOutput({ output: original });
     const data = normalized.data as { output: string };
     expect(data.output.startsWith('…')).toBe(true);
     expect(data.output.endsWith('tail')).toBe(true);
-    expect(data.output.length).toBeLessThanOrEqual(MAX_JOB_OUTPUT_UNITS);
+    expect(Buffer.byteLength(data.output, 'utf8')).toBeLessThanOrEqual(MAX_JOB_OUTPUT_BYTES);
     // No lone surrogate at the start of the tail after the ellipsis.
     const firstCode = data.output.charCodeAt(1);
     expect(firstCode < 0xdc00 || firstCode > 0xdfff).toBe(true);
+  });
+
+  it('bounds non-ASCII output in UTF-8 bytes so returnedBytes never exceeds limitBytes', () => {
+    const original = `${'😀'.repeat(MAX_JOB_OUTPUT_BYTES)}newest`;
+    const normalized = normalizeJobOutput({ output: original });
+    const data = normalized.data as { output: string; truncated: boolean };
+    const returned = Buffer.byteLength(data.output, 'utf8');
+
+    expect(data.output.startsWith('…')).toBe(true);
+    expect(data.output.endsWith('newest')).toBe(true);
+    expect(returned).toBeLessThanOrEqual(MAX_JOB_OUTPUT_BYTES);
+    expect(Buffer.from(data.output, 'utf8').toString('utf8')).toBe(data.output);
+    expect(normalized.truncation).toEqual({
+      limitBytes: MAX_JOB_OUTPUT_BYTES,
+      originalBytes: Buffer.byteLength(original, 'utf8'),
+      returnedBytes: returned,
+      continuation: expect.any(String),
+    });
+    expect(normalized.truncation?.returnedBytes).toBeLessThanOrEqual(
+      normalized.truncation?.limitBytes ?? 0,
+    );
+  });
+
+  it('does not promise that dropped job output is retrievable', () => {
+    const original = `old-${'a'.repeat(MAX_JOB_OUTPUT_BYTES)}-newest`;
+    const normalized = normalizeJobOutput({ output: original });
+    expect(normalized.truncation?.continuation).toContain('newer output');
+    expect(normalized.truncation?.continuation).toContain('gone');
+
+    const childCut = normalizeJobOutput({ output: 'tail', truncated: true });
+    expect(childCut.truncation?.continuation).toBe('not supported');
+  });
+
+  it('treats non-string job output and diff text as empty instead of coercing them', () => {
+    const job = normalizeJobOutput({ output: 42 });
+    expect((job.data as { output: string }).output).toBe('');
+
+    const diff = normalizeChangeDiff({ diff: { text: 'x' } }, { root: 'r', path: 'p' });
+    expect((diff.data as { diff: string }).diff).toBe('');
+    expect((diff.data as { bytes: number }).bytes).toBe(0);
   });
 });
 
@@ -123,7 +163,7 @@ describe('diff normalization', () => {
 describe('generic forwarded data bounds', () => {
   it('leaves a small list payload untouched and untruncated', () => {
     const data = { jobs: [{ id: 'job-1' }], truncated: false };
-    const normalized = normalizeForwardedData('list_jobs', data);
+    const normalized = normalizeForwardedData(data);
     expect(normalized.data).toBe(data);
     expect(normalized.truncated).toBe(false);
     expect(normalized.truncation).toBeUndefined();
@@ -131,7 +171,7 @@ describe('generic forwarded data bounds', () => {
 
   it('mirrors a child truncated flag on a small payload with explicit metadata', () => {
     const data = { jobs: [{ id: 'job-1' }], truncated: true };
-    const normalized = normalizeForwardedData('list_jobs', data);
+    const normalized = normalizeForwardedData(data);
     expect(normalized.data).toBe(data);
     expect(normalized.truncated).toBe(true);
     expect(normalized.truncation).toEqual({
@@ -144,7 +184,7 @@ describe('generic forwarded data bounds', () => {
 
   it('replaces oversized forwarded JSON with a bounded preview and explicit metadata', () => {
     const data = { blob: 'x'.repeat(MAX_FORWARDED_JSON_BYTES + 10_000) };
-    const normalized = normalizeForwardedData('list_jobs', data);
+    const normalized = normalizeForwardedData(data);
     const serialized = JSON.stringify(data);
     const bounded = normalized.data as {
       truncated: boolean;
@@ -172,14 +212,14 @@ describe('generic forwarded data bounds', () => {
 
   it('reports a child nextCursor in continuation and never invents one', () => {
     const base = { items: Array.from({ length: 20_000 }, (_, i) => ({ id: `item-${i}` })) };
-    const withCursor = normalizeForwardedData('list_sessions', {
+    const withCursor = normalizeForwardedData({
       ...base,
       nextCursor: 'cursor-abc',
     });
     expect(withCursor.truncated).toBe(true);
     expect(withCursor.truncation?.continuation).toContain('cursor-abc');
 
-    const withoutCursor = normalizeForwardedData('list_jobs', base);
+    const withoutCursor = normalizeForwardedData(base);
     expect(withoutCursor.truncated).toBe(true);
     expect(withoutCursor.truncation?.continuation).toContain('not supported');
     expect(withoutCursor.truncation?.continuation).not.toContain('cursor-');
