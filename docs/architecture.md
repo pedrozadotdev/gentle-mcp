@@ -348,7 +348,9 @@ Routing rules:
   auto-answered, and no pending dialog is evicted to make room. A dialog past its deadline is
   settled `expired` and reported, and no frame is ever written for it. The session-level `failed`
   escalation for a pathological table overflow needs a transport fail path that does not exist
-  yet, so it remains `planned (#7, #11)` instead of being claimed here.
+  yet, so it remains `planned (#7, #11)` instead of being claimed here. A retained record is bounded
+  by the transport's 1 MiB line cap and by the table count; per-record byte caps and the
+  environment wiring for every bound are #11.
 - **The transport hands events over through a bounded queue** `shipped (Wave 1, #2)`. Emitting
   appends to a bounded FIFO and returns; the fan-out runs in a later check phase, **after** the bytes
   already delivered have been parsed and correlated. Ordering is the reader's ordering, handlers are

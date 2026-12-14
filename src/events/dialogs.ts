@@ -157,7 +157,15 @@ export class SessionDialogs {
     return this.#registry.closure;
   }
 
-  /** Everything pending, in arrival order (S4). */
+  /**
+   * Every pending dialog of this session only, in admission (incarnation) order
+   * (S4, S20).
+   *
+   * Overdue deadlines are swept before the list is built, and each view is a
+   * fresh frozen object, so a caller can neither see an expired dialog as pending
+   * nor mutate what the next reader gets. Another session's dialogs are not
+   * reachable from here: the table is per child.
+   */
   listPending(): readonly DialogView[] {
     return this.#registry.listPending();
   }

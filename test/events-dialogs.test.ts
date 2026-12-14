@@ -645,7 +645,7 @@ describe('waiting for dialogs', () => {
   });
 });
 
-describe('answer delivery failures', () => {
+describe('dialog controller over a controlled transport', () => {
   interface FakeHarness {
     readonly transport: DialogTransport;
     emit(record: Record<string, unknown>): void;
@@ -698,12 +698,7 @@ describe('answer delivery failures', () => {
   }
 
   function openFake(sessionId: string): { fake: FakeHarness; dialogs: SessionDialogs } {
-    const fake = fakeTransport();
-    const dialogs = new SessionDialogs({
-      sessionId,
-      transport: fake.transport,
-      now: () => new Date(),
-    });
+    const { fake, dialogs } = freshFake(sessionId);
     fake.emit({
       type: 'extension_ui_request',
       id: 'q1',
@@ -713,6 +708,201 @@ describe('answer delivery failures', () => {
     });
     return { fake, dialogs };
   }
+
+  interface FakeClock {
+    advance(ms: number): void;
+  }
+
+  /**
+   * A controller over a controlled transport and an injected clock, so listing
+   * and expiry are asserted without a real deadline and without a timer race.
+   */
+  function freshFake(
+    sessionId: string,
+    options: {
+      readonly dialogTimeoutMs?: number;
+      readonly maxPendingDialogs?: number;
+      readonly maxSettledDialogs?: number;
+    } = {},
+  ): { fake: FakeHarness; dialogs: SessionDialogs; clock: FakeClock } {
+    const fake = fakeTransport();
+    let nowMs = Date.parse('2026-01-01T00:00:00.000Z');
+    const dialogs = new SessionDialogs({
+      sessionId,
+      transport: fake.transport,
+      now: () => new Date(nowMs),
+      ...(options.dialogTimeoutMs === undefined
+        ? {}
+        : { dialogTimeoutMs: options.dialogTimeoutMs }),
+      ...(options.maxPendingDialogs === undefined
+        ? {}
+        : { maxPendingDialogs: options.maxPendingDialogs }),
+      ...(options.maxSettledDialogs === undefined
+        ? {}
+        : { maxSettledDialogs: options.maxSettledDialogs }),
+    });
+    return {
+      fake,
+      dialogs,
+      clock: {
+        advance: (ms: number): void => {
+          nowMs += ms;
+        },
+      },
+    };
+  }
+
+  /** Emits one ordinary confirm dialog with `id` as its message. */
+  function emitRequest(
+    fake: FakeHarness,
+    id: string,
+    extra: Readonly<Record<string, unknown>> = {},
+  ): void {
+    fake.emit({
+      type: 'extension_ui_request',
+      id,
+      method: 'confirm',
+      title: 'Proceed?',
+      message: id,
+      ...extra,
+    });
+  }
+
+  describe('pending dialog listing', () => {
+    it('returns an empty list when nothing is pending', () => {
+      const { dialogs } = freshFake('sess-list-empty');
+      expect(dialogs.listPending()).toEqual([]);
+      dialogs.close();
+    });
+
+    it('lists every pending dialog in admission (incarnation) order', () => {
+      const { fake, dialogs } = freshFake('sess-list-many');
+      emitRequest(fake, 'second');
+      emitRequest(fake, 'first');
+
+      const views = dialogs.listPending();
+      expect(views.map((view) => view.id)).toEqual(['second', 'first']);
+      expect(views.map((view) => view.incarnation)).toEqual([1, 2]);
+      expect(views.every((view) => view.state === 'pending')).toBe(true);
+      dialogs.close();
+    });
+
+    it('excludes answered, cancelled, expired and closed dialogs', async () => {
+      const { fake, dialogs } = freshFake('sess-list-settled', { dialogTimeoutMs: 60_000 });
+      emitRequest(fake, 'answered');
+      emitRequest(fake, 'cancelled');
+      fake.emit({
+        type: 'extension_ui_request',
+        id: 'expired',
+        method: 'select',
+        title: 'Pick',
+        options: ['a'],
+        timeout: 0,
+      });
+      emitRequest(fake, 'still-pending');
+
+      expect(dialogs.listPending().map((view) => view.id)).toEqual([
+        'answered',
+        'cancelled',
+        'still-pending',
+      ]);
+
+      await dialogs.respond('answered', { kind: 'confirm', confirmed: true });
+      expect(dialogs.listPending().map((view) => view.id)).toEqual(['cancelled', 'still-pending']);
+
+      await dialogs.respond('cancelled', { kind: 'cancel' });
+      expect(dialogs.listPending().map((view) => view.id)).toEqual(['still-pending']);
+      expect(dialogs.get('expired')?.state).toBe('expired');
+
+      dialogs.close();
+      expect(dialogs.listPending()).toEqual([]);
+      expect(dialogs.get('still-pending')?.state).toBe('closed');
+      expect(dialogs.get('answered')?.state).toBe('answered');
+      expect(dialogs.get('cancelled')?.state).toBe('cancelled');
+    });
+
+    it('sweeps an overdue deadline before listing, without waiting for a timer', () => {
+      const { fake, dialogs, clock } = freshFake('sess-list-sweep', { dialogTimeoutMs: 60_000 });
+      emitRequest(fake, 'overdue');
+      expect(dialogs.listPending()).toHaveLength(1);
+
+      // The real 60 s timer stays asleep; only the sweep can observe the expiry.
+      clock.advance(120_000);
+      expect(dialogs.listPending()).toEqual([]);
+      expect(dialogs.get('overdue')?.state).toBe('expired');
+      expect(
+        dialogs
+          .eventsSince(0)
+          .events.some((event) => event.kind === 'expired' && event.dialogId === 'overdue'),
+      ).toBe(true);
+      dialogs.close();
+    });
+
+    it('lists only its own session\u2019s dialogs', () => {
+      const first = freshFake('sess-list-a');
+      const second = freshFake('sess-list-b');
+      emitRequest(first.fake, 'a-1');
+      emitRequest(second.fake, 'b-1');
+      emitRequest(second.fake, 'b-2');
+
+      expect(first.dialogs.listPending().map((view) => view.id)).toEqual(['a-1']);
+      expect(second.dialogs.listPending().map((view) => view.id)).toEqual(['b-1', 'b-2']);
+      expect(first.dialogs.listPending()[0]?.sessionId).toBe('sess-list-a');
+      first.dialogs.close();
+      second.dialogs.close();
+    });
+
+    it('returns frozen views that cannot mutate the table', () => {
+      const { fake, dialogs } = freshFake('sess-list-immutable');
+      fake.emit({
+        type: 'extension_ui_request',
+        id: 'frozen',
+        method: 'select',
+        title: 'Pick',
+        options: ['a', 'b'],
+        initialValue: 'a',
+        multiSelect: false,
+      });
+
+      const view = dialogs.listPending()[0];
+      if (view === undefined) throw new Error('expected a pending dialog');
+      expect(Object.isFrozen(view)).toBe(true);
+      expect(Object.isFrozen(view.options)).toBe(true);
+      expect(Object.isFrozen(view.context)).toBe(true);
+      expect(Object.isFrozen(view.metadata)).toBe(true);
+      expect(Object.isFrozen(view.raw)).toBe(true);
+      expect(() => {
+        (view.options as string[]).push('c');
+      }).toThrow(TypeError);
+      expect(() => {
+        (view as unknown as { state: string }).state = 'answered';
+      }).toThrow(TypeError);
+      expect(dialogs.listPending()[0]?.options).toEqual(['a', 'b']);
+      dialogs.close();
+    });
+  });
+
+  it('writes exactly one frame when two answers race for the same dialog', async () => {
+    const { fake, dialogs } = openFake('sess-race');
+
+    // Both calls start in the same turn; the first consumes the dialog before its
+    // write settles, so the second must lose without reaching the child.
+    const results = await Promise.allSettled([
+      dialogs.respond('q1', { kind: 'confirm', confirmed: true }),
+      dialogs.respond('q1', { kind: 'confirm', confirmed: false }),
+    ]);
+
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    const rejected = results.find((result) => result.status === 'rejected');
+    if (rejected === undefined || rejected.status !== 'rejected') {
+      throw new Error('expected one answer to be refused');
+    }
+    const reason = rejected.reason as DialogError;
+    expect(reason).toBeInstanceOf(DialogError);
+    expect(reason.code).toBe('dialog_already_answered');
+    expect(fake.attempts).toHaveLength(1);
+    dialogs.close();
+  });
 
   it('remembers a settled id after the settled history is pruned', async () => {
     const fake = fakeTransport();

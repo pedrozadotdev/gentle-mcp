@@ -298,11 +298,21 @@ Rules:
 - **Multi-select is a sequence, not one frame.** A multi-select question arrives as a sequence of
   independent `select` requests, each answered once with the protocol's single `value`. This
   contract defines no array-valued answer, so none is invented. A `multiSelect`/`multiple` flag on
-  the incoming frame becomes the dialog's normalized `multiSelect` field, every field this layer
-  does not read is preserved in `metadata`, and the verbatim record is retained as `raw`.
+  the incoming frame is exposed as the normalized `multiSelect` field, and `raw` keeps the exact
+  original values.
 - **Nothing the child said is dropped.** `id`, `title`, `options`, `placeholder`, `prefill`,
   `message`, the advertised `timeout`, and any unrecognized field are kept on the dialog; the
   verbatim record is retained as `raw`.
+- **Metadata and context are explicit, passive views.** `metadata` holds only the fields this layer
+  does not read: the normalized fields (`type`, `id`, `method`, `title`, `timeout`, `multiSelect`,
+  `multiple`, `toolName`, `toolCallId`, `questionIndex`, and the method's own `options`,
+  `message`, `placeholder` or `prefill`) are excluded, and `raw` holds the exact original record.
+  `multiSelect` is a tri-state — `null` when neither flag was sent, `true` when one of them is
+  literally `true`, `false` otherwise — and a conflicting or non-boolean raw value stays exact in
+  `raw`. `context` is passive enrichment copied from `toolName`, `toolCallId` and `questionIndex`
+  only, `null` when absent; this plane reads no Desktop RPC snapshot (#5), so it never invents an
+  association. A future caller can expose more observed fields without changing the answer
+  protocol, because the protocol never reads `context`.
 
 **Dialog events `shipped (Wave 3, #6)`.** Each settlement is published on a bounded dialog event
 queue (`dialog-queue.ts`):
@@ -315,6 +325,10 @@ queue (`dialog-queue.ts`):
 | Loss              | Settled events are evicted first; every eviction is counted and reported as `{count, firstSeq, lastSeq}`, so a gap is never reported as "no events".                                                                                                |
 | Non-blocking read | Events retained after a cursor, plus the next cursor and the loss record.                                                                                                                                                                           |
 | Wait              | A promise that resolves the moment an event after the cursor is pushed — no timer polling. Default bound 30 000 ms per wait, abortable, and it never answers a dialog. A closed queue settles the wait as `closed` once nothing is left to deliver. |
+
+Every dialog bound is a per-controller constructor option (`dialogTimeoutMs`, `maxPendingDialogs`,
+`maxSettledDialogs`, `maxDialogEvents`); environment wiring is #11, as are per-record byte caps and
+the session-level failure escalation on a pathological table.
 
 ### 3.5 Gentle-pi tool names are not UI methods
 

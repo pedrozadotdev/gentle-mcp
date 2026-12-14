@@ -419,7 +419,13 @@ export class DialogRegistry {
     return entry === undefined ? null : this.#view(entry);
   }
 
-  /** Every pending dialog, in arrival order (S4, S20). */
+  /**
+   * Every dialog still waiting for an answer, in admission (incarnation) order.
+   *
+   * Only `pending` entries are returned, and every read sweeps overdue deadlines
+   * first, so an expired dialog can never appear as answerable. Each call returns
+   * fresh frozen views; this table only ever exposes its own session's dialogs.
+   */
   listPending(): readonly DialogView[] {
     this.#sweep();
     const pending: DialogView[] = [];
@@ -698,9 +704,16 @@ export class DialogRegistry {
     }
   }
 
+  /**
+   * One immutable view of the entry.
+   *
+   * Every call returns a fresh frozen object, so a caller that mutates what it
+   * received cannot change what the next reader sees. `raw`, `metadata`,
+   * `context` and a select's `options` are frozen where they are produced.
+   */
   #view(entry: DialogEntry): DialogView {
     const request = entry.request;
-    return {
+    return Object.freeze({
       id: request.id,
       sessionId: entry.sessionId,
       incarnation: entry.incarnation,
@@ -721,6 +734,6 @@ export class DialogRegistry {
       answer: entry.answer,
       answerOutcome: entry.answerOutcome,
       raw: request.raw,
-    };
+    });
   }
 }

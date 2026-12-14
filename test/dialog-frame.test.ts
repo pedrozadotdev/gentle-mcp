@@ -212,6 +212,104 @@ describe('parseDialogRecord', () => {
   });
 });
 
+describe('dialog metadata and context contract', () => {
+  function confirmRecord(extra: Readonly<Record<string, unknown>>): Record<string, unknown> {
+    return {
+      type: 'extension_ui_request',
+      id: 'm1',
+      method: 'confirm',
+      title: 'Proceed?',
+      message: 'Really?',
+      ...extra,
+    };
+  }
+
+  it('normalizes multiSelect to a tri-state and keeps both raw fields exact', () => {
+    const absent = dialogOf(confirmRecord({}));
+    const explicitFalse = dialogOf(confirmRecord({ multiSelect: false }));
+    const explicitTrue = dialogOf(confirmRecord({ multiSelect: true }));
+    const alias = dialogOf(confirmRecord({ multiple: true }));
+    const aliasFalse = dialogOf(confirmRecord({ multiple: false }));
+    const both = dialogOf(confirmRecord({ multiSelect: false, multiple: true }));
+
+    // absent, false and true are three distinct states.
+    expect(absent.multiSelect).toBeNull();
+    expect(explicitFalse.multiSelect).toBe(false);
+    expect(explicitTrue.multiSelect).toBe(true);
+    expect(alias.multiSelect).toBe(true);
+    expect(aliasFalse.multiSelect).toBe(false);
+    // A conflicting pair normalizes to true, while raw keeps the exact fields.
+    expect(both.multiSelect).toBe(true);
+    expect(both.raw['multiSelect']).toBe(false);
+    expect(both.raw['multiple']).toBe(true);
+    expect(absent.raw).not.toHaveProperty('multiSelect');
+    expect(absent.raw).not.toHaveProperty('multiple');
+  });
+
+  it('normalizes a non-boolean flag to false but keeps the exact value in raw', () => {
+    const request = dialogOf(confirmRecord({ multiSelect: 'yes' }));
+    expect(request.multiSelect).toBe(false);
+    expect(request.raw['multiSelect']).toBe('yes');
+  });
+
+  it('excludes normalized fields from metadata and keeps raw exact', () => {
+    const record = confirmRecord({
+      multiSelect: true,
+      multiple: false,
+      toolName: 'ask_user_question',
+      toolCallId: 'call-1',
+      questionIndex: 2,
+      providerToken: 'opaque',
+      initialValue: 'yes',
+      nested: { depth: 1 },
+    });
+    const request = dialogOf(record);
+
+    // Only the fields this layer does not read are metadata.
+    expect(request.metadata).toEqual({
+      providerToken: 'opaque',
+      initialValue: 'yes',
+      nested: { depth: 1 },
+    });
+    expect(request.raw).toEqual(record);
+    expect(request.context).toEqual({
+      toolName: 'ask_user_question',
+      toolCallId: 'call-1',
+      questionIndex: 2,
+    });
+  });
+
+  it('treats context as passive: absent fields are null and unknown fields stay in metadata', () => {
+    const request = dialogOf(confirmRecord({ toolResult: 'ok', step: 3 }));
+
+    expect(request.context).toEqual({
+      toolName: null,
+      toolCallId: null,
+      questionIndex: null,
+    });
+    expect(request.metadata).toEqual({ toolResult: 'ok', step: 3 });
+  });
+
+  it('never lets metadata or context change the answer protocol', () => {
+    const select = dialogOf({
+      type: 'extension_ui_request',
+      id: 's1',
+      method: 'select',
+      title: 'Pick',
+      options: ['Allow', 'Deny'],
+      providerToken: 'opaque-provider-token',
+      toolName: 'ask_user_question',
+      questionIndex: 0,
+      multiSelect: true,
+    });
+
+    const frame = buildDialogResponseFrame(select, { kind: 'value', value: 'Allow' });
+    expect(frame).toEqual({ type: 'extension_ui_response', id: 's1', value: 'Allow' });
+    expect(Object.keys(frame).sort()).toEqual(['id', 'type', 'value']);
+    expect(select.raw['providerToken']).toBe('opaque-provider-token');
+  });
+});
+
 describe('buildDialogResponseFrame', () => {
   it('builds exactly the frames Pi documents', () => {
     const select = dialogOf({

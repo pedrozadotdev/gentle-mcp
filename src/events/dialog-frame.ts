@@ -68,9 +68,14 @@ function describeValue(value: unknown): string {
 /**
  * Tool-call context a dialog may be associated with (S3).
  *
- * Derived only from fields the child actually sent; every field is `null` when
- * the request carried no such field, which is the normal case and requires no
- * enrichment.
+ * Passive enrichment only: each field is copied from a field the child actually
+ * sent (`toolName`, `toolCallId`, `questionIndex`) and is `null` when the request
+ * carried none, which is the normal case. Nothing is inferred from the Desktop
+ * RPC snapshot or any other module, so this plane keeps no dependency on #5.
+ *
+ * The type is a fixed, small view on purpose: a future caller may expose more
+ * observed fields (and they stay in `metadata` until then) without touching the
+ * answer protocol, which never reads `context`.
  */
 export interface DialogContext {
   readonly toolName: string | null;
@@ -86,12 +91,25 @@ export interface DialogRequestBase {
   readonly receivedAt: string;
   /** The `timeout` the child advertised, when it advertised one (D6). */
   readonly advertisedTimeoutMs: number | null;
-  /** The advertised multi-select flag, or `null` when the child sent none (D7). */
+  /**
+   * The advertised multi-select flag: `null` when neither `multiSelect` nor
+   * `multiple` was sent, `true` when at least one of them is literally `true`,
+   * and `false` otherwise. The exact original values stay in {@link raw}, so the
+   * absent/false/true distinction and a conflicting pair are never lost (D7).
+   */
   readonly multiSelect: boolean | null;
   readonly context: DialogContext;
-  /** Every unrecognized field, verbatim and frozen (S2). */
+  /**
+   * Provider metadata this layer does not read, verbatim and frozen.
+   *
+   * The normalized fields are deliberately excluded: `id`, `method`, `title`,
+   * `timeout`, `multiSelect`, `multiple`, `toolName`, `toolCallId`,
+   * `questionIndex`, and the method's own field (`options`, `message`,
+   * `placeholder`, `prefill`). {@link raw} holds the complete original record, so
+   * a consumer that needs the exact fields reads it instead of `metadata`.
+   */
   readonly metadata: Readonly<Record<string, unknown>>;
-  /** The parsed record as received, verbatim and frozen. */
+  /** The parsed record as received, verbatim and frozen; the exact source of truth. */
   readonly raw: Readonly<Record<string, unknown>>;
 }
 
@@ -279,13 +297,20 @@ function contextOf(record: Readonly<Record<string, unknown>>): DialogContext {
   const toolName = record['toolName'];
   const toolCallId = record['toolCallId'];
   const questionIndex = record['questionIndex'];
-  return {
+  return Object.freeze({
     toolName: typeof toolName === 'string' ? toolName : null,
     toolCallId: typeof toolCallId === 'string' ? toolCallId : null,
     questionIndex: typeof questionIndex === 'number' ? questionIndex : null,
-  };
+  });
 }
 
+/**
+ * Normalizes the advertised multi-select flag to a tri-state.
+ *
+ * Absent (`null`) is distinct from an explicit `false`; a conflicting pair
+ * normalizes to `true` as soon as one field is literally `true`. The exact
+ * fields, including a non-boolean value, remain in `raw` (D7).
+ */
 function multiSelectOf(record: Readonly<Record<string, unknown>>): boolean | null {
   if (!('multiSelect' in record) && !('multiple' in record)) return null;
   return record['multiSelect'] === true || record['multiple'] === true;
@@ -373,7 +398,10 @@ export function parseDialogRecord(
     case 'select': {
       const options = selectOptionsOf(record);
       if (!options.ok) return invalid(options.failure.code, options.failure.reason, id);
-      return { kind: 'dialog', request: { ...base, method, options: options.value } };
+      return {
+        kind: 'dialog',
+        request: { ...base, method, options: Object.freeze([...options.value]) },
+      };
     }
 
     case 'input': {
