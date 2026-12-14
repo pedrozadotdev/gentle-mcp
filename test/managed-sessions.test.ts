@@ -10,6 +10,7 @@ import {
   DEFAULT_MAX_SESSIONS,
   SessionError,
   SessionManager,
+  probeShellVersion,
   type SessionEvent,
   type SessionManagerOptions,
 } from '../src/sessions/index.js';
@@ -29,6 +30,9 @@ const COMPATIBLE: CompatibilityResult = {
 };
 
 const missingBinary = 'gentle-mcp-definitely-missing-binary';
+const VERSION_PROBE_FIXTURE = fileURLToPath(
+  new URL('./fixtures/fake-version-probe.mjs', import.meta.url),
+);
 
 async function scratch(): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), 'gentle-mcp-sessions-'));
@@ -278,6 +282,24 @@ describe('session limits and workspace conflicts', () => {
     expect(second.state).toBe('ready');
   });
 
+  it('refuses one of two concurrent creations when only one slot is free', async () => {
+    const { manager, base } = await openManager({ maxSessions: 1 });
+    const pathA = await workspace(base, 'repo-a');
+    const pathB = await workspace(base, 'repo-b');
+
+    const results = await Promise.allSettled([
+      manager.create({ workspaceRoot: pathA }),
+      manager.create({ workspaceRoot: pathB }),
+    ]);
+
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    const rejected = results.find(
+      (result) => result.status === 'rejected',
+    ) as PromiseRejectedResult;
+    expect(rejected.reason).toMatchObject({ code: 'session_limit_reached' });
+    expect(manager.list()).toHaveLength(1);
+  });
+
   it('allows concurrent creations for one workspace when the policy allows it', async () => {
     const { manager, base } = await openManager({ allowSharedWorkspace: true });
     const path = await workspace(base, 'repo');
@@ -357,6 +379,28 @@ describe('compat gate', () => {
       'shell_incompatible',
     );
     expect(error.message).toContain('shell-too-old');
+    expect(spawnSpy).not.toHaveBeenCalled();
+    expect(manager.list()).toEqual([]);
+  });
+
+  it('refuses to spawn when the version probe returns unknown, not only incompatible', async () => {
+    const spawnSpy = vi.fn<SpawnFunction>(() => {
+      throw new Error('no child may be spawned');
+    });
+    const { manager, base } = await openManager({
+      probe: () =>
+        probeShellVersion({
+          executable: VERSION_PROBE_FIXTURE,
+          env: { FAKE_PROBE_MODE: 'unparseable' },
+        }),
+      transport: { spawn: spawnSpy },
+    });
+
+    const error = await rejectsWith(
+      manager.create({ workspaceRoot: await workspace(base, 'repo') }),
+      'shell_incompatible',
+    );
+    expect(error.message).toContain('invalid-payload');
     expect(spawnSpy).not.toHaveBeenCalled();
     expect(manager.list()).toEqual([]);
   });

@@ -1,6 +1,6 @@
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { SessionError } from '../src/sessions/errors.js';
@@ -223,15 +223,15 @@ describe('resolveAllowedWorkspace', () => {
     await expect(resolveAllowedWorkspace(root, [root])).resolves.toBe(root);
   });
 
-  it('rejects a traversal that resolves outside every root', async () => {
+  it('rejects a literal .. traversal outside every root', async () => {
     const { root, outside } = await roots();
-    await rejectsWith(
-      resolveAllowedWorkspace(join(root, '..', 'outside'), [root]),
-      'workspace_not_allowed',
-    );
-    await expect(
-      resolveAllowedWorkspace(join(root, '..', 'outside'), [root, outside]),
-    ).resolves.toBe(outside);
+    // Built by hand, not with `join`: `join` normalizes the `..` away before the
+    // policy ever sees it, and the literal form is what a caller can actually send.
+    const traversal = `${root}${sep}..${sep}outside`;
+    expect(traversal).toContain(`..${sep}`);
+
+    await rejectsWith(resolveAllowedWorkspace(traversal, [root]), 'workspace_not_allowed');
+    await expect(resolveAllowedWorkspace(traversal, [root, outside])).resolves.toBe(outside);
   });
 
   it('resolves a symlink before the containment check', async () => {

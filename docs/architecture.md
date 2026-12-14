@@ -588,7 +588,9 @@ Parsing and gating rules, implemented by `src/compat.ts`:
 The parser and verdict ship in `src/compat.ts` (Wave 0) and are unit-tested without a child
 process. The probe ships in `src/sessions/version-probe.ts` (`shipped (Wave 1, #3)`): it runs
 `gentle-shell --version --json` before every session's child is spawned, bounds the wait and the
-payload, and never turns a spawn error, a timeout, or a non-zero exit into a verdict. The verdict is
+payload, and never turns a spawn error, a timeout, or a non-zero exit into a verdict. The manager
+exposes the probe as a constructor seam (`probe`), whose only legitimate replacement is a verdict
+the caller already holds; there is no flag that skips the gate. The verdict is
 recorded on the session and reported in its snapshot. Desktop RPC capability discovery is a
 separate, per-session runtime step (#5): it answers "which optional methods does this child
 advertise", not "is this version supported". Version gating is not replaced by discovery, and

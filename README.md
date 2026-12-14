@@ -14,8 +14,10 @@ Wave 1 session plane. `src/transport/` spawns `gentle-shell --mode rpc`, frames 
 newline-delimited JSON on the child's stdin and stdout, correlates responses by outer request id,
 routes unsolicited records to subscribers, and owns the shutdown cascade. `src/sessions/` sits on
 top of it: it mints opaque session ids, canonicalizes and allow-lists workspace paths, gates every
-spawn on `gentle-shell --version --json`, keeps exactly one child per session, derives the session
-state from transport evidence, notifies terminal waiters, and shuts down idempotently. The binary
+spawn on a compat verdict (the `gentle-shell --version --json` probe is the default; the `probe`
+option only replaces it with a verdict the caller already holds), keeps exactly one child per
+session, derives the session state from transport evidence, notifies terminal waiters, and shuts
+down idempotently. The binary
 does **not** wire either module up yet — the MCP tool surface is issue #8 — so there is still **no
 working bridge from this checkout**: the binary starts an MCP server over stdio and registers zero
 tools.
