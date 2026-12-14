@@ -6,16 +6,19 @@ The intended design: the client speaks MCP over stdio, while one gentle-mcp proc
 long-lived Gentle Shell runtime per managed session and proxies requests to it. It is a bridge,
 not an orchestrator.
 
-## Status: Wave 1 transport library
+## Status: Wave 1 library modules
 
 This repository contains the package skeleton, tooling, CI, the two pure modules that later waves
-build on (`src/config.ts`, `src/compat.ts`), and the Wave 1 managed child-process transport.
-`src/transport/` is implemented and tested as a library module: it spawns
-`gentle-shell --mode rpc`, frames and reads newline-delimited JSON on the child's stdin and
-stdout, correlates responses by outer request id, routes unsolicited records to subscribers, and
-owns the shutdown cascade. The binary does **not** wire it up yet — session management is issue
-#3 — so there is still **no working bridge from this checkout**: the binary starts an MCP server
-over stdio and registers zero tools.
+build on (`src/config.ts`, `src/compat.ts`), the Wave 1 managed child-process transport, and the
+Wave 1 session plane. `src/transport/` spawns `gentle-shell --mode rpc`, frames and reads
+newline-delimited JSON on the child's stdin and stdout, correlates responses by outer request id,
+routes unsolicited records to subscribers, and owns the shutdown cascade. `src/sessions/` sits on
+top of it: it mints opaque session ids, canonicalizes and allow-lists workspace paths, gates every
+spawn on `gentle-shell --version --json`, keeps exactly one child per session, derives the session
+state from transport evidence, notifies terminal waiters, and shuts down idempotently. The binary
+does **not** wire either module up yet — the MCP tool surface is issue #8 — so there is still **no
+working bridge from this checkout**: the binary starts an MCP server over stdio and registers zero
+tools.
 
 Design and policy documents live in [`docs/`](docs/): architecture, protocol, and security. They
 describe shipped transport behaviour alongside the target design of the later waves.
@@ -26,8 +29,8 @@ describe shipped transport behaviour alongside the target design of the later wa
 - pnpm (CI pins major 12; the lockfile is `lockfileVersion: 9.0`).
 - A supported `gentle-shell` on `PATH`, or a path to one in `GENTLE_SHELL_BIN`.
 
-Supported CLI versions are defined in `src/compat.ts` (the gate is pure and not wired into
-the binary yet):
+Supported CLI versions are defined in `src/compat.ts` (the parser is pure; `src/sessions/` runs it
+before every spawn):
 
 | Component    | Supported | Notes                                                         |
 | ------------ | --------- | ------------------------------------------------------------- |
@@ -44,7 +47,10 @@ error naming the variable and the accepted values; there are no silent fallbacks
 
 The Wave 1 transport adds no variable to this list: it takes every timing and bound as constructor
 input, and it forces `GENTLE_SHELL_INTERACTIVE_HOST=1` onto the child it spawns rather than
-reading a configured value (see the security note below).
+reading a configured value (see the security note below). `src/sessions/` consumes
+`GENTLE_SHELL_BIN` and `GENTLE_MCP_WORKSPACE_ROOTS` through its constructor and fails closed: an
+empty root list opens no workspace at all, and a root that does not resolve stops the manager from
+opening.
 
 | Variable                     | Default        | Accepted values                                                   |
 | ---------------------------- | -------------- | ----------------------------------------------------------------- |
@@ -88,14 +94,23 @@ src/
     subscribers.ts         ordered, failure-isolated fan-out of transport events
     process-transport.ts   one managed child: spawn, readiness, state, shutdown cascade
     index.ts               barrel: the single import surface of the transport plane
-test/         vitest suites: the pure modules, plus transport suites that spawn a fake RPC child
-  fixtures/fake-rpc-child.mjs  test double for `gentle-shell --mode rpc`
+  sessions/   the session plane: workspace policy, compat gate, registry, per-session state
+    errors.ts              typed failures with a stable code
+    workspace.ts           allow-list canonicalization and containment
+    version-probe.ts       bounded `gentle-shell --version --json` probe
+    session.ts             one session: id, workspace, transport, state, waiters
+    manager.ts             registry: create, get, list, close, shutdown
+    index.ts               barrel: the single import surface of the session plane
+test/         vitest suites: the pure modules, plus transport and session suites that spawn fakes
+  fixtures/fake-rpc-child.mjs     test double for `gentle-shell --mode rpc`
+  fixtures/fake-version-probe.mjs test double for `gentle-shell --version --json`
 docs/         architecture, protocol, and security documents
 .github/      CI workflow (format, lint, typecheck, test, build on Node 22 and 24)
 ```
 
-Later waves add RPC, session, event, and tool modules under `src/`, mirroring the roadmap waves;
-`src/transport/` is the first of them and nothing imports it from `src/index.ts` yet.
+Later waves add RPC, event, and tool modules under `src/`, mirroring the roadmap waves;
+`src/transport/` and `src/sessions/` are the Wave 1 modules and nothing imports them from
+`src/index.ts` yet.
 `src/index.ts` deliberately stays small and prints every diagnostic to stderr, because stdout
 carries the MCP protocol (see spec S10).
 
