@@ -58,6 +58,12 @@ export const DEFAULT_MAX_PENDING_DIALOGS = 16;
  */
 export const DEFAULT_MAX_SETTLED_DIALOGS = 64;
 
+/**
+ * How many settled ids are remembered so a reused id is never mistaken for a
+ * fresh one, even after its settled record was pruned (S11, D12).
+ */
+export const DIALOG_ID_MEMORY = 256;
+
 /** Lifecycle of one tracked dialog. */
 export type DialogState = 'pending' | 'answered' | 'cancelled' | 'expired' | 'closed';
 
@@ -233,6 +239,8 @@ export class DialogRegistry {
   readonly #now: () => Date;
   readonly #log: TransportLog | undefined;
   readonly #entries = new Map<string, DialogEntry>();
+  /** Ids whose dialog settled; survives pruning of the settled records. */
+  readonly #retired = new Set<string>();
   #incarnation = 0;
   #capacityExceeded = 0;
   #closedAt: string | null = null;
@@ -330,7 +338,9 @@ export class DialogRegistry {
     }
 
     const existing = this.#entries.get(request.id);
-    let reused = false;
+    // A settled id is remembered independently of its record, so pruning the
+    // settled history cannot make a stale id look unused (S11, D12).
+    const reused = this.#retired.has(request.id);
     if (existing !== undefined) {
       if (existing.state === 'pending') {
         // Two live requests with one id cannot both be answered; the first is
@@ -349,7 +359,6 @@ export class DialogRegistry {
       // retained only so a late answer is reported, never silently forwarded to
       // the new question (S11), which is why the new incarnation must be named.
       this.#entries.delete(request.id);
-      reused = true;
     }
 
     if (this.pendingCount >= this.#maxPending) {
@@ -523,6 +532,7 @@ export class DialogRegistry {
 
       // Possibly applied: the dialog stays consumed and is never retried.
       entry.answerOutcome = 'unknown';
+      this.#retire(id);
       const dialog = this.#view(entry);
       this.#emit({ kind: 'answer_unknown', dialog });
       throw new DialogError({
@@ -539,6 +549,7 @@ export class DialogRegistry {
     }
 
     entry.answerOutcome = 'sent';
+    this.#retire(id);
     const dialog = this.#view(entry);
     this.#emit({ kind: terminal === 'cancelled' ? 'cancelled' : 'answered', dialog });
     return {
@@ -568,6 +579,7 @@ export class DialogRegistry {
       entry.state = 'closed';
       entry.settledAt = this.#closedAt;
       this.#clearTimer(entry);
+      this.#retire(entry.request.id);
       this.#emit({ kind: 'closed', dialog: this.#view(entry) });
     }
   }
@@ -596,6 +608,24 @@ export class DialogRegistry {
       closedAt: this.#closedAt,
       closedReason: this.#closedReason,
     };
+  }
+
+  /**
+   * Remembers an id whose dialog settled, so a later admission under that id is
+   * a reuse even after the settled record was pruned (D12).
+   *
+   * The memory is bounded like the transport's settled-id memory: an id retired
+   * longer than this many settlements ago is no longer guarded, which is why a
+   * caller answers from a freshly read view rather than from a cached id.
+   */
+  #retire(id: string): void {
+    this.#retired.delete(id);
+    this.#retired.add(id);
+    while (this.#retired.size > DIALOG_ID_MEMORY) {
+      const oldest = this.#retired.values().next().value;
+      if (oldest === undefined) return;
+      this.#retired.delete(oldest);
+    }
   }
 
   #arm(entry: DialogEntry): void {
@@ -629,6 +659,7 @@ export class DialogRegistry {
     entry.state = 'expired';
     entry.settledAt = this.#now().toISOString();
     this.#clearTimer(entry);
+    this.#retire(id);
     this.#emit({ kind: 'expired', dialog: this.#view(entry) });
   }
 

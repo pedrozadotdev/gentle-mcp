@@ -695,6 +695,52 @@ describe('answer delivery failures', () => {
     return { fake, dialogs };
   }
 
+  it('remembers a settled id after the settled history is pruned', async () => {
+    const fake = fakeTransport();
+    const dialogs = new SessionDialogs({
+      sessionId: 'sess-pruned',
+      transport: fake.transport,
+      now: () => new Date(),
+      maxSettledDialogs: 1,
+    });
+    const emitConfirm = (id: string): void => {
+      fake.emit({
+        type: 'extension_ui_request',
+        id,
+        method: 'confirm',
+        title: 'Proceed?',
+        message: id,
+      });
+    };
+
+    emitConfirm('reused');
+    await dialogs.respond('reused', { kind: 'cancel' });
+    emitConfirm('filler');
+    await dialogs.respond('filler', { kind: 'cancel' });
+
+    // Admitting a third id prunes the oldest settled record, so the 'reused'
+    // entry is gone from the table before the child reuses its id.
+    emitConfirm('trigger');
+    expect(dialogs.get('reused')).toBeNull();
+
+    emitConfirm('reused');
+    await rejectsWith(
+      dialogs.respond('reused', { kind: 'confirm', confirmed: true }),
+      'dialog_superseded',
+    );
+    expect(fake.attempts).toHaveLength(2);
+
+    const fresh = dialogs.get('reused');
+    if (fresh === null) throw new Error('expected the reused dialog to be pending');
+    await dialogs.respond(
+      'reused',
+      { kind: 'confirm', confirmed: true },
+      { incarnation: fresh.incarnation },
+    );
+    expect(fake.attempts).toHaveLength(3);
+    dialogs.close();
+  });
+
   it('returns a provably unsent dialog to pending', async () => {
     const { fake, dialogs } = openFake('sess-write-failed');
     fake.failWith(new TransportError({ code: 'not_ready', message: 'the child is not ready' }));

@@ -279,7 +279,8 @@ Rules:
 - **A reused id must be re-read.** A child that reuses an id it already settled opens a new
   incarnation of that id: the dialog view's `incarnation` differs, and an answer that does not name
   the current one is refused with `dialog_superseded` instead of being forwarded to the newer
-  question. Answering a dialog the caller just read needs no extra field.
+  question. A caller passes the `incarnation` of the view it just read. Settled ids are remembered
+  in a bounded memory, so reuse is still detected after the settled record itself was pruned.
 - **Capacity is bounded and refusal is reported.** The table holds `maxPendingDialogs` pending
   dialogs (16 by default) plus a bounded history of settled ones from which a late answer is
   reported as `dialog_already_answered` rather than `dialog_not_found`. A request that arrives
