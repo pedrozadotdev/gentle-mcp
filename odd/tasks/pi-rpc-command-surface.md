@@ -225,4 +225,4 @@ plane, plus the documentation that stops describing `src/rpc/` as planned.
   stderr, and D9 records the string-only rule; `docs/security.md:233` forbids verbatim child
   stdout/stderr in tool output, and redaction policy stays with #11. `D-8`/`JD-B-002` — recorded by D12.
   Maintenance verification: `pnpm format:check` ok · `pnpm lint` no issues · `pnpm typecheck` ok ·
-  `pnpm test` 34/34 in the two rpc suites (243/243 overall) · `pnpm build` ok.
+  `pnpm test` 34/34 in the two rpc suites (244/244 overall) · `pnpm build` ok.
