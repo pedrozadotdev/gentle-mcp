@@ -1,7 +1,7 @@
 # gentle-mcp architecture
 
-> **Status: Wave 2 — transport, sessions, the Pi RPC command plane, and the Desktop RPC client
-> implemented.**
+> **Status: Wave 3 — transport, sessions, the Pi RPC command plane, the Desktop RPC client, and the
+> headless dialog plane implemented.**
 > `src/transport/` is implemented as a library module by issue #2: the managed child-process
 > transport that owns spawning, JSONL framing, request correlation, event routing, and shutdown.
 > `src/sessions/` is implemented as a library module by issue #3: the registry that mints session
@@ -11,8 +11,13 @@
 > acceptance rather than completion. `src/desktop/` is implemented as a library module by issue #5:
 > the Gentle Shell Desktop RPC client that discovers a session's advertised methods and events,
 > correlates the domain reply by the inner `requestId` on `setWidget` records, keeps a bounded
-> pending table with deadlines and cancellation, and tracks the `session_snapshot` sequence. Every
-> other runtime component described here is still planned.
+> pending table with deadlines and cancellation, and tracks the `session_snapshot` sequence.
+> `src/events/` is implemented for the headless dialog slice by issue #6: it parses the child's
+> `extension_ui_request` records, keeps one pending-dialog table per session, answers each tracked
+> dialog once after the documented validation, and republishes settlements on a bounded dialog
+> event queue with a promise long poll. The rest of that module — the general per-session event
+> stream, retention, and task waiters — is still planned (#7), and no MCP tool surface exists yet
+> (#8). The remaining runtime components described here are still planned.
 > Issue #1 delivered the design, the supported Gentle Shell contract, and the package skeleton (a
 > bare stdio MCP server plus configuration and compatibility parsing).
 >
@@ -28,6 +33,11 @@
 >   client; the binary does not wire it up yet.
 > - `shipped (Wave 2, #5)` — present in this repository under `src/desktop/` as the Desktop RPC
 >   client with mandatory capability discovery; the binary does not wire it up yet.
+> - `shipped (Wave 3, #6)` — present in this repository under `src/events/` as the headless dialog
+>   plane: UI-request parsing, the per-session pending-dialog table, the bounded dialog event queue,
+>   and the per-session controller that answers a dialog exactly once. That module's general event
+>   stream, retention, and task waiters are `planned (#7)`; the binary does not wire the dialog
+>   plane up yet, and the MCP surface that drives it is #8.
 > - `planned (#N)` — not implemented; the named roadmap issue delivers it.
 >
 > Related documents: [`./protocols.md`](./protocols.md) owns wire-level detail (frames,
@@ -96,21 +106,23 @@ until the release issue #13.
 
 The module layout mirrors the roadmap waves. Wave 0 delivered exactly three source modules —
 `src/index.ts`, `src/config.ts`, `src/compat.ts` — plus the package and tooling configuration;
-Wave 1 (#2) adds `src/transport/` and (#3) `src/sessions/` as library modules, and Wave 2 adds
-`src/rpc/` (#4) and `src/desktop/` (#5) as library modules. The remaining directory rows below are
-**planned and do not exist yet**; nothing may import them until the named issue lands.
+Wave 1 (#2) adds `src/transport/` and (#3) `src/sessions/` as library modules, Wave 2 adds
+`src/rpc/` (#4) and `src/desktop/` (#5) as library modules, and Wave 3 adds the headless dialog
+slice of `src/events/` (#6). The remaining directory rows below are **planned and do not exist
+yet**, and nothing may import them until the named issue lands; `src/events/` is the one partial
+row, and its remaining responsibilities stay with #7.
 
-| Module           | Single responsibility                                                                                                                                                                                                                                                                                                                   | MUST NOT                                                                                                                                                                  | Delivered by                                                        |
-| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
-| `src/index.ts`   | Bin entry and composition root: read config, build the `McpServer`, connect `StdioServerTransport`, report configuration errors on stderr, install signal handlers for shutdown. Tool registration is planned.                                                                                                                          | Parse child protocol frames; write anything other than MCP frames to stdout; contain business logic.                                                                      | shipped (Wave 0) bare stdio server; tool surface `planned (#8, #9)` |
-| `src/config.ts`  | Parse and validate the environment-driven configuration: Wave 0 covers `GENTLE_SHELL_BIN`, `GENTLE_MCP_LOG_LEVEL`, and `GENTLE_MCP_WORKSPACE_ROOTS`; resource limits and the child environment allow-list arrive with the issues that consume them.                                                                                     | Spawn processes; read protocol or session state; default a security-relevant setting to a permissive value.                                                               | shipped (Wave 0)                                                    |
-| `src/compat.ts`  | Parse the `gentle-shell --version --json` probe (`gentle-shell.version/v1`) and produce a compatibility verdict with an actionable diagnostic.                                                                                                                                                                                          | Spawn a session; interpret protocol frames; guess when the probe output is missing or unparseable.                                                                        | shipped (Wave 0)                                                    |
-| `src/transport/` | Own exactly one child process: spawn, JSONL framing on stdin/stdout, stderr capture, write queue, exit and error observation.                                                                                                                                                                                                           | Correlate the wire-level `id` ↔ `response` pairing and own the §4.2 process state; it MUST NOT interpret command semantics, derive task state, or answer dialogs.         | `shipped (Wave 1, #2)`                                              |
-| `src/rpc/`       | Pi RPC command client (outer `id` correlation): validate `prompt`/`steer`/`abort`/`get_state`, build the documented frames, and project each answer into an acceptance result.                                                                                                                                                          | Spawn or kill children; mint session ids; answer dialogs; turn acceptance into completion; assume a Desktop RPC method exists.                                            | `shipped (Wave 2, #4)`                                              |
-| `src/desktop/`   | Gentle Shell Desktop RPC client: typed envelope and local refusals, mandatory capability discovery and per-session gating, inner `requestId` correlation of asynchronous `setWidget` replies, bounded pending table with deadlines and cancellation, snapshot model, and the `session_snapshot` sequence with gap reporting and resync. | Write a `setWidget` record or any `extension_ui_request`; read the outer Pi response as the domain result; assume a method exists; infer support from the schema version. | `shipped (Wave 2, #5)`                                              |
-| `src/sessions/`  | Session registry and workspace lifecycle: mint ids, bind workspace root + child + lifecycle token, derive the per-session state from transport evidence, tear down.                                                                                                                                                                     | Decide dialog answers; infer task completion; share one child between sessions.                                                                                           | `shipped (Wave 1, #3)`                                              |
-| `src/tools/`     | One thin MCP tool per operation: zod input schema, session resolution, delegation to sessions/rpc/events, typed result.                                                                                                                                                                                                                 | Turn `unknown` into success; hide retries; fabricate consent or completion.                                                                                               | `planned (#8, #9)`                                                  |
-| `src/events/`    | Per-session ordered event stream with sequence numbers, bounded buffers and loss accounting, pending-dialog table, wait primitives, status snapshots.                                                                                                                                                                                   | Block the child stdout reader on a slow MCP client; drop a dialog silently; buffer without a bound.                                                                       | `planned (#7; dialog transport #6)`                                 |
+| Module           | Single responsibility                                                                                                                                                                                                                                                                                                                   | MUST NOT                                                                                                                                                                  | Delivered by                                                                                                                                     |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `src/index.ts`   | Bin entry and composition root: read config, build the `McpServer`, connect `StdioServerTransport`, report configuration errors on stderr, install signal handlers for shutdown. Tool registration is planned.                                                                                                                          | Parse child protocol frames; write anything other than MCP frames to stdout; contain business logic.                                                                      | shipped (Wave 0) bare stdio server; tool surface `planned (#8, #9)`                                                                              |
+| `src/config.ts`  | Parse and validate the environment-driven configuration: Wave 0 covers `GENTLE_SHELL_BIN`, `GENTLE_MCP_LOG_LEVEL`, and `GENTLE_MCP_WORKSPACE_ROOTS`; resource limits and the child environment allow-list arrive with the issues that consume them.                                                                                     | Spawn processes; read protocol or session state; default a security-relevant setting to a permissive value.                                                               | shipped (Wave 0)                                                                                                                                 |
+| `src/compat.ts`  | Parse the `gentle-shell --version --json` probe (`gentle-shell.version/v1`) and produce a compatibility verdict with an actionable diagnostic.                                                                                                                                                                                          | Spawn a session; interpret protocol frames; guess when the probe output is missing or unparseable.                                                                        | shipped (Wave 0)                                                                                                                                 |
+| `src/transport/` | Own exactly one child process: spawn, JSONL framing on stdin/stdout, stderr capture, write queue, exit and error observation.                                                                                                                                                                                                           | Correlate the wire-level `id` ↔ `response` pairing and own the §4.2 process state; it MUST NOT interpret command semantics, derive task state, or answer dialogs.         | `shipped (Wave 1, #2)`                                                                                                                           |
+| `src/rpc/`       | Pi RPC command client (outer `id` correlation): validate `prompt`/`steer`/`abort`/`get_state`, build the documented frames, and project each answer into an acceptance result.                                                                                                                                                          | Spawn or kill children; mint session ids; answer dialogs; turn acceptance into completion; assume a Desktop RPC method exists.                                            | `shipped (Wave 2, #4)`                                                                                                                           |
+| `src/desktop/`   | Gentle Shell Desktop RPC client: typed envelope and local refusals, mandatory capability discovery and per-session gating, inner `requestId` correlation of asynchronous `setWidget` replies, bounded pending table with deadlines and cancellation, snapshot model, and the `session_snapshot` sequence with gap reporting and resync. | Write a `setWidget` record or any `extension_ui_request`; read the outer Pi response as the domain result; assume a method exists; infer support from the schema version. | `shipped (Wave 2, #5)`                                                                                                                           |
+| `src/sessions/`  | Session registry and workspace lifecycle: mint ids, bind workspace root + child + lifecycle token, derive the per-session state from transport evidence, tear down.                                                                                                                                                                     | Decide dialog answers; infer task completion; share one child between sessions.                                                                                           | `shipped (Wave 1, #3)`                                                                                                                           |
+| `src/tools/`     | One thin MCP tool per operation: zod input schema, session resolution, delegation to sessions/rpc/events, typed result.                                                                                                                                                                                                                 | Turn `unknown` into success; hide retries; fabricate consent or completion.                                                                                               | `planned (#8, #9)`                                                                                                                               |
+| `src/events/`    | Per-session ordered event stream with sequence numbers, bounded buffers and loss accounting, pending-dialog table, wait primitives, status snapshots.                                                                                                                                                                                   | Block the child stdout reader on a slow MCP client; drop a dialog silently; buffer without a bound.                                                                       | `shipped (Wave 3, #6)` pending-dialog table, dialog event queue and dialog controller; general stream, retention and task waiters `planned (#7)` |
 
 Dependency direction (binding, not a suggestion):
 
@@ -119,6 +131,8 @@ Dependency direction (binding, not a suggestion):
 - `src/tools/` may import `sessions`, `events`, and `rpc`; it MUST NOT touch `src/transport/`
   directly.
 - `src/sessions/` may import `transport`, `rpc`, `events`, and `config`.
+- `src/events/` may import `transport` only. It MUST NOT import `sessions`, `rpc`, or `tools`, and
+  it writes to a child solely through the transport handle it is given.
 - `src/rpc/` may import `transport`; it MUST NOT import `sessions`.
 - `src/transport/` imports neither `rpc`, `sessions`, `tools`, nor `events`; it emits parsed frames,
   raw stderr chunks, and lifecycle signals upward.
@@ -146,6 +160,7 @@ flowchart TB
   sessions --> rpc
   sessions --> events
   sessions --> transport
+  events --> transport
   rpc --> transport
   transport --> child
   sessions --> config
@@ -178,8 +193,9 @@ correlated response, or an explicit server action — and every transition is re
 session event stream and reflected in the status snapshot.
 
 `shipped (Wave 1, #3)` — `src/sessions/` derives this vocabulary from the transport and adds no
-state of its own; `waiting_for_input` is not derivable before the pending-dialog table (#6/#7), so
-it is deliberately absent rather than guessed.
+state of its own. The pending-dialog table ships in `src/events/` (#6), but deriving
+`waiting_for_input` from it is the session-state work of #7, so the state remains deliberately
+absent rather than guessed.
 
 | State      | Meaning                                                                                                                                   | Observable transition trigger                                                                 |
 | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
@@ -308,9 +324,14 @@ Routing rules:
 - **Order per session is preserved end to end.** A sequence number is assigned once, at parse time,
   and is not reordered, collapsed, or renumbered. Ordering across different sessions is not defined
   and MUST NOT be claimed.
-- **A dialog request is never dropped.** Dialog frames bypass the lossy ring and enter a reserved
-  pending-dialog table, from which they are emitted to (a), (b), and (c) as they arrive. A dialog
-  frame MUST NOT be discarded to make room for ordinary events.
+- **A dialog request is never dropped** `shipped (Wave 3, #6)` for the dialog plane itself. Dialog
+  frames bypass the lossy ring and enter a reserved pending-dialog table, from which they are
+  emitted to (a), (b), and (c) as they arrive. `src/events/dialogs.ts` subscribes to the transport
+  directly, admits every tracked UI request into its own session's table, and republishes each
+  settlement (`admitted`, `answered`, `cancelled`, `expired`, `closed`, `answer_unknown`,
+  `refused`) on a bounded dialog event queue; the session snapshot already reports the pending
+  count as `pendingDialogs`. Feeding dialog events into the general per-session stream is #7. A
+  dialog frame MUST NOT be discarded to make room for ordinary events.
 - **Unbounded queues are forbidden.** Ordinary events go into a fixed-capacity per-session ring.
   The capacity is configuration (`src/config.ts`, fixed in #7/#11); it is not part of the Wave 0
   contract.
@@ -318,10 +339,18 @@ Routing rules:
   carrying the dropped sequence range and count is emitted on the same stream, counted in the
   snapshot, and surfaced to any waiter that depended on the lost range. Loss is never silent, and
   it is never reported as "no events".
-- **Dialogs are bounded by deadline, not by ring capacity.** The pending-dialog table is bounded by
-  the dialog answer deadline and the session limit. If the table itself is exhausted — only
-  reachable through pathological child behaviour — the session transitions to `failed` and the
-  pending dialog is reported as unanswered. It is not silently discarded or auto-answered.
+- **Dialogs are bounded by capacity and deadline, not by ring capacity** `shipped (Wave 3, #6)`.
+  The pending-dialog table holds `maxPendingDialogs` entries (16 by default) and every dialog also
+  carries a server-side deadline of `min(dialogTimeoutMs, advertised timeout)` (300 000 ms by
+  default). A request that arrives while the table is full is refused and reported as
+  `capacity_exceeded` with its raw id and counted in the dialog snapshot
+  (`SessionDialogs.snapshot().capacityExceeded`); it is neither discarded nor
+  auto-answered, and no pending dialog is evicted to make room. A dialog past its deadline is
+  settled `expired` and reported, and no frame is ever written for it. The session-level `failed`
+  escalation for a pathological table overflow needs a transport fail path that does not exist
+  yet, so it remains `planned (#7, #11)` instead of being claimed here. A retained record is bounded
+  by the transport's 1 MiB line cap and by the table count; per-record byte caps and the
+  environment wiring for every bound are #11.
 - **The transport hands events over through a bounded queue** `shipped (Wave 1, #2)`. Emitting
   appends to a bounded FIFO and returns; the fan-out runs in a later check phase, **after** the bytes
   already delivered have been parsed and correlated. Ordering is the reader's ordering, handlers are
@@ -394,7 +423,7 @@ Tool categories (the catalogue itself belongs to #8 and #9; names and schemas ar
 | Task control               | prompt, steer, abort through native Pi RPC                       | #4 (shipped), #8 |
 | Status and snapshots       | status reads and Desktop RPC `get_snapshot` where advertised     | #5, #8           |
 | Events and waits           | read events by cursor, wait for a condition without busy polling | #7, #8           |
-| Dialogs                    | list pending dialog requests, submit a supplied answer           | #6, #8           |
+| Dialogs                    | list pending dialog requests, submit a supplied answer           | #6 (shipped), #8 |
 | Inspection and supervision | agents, jobs, session/change/diff inspection where advertised    | #9               |
 
 ### 7.1 One MCP call end to end
@@ -430,19 +459,23 @@ events or a snapshot that shows it.
 Each layer bounds a different wait and fails differently. A timeout at one layer MUST NOT be
 reported as success at another.
 
-| Layer            | What is bounded                                                  | On expiry                                                                                                                                                                                                                                                |
-| ---------------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Transport write  | Handing one frame line to the child's stdin (pipe backpressure). | A stalled write may have been partially applied, so the command resolves with a write-timeout cause and outcome `unknown`, never `not-sent`; the queue keeps accepting later records, so Wave 1 sets no health flag — repeated stalls are a #11 concern. |
-| Command response | Waiting for the Pi RPC response carrying the matching outer id.  | The call resolves as `unknown` with a timeout cause; the child stays alive; a late response is logged and discarded; the id is never re-matched.                                                                                                         |
-| Dialog answer    | Holding a pending dialog open for a controller answer.           | The dialog is reported as still pending/expired. It MUST NOT be answered, defaulted, or treated as consent; the child is not killed by this alone.                                                                                                       |
-| Task observation | A wait or snapshot call observing task progress.                 | The call returns the current snapshot as `unknown`/`in_progress` with the cursor; completion is not inferred.                                                                                                                                            |
+| Layer            | What is bounded                                                                                                           | On expiry                                                                                                                                                                                                                                                |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Transport write  | Handing one frame line to the child's stdin (pipe backpressure).                                                          | A stalled write may have been partially applied, so the command resolves with a write-timeout cause and outcome `unknown`, never `not-sent`; the queue keeps accepting later records, so Wave 1 sets no health flag — repeated stalls are a #11 concern. |
+| Command response | Waiting for the Pi RPC response carrying the matching outer id.                                                           | The call resolves as `unknown` with a timeout cause; the child stays alive; a late response is logged and discarded; the id is never re-matched.                                                                                                         |
+| Dialog answer    | Holding a pending dialog open for a controller answer: `min(dialogTimeoutMs, advertised timeout)`, 300 000 ms by default. | The dialog is settled `expired` and reported. It MUST NOT be answered, defaulted, or treated as consent, and no frame is written for it; the child is not killed by this alone.                                                                          |
+| Task observation | A wait or snapshot call observing task progress.                                                                          | The call returns the current snapshot as `unknown`/`in_progress` with the cursor; completion is not inferred.                                                                                                                                            |
 
-All four are configurable through `src/config.ts`. The transport-plane defaults were fixed by #2
-and ship in `src/transport/`; the dialog-answer and task-observation defaults are still planned
-(#7/#11). None of the shipped values is wired through `src/config.ts` yet: the transport takes
-every bound as a constructor option (`TransportOptions`), and `src/sessions/` passes them through
-unchanged — it consumes only the executable and the workspace allow-list from configuration. The
-bound wiring lands with #11.
+All four are meant to be configurable through `src/config.ts`. The transport-plane defaults were fixed by #2
+and ship in `src/transport/`; the dialog-answer default was fixed by #6 and ships in `src/events/`
+as a constructor option, while the task-observation default is still planned (#7/#11). None of the
+shipped values is wired through `src/config.ts` yet: the transport takes every bound as a
+constructor option (`TransportOptions`), the dialog plane takes `dialogTimeoutMs` (300 000 ms by
+default, capped by a shorter `timeout` the request advertises), `maxPendingDialogs` (16),
+`maxSettledDialogs` (64), and `maxDialogEvents` (256) through `ManagedSessionDialogsOptions` and
+`SessionManagerOptions.dialogs`, and `src/sessions/` passes them through unchanged — it consumes
+only the executable and the workspace allow-list from configuration. The bound wiring lands with
+#11.
 
 The shipped transport defaults (paths relative to `src/transport/`):
 
