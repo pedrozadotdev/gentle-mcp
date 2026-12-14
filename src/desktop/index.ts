@@ -7,5 +7,9 @@
  * inner `requestId` — never by the outer Pi request `id` — has one visible entry
  * point.
  */
+export * from './capabilities.js';
+export * from './client.js';
 export * from './envelope.js';
 export * from './errors.js';
+export * from './sequence.js';
+export * from './snapshot.js';

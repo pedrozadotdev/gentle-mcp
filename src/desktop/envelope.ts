@@ -102,9 +102,7 @@ export interface DesktopEventEnvelope {
 
 /** Any parsed Desktop RPC reply. */
 export type DesktopEnvelope =
-  | DesktopSuccessEnvelope
-  | DesktopFailureEnvelope
-  | DesktopEventEnvelope;
+  DesktopSuccessEnvelope | DesktopFailureEnvelope | DesktopEventEnvelope;
 
 function invalid(message: string, cause?: unknown): DesktopRpcError {
   return new DesktopRpcError({ code: 'invalid_request', message, cause });
@@ -251,7 +249,9 @@ function requireRequestId(value: unknown, nullable: boolean): string | null {
   return value;
 }
 
-function parseResponse(value: Record<string, unknown>): DesktopSuccessEnvelope | DesktopFailureEnvelope {
+function parseResponse(
+  value: Record<string, unknown>,
+): DesktopSuccessEnvelope | DesktopFailureEnvelope {
   const ok = value['ok'];
   if (typeof ok !== 'boolean') {
     throw malformed('response ok must be a boolean');

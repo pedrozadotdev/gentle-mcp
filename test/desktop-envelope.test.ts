@@ -57,11 +57,15 @@ describe('buildDesktopRequest', () => {
       expect(buildDesktopRequest({ requestId: 'desktop-1', method }).method).toBe(method);
     }
 
-    for (const method of ['Get_Snapshot', '1snapshot', '_snapshot', 'snapshot-diff', 'snapshot diff', '']) {
-      expectCode(
-        () => buildDesktopRequest({ requestId: 'desktop-1', method }),
-        'invalid_request',
-      );
+    for (const method of [
+      'Get_Snapshot',
+      '1snapshot',
+      '_snapshot',
+      'snapshot-diff',
+      'snapshot diff',
+      '',
+    ]) {
+      expectCode(() => buildDesktopRequest({ requestId: 'desktop-1', method }), 'invalid_request');
     }
 
     // The documented pattern caps the method at 64 characters.
@@ -76,7 +80,10 @@ describe('buildDesktopRequest', () => {
 
   it('rejects a requestId outside 1-128 characters', () => {
     for (const requestId of ['', 'a'.repeat(129), 42 as unknown as string]) {
-      expectCode(() => buildDesktopRequest({ requestId, method: 'capabilities' }), 'invalid_request');
+      expectCode(
+        () => buildDesktopRequest({ requestId, method: 'capabilities' }),
+        'invalid_request',
+      );
     }
 
     expect(

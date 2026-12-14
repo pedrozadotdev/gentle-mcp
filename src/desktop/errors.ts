@@ -38,6 +38,7 @@ export type DesktopRpcErrorCode =
   | 'invalid_section'
   | 'capabilities_unavailable'
   | 'queue_full'
+  | 'client_closed'
   // Observed defects.
   | 'malformed_payload'
   | 'request_timeout'
@@ -62,6 +63,7 @@ export const DESKTOP_RPC_ERROR_OUTCOMES: Readonly<
   invalid_section: 'not-sent',
   capabilities_unavailable: 'not-sent',
   queue_full: 'not-sent',
+  client_closed: 'not-sent',
   malformed_payload: 'unknown',
   request_timeout: 'unknown',
   cancelled: 'unknown',
@@ -95,7 +97,7 @@ export interface DesktopRpcErrorOptions {
    * verdict: a local refusal is `not-sent`, a partial write is `unknown`, and
    * only the transport can tell them apart.
    */
-  readonly outcome?: DesktopRpcErrorOutcome;
+  readonly outcome?: DesktopRpcErrorOutcome | undefined;
   /** The inner Desktop RPC id this failure belongs to, when there is one. */
   readonly requestId?: string | null | undefined;
   /** The remote code, when `code` is `remote_error`. */
