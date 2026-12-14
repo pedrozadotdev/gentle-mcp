@@ -1,0 +1,106 @@
+# gentle-mcp Wave 2 Pi RPC command surface
+
+Issue #4 of roadmap #14: expose the native Pi RPC commands that submit and control work, as a typed,
+validated library layer over the shipped transport and session plane. Code and tests for the command
+plane, plus the documentation that stops describing `src/rpc/` as planned.
+
+## Specs
+
+### Issue scope (verbatim, issue #4)
+
+- **S1** — "`prompt` to start a new agent turn."
+- **S2** — "`steer` (where supported) to redirect the current turn."
+- **S3** — "`abort` to stop the current turn."
+- **S4** — "Any required status/session commands supported by the target Pi RPC version."
+- **S5** — "Keep command payloads aligned with the installed Gentle Shell/Pi RPC protocol; do not invent undocumented fields."
+- **S6** — "Distinguish command acceptance from task progress/completion."
+- **S7** — "Provide stable MCP-facing result structures with session ID, request ID, accepted state, and timestamps."
+- **S8** — "Support cancellation and timeout semantics without silently converting a timeout into successful completion."
+- **S9** — "Preserve user-provided task text exactly; do not add an LLM, planner, or automatic prompt rewriting layer."
+- **S10** — "Document version-specific behavior and runtime capability checks."
+
+### Issue tests and acceptance (verbatim, issue #4)
+
+- **S11** — "Prompt acceptance versus later completion events."
+- **S12** — "Steer and abort behavior."
+- **S13** — "Unsupported command/version behavior."
+- **S14** — "Timeouts and session closure during command execution."
+- **S15** — "MCP can submit a task to a managed Gentle Shell session and return promptly after the command is accepted."
+- **S16** — "MCP does not claim task completion merely because the outer Pi RPC response arrived."
+- **S17** — "Abort/steer target the intended session only."
+
+### Frozen rules from the installed protocol and docs/ (verbatim)
+
+- **S18** — "Every command may carry an optional string `id`; the matching `response` repeats it" (`docs/protocols.md:143`).
+- **S19** — "`data.disposition` is `\"handled\"` if an extension command or input handler consumed the prompt, `\"queued\"` if Pi queued it during a run, or `\"started\"` if Pi accepted it to start a run. This describes the submitted prompt, not independent work started by an extension or a guarantee of completion." (`pi-coding-agent/docs/rpc-commands.md:36`).
+- **S20** — "`success: true` means the prompt was accepted, queued, or handled immediately. `success: false` means the prompt was rejected before acceptance. Failures after acceptance are reported through the normal event and message stream, not as a second `response` for the same request id." (`pi-coding-agent/docs/rpc-commands.md:38`).
+- **S21** — "A `success: true` `prompt` response means the prompt was **accepted, queued, or handled** (`\"started\"`, `\"queued\"`, `\"handled\"`). It is not a completion signal." (`docs/protocols.md:169-170`).
+- **S22** — "Task state must be derived from later events and snapshots, never from the command response." (`docs/protocols.md:175`).
+- **S23** — "A state that cannot be derived from observed events is reported as **`unknown`**, never as success and never as idle." (`docs/protocols.md:178`).
+- **S24** — "The first result deliberately cannot say \"done\". Completion is only observable through later events or a snapshot that shows it." (`docs/architecture.md:427-428`).
+- **S25** — "The call resolves as `unknown` with a timeout cause; the child stays alive; a late response is logged and discarded; the id is never re-matched." (`docs/architecture.md:444`).
+- **S26** — "Aborting a **wait** cancels only the observation. It does not abort the Gentle Shell task, and the server MUST NOT report that it did." (`docs/architecture.md:452-453`).
+- **S27** — "Aborting a **task** requires the native Pi RPC `abort` command (#4). Its effect is also observed later; the response to `abort` is acceptance, not proof that work stopped." (`docs/architecture.md:453-454`).
+- **S28** — "Process termination is a lifecycle action owned by the session manager. No tool, and no rpc client, may signal a pid." (`docs/architecture.md:459`).
+- **S29** — "`src/rpc/` — Pi RPC client (outer id correlation) and Desktop RPC client (server-minted inner `requestId`, asynchronous widget replies), plus runtime capability discovery." with the forbidden column "Spawn or kill children; mint session ids; answer dialogs; assume a Desktop RPC method exists." (`docs/architecture.md:97`).
+- **S30** — "`{\"id\":\"req-1\",\"type\":\"prompt\",\"message\":\"Explain the failing test\"}`" and "`{\"id\":\"req-1\",\"type\":\"response\",\"command\":\"prompt\",\"success\":true,\"data\":{\"disposition\":\"started\"}}`" (`docs/protocols.md:151-152`).
+- **S31** — "| `steer` | `{\"id\",\"type\":\"steer\",\"message\":string}` | `{\"disposition\":\"queued\" \| \"handled\"}` |" and "| `abort` | `{\"id\",\"type\":\"abort\"}` | none |" (`docs/protocols.md:158-159`).
+- **S32** — "`{\"type\": \"get_state\"}`" with the response data keys `model`, `thinkingLevel`, `isStreaming`, `isCompacting`, `steeringMode`, `followUpMode`, `sessionFile`, `sessionId`, `sessionName`, `autoCompactionEnabled`, `messageCount`, `pendingMessageCount` (`pi-coding-agent/docs/rpc-commands.md:157-181`).
+- **S33** — "**During streaming**: If the agent is already streaming, you must specify `streamingBehavior` to queue the message" with `\"steer\"` and `\"followUp\"` (`pi-coding-agent/docs/rpc-commands.md:22-31`).
+
+## Locked decisions (parent-owned, not open)
+
+- **D1 — A dedicated `src/rpc/` layer, not methods on the session.** `docs/architecture.md:97` already
+  names `src/rpc/` for the Pi RPC client; #4 delivers its Pi half only and #5 owns Desktop RPC. The
+  layer takes a session id and its `SessionManager`, resolves the session there, and reaches the
+  transport through the session. It never mints sessions and never spawns, signals, or kills
+  (S28, S29).
+- **D2 — The command result has one shape, and its `state` cannot mean "done".** Every call returns
+  `{ sessionId, requestId, command, state, submittedAt, settledAt, disposition?, error? }` with
+  `state` one of `accepted | rejected | unknown` (S7). `accepted` means the child answered
+  `success: true` — an accepted, queued, or handled command (S20, S21, S24). A transport timeout,
+  a lost response, or a child exit after the write is `unknown`, never `accepted` and never a
+  completion (S8, S25).
+- **D3 — Validation rejects, it never rewrites.** `prompt` and `steer` accept a non-empty string
+  `message` and forward it byte-for-byte: no trimming, no whitespace normalization, no template
+  expansion, no rewriting of any kind (S9, S5). Everything the caller did not ask for — `images`,
+  `streamingBehavior` — is either forwarded exactly as validated or refused, never invented.
+- **D4 — `get_state` is the only status command.** S4 asks for the status/session commands the
+  target Pi RPC supports; the supported floor documents `get_state` (S32) and nothing in this issue
+  needs another. Its result is an observation: `isStreaming` and `pendingMessageCount` describe the
+  child at that moment, not whether a task succeeded (S6, S22, S23). `abort` deliberately does not
+  wait for or invent a stopped state (S27).
+- **D5 — Cancellation is per call, and it is not task abort.** A caller `AbortSignal` cancels the
+  pending response wait only, which lands on `state: 'unknown'` with the transport's abort cause
+  (S26, S8). Stopping work is the separate `abort` command (S27).
+- **D6 — Request ids are minted here, one per submitted command.** The Pi RPC id is optional
+  (S18) but correlation requires it, so this layer mints `crypto.randomUUID()` per command and
+  returns it as `requestId`; a caller-supplied id is not accepted, so two controllers can never
+  collide and the id in the result is always the one that was written.
+- **D7 — `steer` and `abort` are always sent, and the child's answer decides.** The supported floor
+  documents both (S31, S33), so no local capability gate invents support. A child that rejects the
+  command answers a normal `success: false` response, which becomes `state: 'rejected'` with the
+  typed `error` — the future/unknown-version behaviour S13 asks to prove (S10).
+- **D8 — `prompt` during a live run is a caller error, not a queue policy.** Without
+  `streamingBehavior` the child rejects the prompt (S33), so this layer forwards the documented
+  field when the caller sets it and otherwise sends nothing extra: the child's rejection is
+  reported as `rejected`, not converted into a silent `steer`.
+
+## Tasks
+
+- T1 `odd/tasks/pi-rpc-command-surface.md` + Engram mirror + todo list — S1–S33 — parent — commit (this file)
+- T2 `src/rpc/errors.ts`, `src/rpc/commands.ts` + `test/rpc-commands.test.ts` — S1–S5, S9, S18–S21, S30, S31, S33 — parent, test-first — commit
+- T3 `src/rpc/client.ts` + `test/rpc-client.test.ts` — S1–S8, S11–S17, S22–S29, S32 — parent, test-first — commits
+- T4 `src/rpc/index.ts`, `README.md`, `docs/architecture.md`, `docs/protocols.md` status rows — S10, S29 — parent — commit
+- T5 verification (format, lint, typecheck, test, build) — all — parent — evidence in Log
+- T6 Judgment Day adversarial review: 2 blind judges, at most 2 scoped fix rounds — S6, S8, S17 — parent + `jd-fix-agent` — ledger in Log
+
+## Log
+
+- L1 (user, verbatim): "Following the Roadmap(Issue #14), let's implement Issue #4. When implemented run a Judgement Day Adversarial Review."
+- L2 (evidence): branch `issue-4` at `775cc48` (merge of #3), clean tree; `src/` holds `config.ts`,
+  `compat.ts`, `index.ts`, `transport/`, `sessions/`. Issues #4 and #14 read from `gh`.
+- L3 (evidence, parent): the installed `pi-coding-agent@1.10.0` RPC reference documents `prompt`
+  (`docs/rpc-commands.md:7-44`), `steer` (`:46-69`), `abort` (`:94-105`) and `get_state` (`:157-186`);
+  `prompt` carries optional `images` and `streamingBehavior`, and explicitly returns
+  `success: false` for a prompt rejected before acceptance.
