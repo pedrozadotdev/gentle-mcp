@@ -189,6 +189,30 @@ describe('command response projection', () => {
     expect(extra).not.toHaveProperty('disposition');
   });
 
+  it('reports only the dispositions the submitted command documents', () => {
+    const abortStarted = projectCommandResponse(
+      { command: 'abort' },
+      context,
+      response({ command: 'abort', success: true, data: { disposition: 'started' } }),
+    );
+    const steerStarted = projectCommandResponse(
+      { command: 'steer', input: { message: 'go left' } },
+      context,
+      response({ command: 'steer', success: true, data: { disposition: 'started' } }),
+    );
+    const steerQueued = projectCommandResponse(
+      { command: 'steer', input: { message: 'go left' } },
+      context,
+      response({ command: 'steer', success: true, data: { disposition: 'queued' } }),
+    );
+
+    expect(abortStarted.state).toBe('accepted');
+    expect(abortStarted).not.toHaveProperty('disposition');
+    expect(steerStarted.state).toBe('accepted');
+    expect(steerStarted).not.toHaveProperty('disposition');
+    expect(steerQueued.disposition).toBe('queued');
+  });
+
   it('projects a success:false answer as a typed rejection with a bounded message', () => {
     const result = projectCommandResponse(
       { command: 'steer', input: { message: 'go left' } },

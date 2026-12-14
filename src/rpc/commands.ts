@@ -226,6 +226,14 @@ export function buildCommandFrame(
   }
 }
 
+/** The dispositions each command documents; `abort` documents none (S31). */
+const DISPOSITIONS_BY_COMMAND: Readonly<Record<CommandName, readonly PromptDisposition[]>> = {
+  prompt: PROMPT_DISPOSITIONS,
+  steer: ['queued', 'handled'],
+  abort: [],
+  get_state: [],
+};
+
 function boundedText(value: unknown, fallback: string): string {
   if (typeof value !== 'string' || value.trim() === '') {
     return fallback;
@@ -271,13 +279,13 @@ function rejectedResult(
   };
 }
 
-function readDisposition(data: unknown): PromptDisposition | undefined {
+function readDisposition(command: CommandName, data: unknown): PromptDisposition | undefined {
+  const documented = DISPOSITIONS_BY_COMMAND[command];
   if (!isRecord(data)) {
     return undefined;
   }
   const disposition = data['disposition'];
-  return typeof disposition === 'string' &&
-    PROMPT_DISPOSITIONS.includes(disposition as PromptDisposition)
+  return typeof disposition === 'string' && documented.includes(disposition as PromptDisposition)
     ? (disposition as PromptDisposition)
     : undefined;
 }
@@ -353,7 +361,7 @@ export function projectCommandResponse(
   }
 
   const result: CommandResult = { ...baseResult(request, context), state: 'accepted' };
-  const disposition = readDisposition(record['data']);
+  const disposition = readDisposition(request.command, record['data']);
   return disposition === undefined ? result : { ...result, disposition };
 }
 
