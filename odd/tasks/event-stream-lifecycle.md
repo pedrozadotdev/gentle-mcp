@@ -202,6 +202,21 @@ unknowable; its events stay counted in `dropped`/`droppedCritical`. An independe
 confirmed the ordering, merge, bound, monotonicity, completeness and lifecycle fixes and could not
 reproduce that edge with a seeded search.
 
+## Third adversarial review (PR #21)
+
+| ID   | Severity | Root cause                                                                                                                                                                                                                                                                                | Resolution                                                                                                                                                                                                                                                                                                    |
+| ---- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| P2-1 | P2       | Every `LossRange` produced by one eviction wave inherited the wave's `critical` flag, so a protected dialog taken together with unrelated ordinary records classified those records as dialog losses; `droppedCritical` over-counted and no consumer could tell which range held the dialog. | `RingEviction` no longer carries a criticality flag at all. Each contiguous run is classified from its own members (`isDialogEvent`), so a dialog is critical and a record is not. Every protected-slot loss is a dialog by construction, so no critical loss can be missed. |
+| P2-2 | P2       | The same leak happened one level down: `lossRanges` merged contiguous events and ORed their classification, and `#mergeNeighbours` merged contiguous ranges without comparing classification. A record touching a dialog range became critical.                                                                                        | A run and a merge require the same classification as well as contiguity, so dialog runs and ordinary runs never join. `droppedCritical` now counts exactly the dialog events dropped. |
+| P3   | P3       | `docs/architecture.md` §3 carried two contradictory `src/events/` rules: an older one allowing `transport` only and forbidding `rpc`, and the one this feature added allowing `rpc` types and the `desktop` error value.                                                                   | One authoritative bullet states the actual imports (`transport`, `rpc` types, `desktop` event and error contract with the `DesktopRpcError` value for `instanceof`), the prohibitions (`sessions`, `tools`, `index`, `config`), and why the `sessions` prohibition is load-bearing: `src/sessions/` imports `src/events/`, so the reverse edge would close a cycle. |
+
+Regression tests added (`test/event-stream.test.ts` 30, +2): a mixed eviction wave that takes an
+ordinary record and a protected dialog reports one critical range and one ordinary range with
+`dropped: 2`, `droppedCritical: 1`; a retirement sharing a wave with an ordinary record keeps its
+critical classification while the record stays ordinary; the out-of-order dialog test now asserts
+that the dialog range stays separate from the record ranges it would otherwise have absorbed.
+Events-plane total: 111 tests; repository total: 498.
+
 ## Log
 
 - L1 (user, request): "Following the Roadmap(Issue #14), let's implement Issue #7. When
@@ -295,6 +310,14 @@ reproduce that edge with a seeded search.
 - L20 (evidence): after the merge, `pnpm format:check`, `pnpm lint`, `pnpm typecheck` and
   `pnpm build` are clean, and `pnpm test` → 25 files, 496 tests (109 events-plane tests from this
   feature, 61 dialog-plane tests from #6, the rest pre-existing).
+- L21 (third adversarial review, PR #21): loss criticality was applied per eviction wave instead of
+  per lost event, both in `#recordEviction` and in the run/merge helpers, so ordinary records could
+  be reported as dialog losses. Classification is now per run from the event kind, the ring carries
+  no criticality flag, and a merge requires equal classification. The dependency rules in
+  `docs/architecture.md` §3 were consolidated into one authoritative statement after an older bullet
+  still claimed `src/events/` may import `transport` only.
+- L22 (evidence): `pnpm format:check`, `pnpm lint`, `pnpm typecheck`, `pnpm build` clean;
+  `pnpm test` → 25 files, 498 tests.
 - L3 (orchestrator, decision): dialog answer transport stays out of scope (#6, parallel workstream).
   The stream observes dialog arrivals and exposes them as protected events plus a `dialog_pending`
   wait target, so acceptance criterion "wait for dialog arrival" is met without inventing a pending
