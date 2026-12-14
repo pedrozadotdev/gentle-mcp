@@ -21,11 +21,16 @@
  *
  * The queue is bounded. When it is full, the oldest **non-critical** entry is
  * evicted; if every buffered entry is critical, the oldest critical entry is
- * evicted instead. Every eviction is counted and reported through
- * `onDropped` (and a dropped critical event is reported at error level by the
- * transport), so a loss is never silent. Criticality is the caller's knowledge:
- * lifecycle facts, desyncs, and dialog requests are critical; ordinary records
- * are not.
+ * evicted instead. Every eviction is counted and reported through `onDropped`
+ * (and a dropped critical event is reported at error level by the transport), so
+ * a loss is never silent. Criticality is the caller's knowledge: lifecycle facts,
+ * desyncs, and dialog requests are critical; ordinary records are not.
+ *
+ * Enqueueing never calls back: {@link Subscribers.emit} pushes and trims, with no
+ * user code in between, so a re-entrant `emit` from a reporting callback cannot
+ * observe or produce a queue past `maxBufferedEvents`. Losses are reported once
+ * per dispatch turn, after the queue drains, which is also what keeps overflow
+ * reporting from recursing into itself.
  *
  * ## Subscriber contract
  *
@@ -118,6 +123,9 @@ export class Subscribers<T> {
   #scheduled: NodeJS.Immediate | null = null;
   #dropped = 0;
   #droppedCritical = 0;
+  /** Evictions not yet reported; reported once per dispatch turn. */
+  #unreportedDropped = 0;
+  #unreportedDroppedCritical = 0;
 
   constructor(options: SubscribersOptions = {}) {
     const max = options.maxBufferedEvents ?? DEFAULT_MAX_BUFFERED_EVENTS;
@@ -171,13 +179,11 @@ export class Subscribers<T> {
    * calls this and moves on to the next record.
    */
   emit(event: T, options: EmitOptions = {}): void {
-    const critical = options.critical === true;
-
-    if (this.#queue.length >= this.#maxBufferedEvents) {
-      this.#evict();
-    }
-
-    this.#queue.push({ event, critical });
+    // Push first, then trim, with no callback in between: a re-entrant emit from
+    // a reporting callback can then never push a queue that is already full past
+    // the bound, because trimming has no way to run user code mid-way.
+    this.#queue.push({ event, critical: options.critical === true });
+    this.#trimToBound();
     this.#schedule();
   }
 
@@ -215,7 +221,8 @@ export class Subscribers<T> {
     for (;;) {
       const next = this.#queue.shift();
       if (next === undefined) {
-        return;
+        // Not `return`: losses recorded by this turn are still unreported.
+        break;
       }
 
       for (const handler of [...this.#handlers]) {
@@ -236,23 +243,54 @@ export class Subscribers<T> {
         }
       }
     }
+
+    this.#reportDropped();
   }
 
-  /** Evicts the oldest non-critical entry, or the oldest entry if all are critical. */
-  #evict(): void {
-    const evictable = this.#queue.findIndex((entry) => !entry.critical);
-    const index = evictable === -1 ? 0 : evictable;
-    const removed = this.#queue.splice(index, 1)[0];
-    if (removed === undefined) {
-      return;
-    }
+  /**
+   * Reports evictions made since the last turn, once, after the queue drained.
+   *
+   * Reporting outside the enqueue path is what stops overflow from recursing: a
+   * callback that emits more events (the transport fails the session and emits a
+   * state fact) only appends to an empty queue, and anything it evicts is reported
+   * on the next turn instead of inside this one.
+   */
+  #reportDropped(): void {
+    const ordinary = this.#unreportedDropped;
+    const critical = this.#unreportedDroppedCritical;
+    this.#unreportedDropped = 0;
+    this.#unreportedDroppedCritical = 0;
 
-    if (removed.critical) {
-      this.#droppedCritical += 1;
-    } else {
-      this.#dropped += 1;
+    if (ordinary > 0) {
+      this.#onDropped?.({ count: ordinary, critical: false });
     }
+    if (critical > 0) {
+      this.#onDropped?.({ count: critical, critical: true });
+    }
+  }
 
-    this.#onDropped?.({ count: 1, critical: removed.critical });
+  /**
+   * Evicts until the queue is within its bound, oldest non-critical first.
+   *
+   * Must stay free of callbacks: it runs inside {@link Subscribers.emit}, and any
+   * user code here could re-enter `emit` between the trim and the push.
+   */
+  #trimToBound(): void {
+    while (this.#queue.length > this.#maxBufferedEvents) {
+      const evictable = this.#queue.findIndex((entry) => !entry.critical);
+      const index = evictable === -1 ? 0 : evictable;
+      const removed = this.#queue.splice(index, 1)[0];
+      if (removed === undefined) {
+        return;
+      }
+
+      if (removed.critical) {
+        this.#droppedCritical += 1;
+        this.#unreportedDroppedCritical += 1;
+      } else {
+        this.#dropped += 1;
+        this.#unreportedDropped += 1;
+      }
+    }
   }
 }

@@ -180,12 +180,13 @@ describe('Subscribers bounds and overflow', () => {
     subscribers.emit('two');
     subscribers.emit('three');
 
+    // The bound holds synchronously; losses are reported on the dispatch turn.
     expect(subscribers.pending).toBe(2);
     expect(subscribers.dropped).toBe(1);
-    expect(drops).toEqual([{ count: 1, critical: false }]);
 
     await subscribers.flush();
 
+    expect(drops).toEqual([{ count: 1, critical: false }]);
     expect(received).toEqual(['two', 'three']);
   });
 
@@ -200,10 +201,10 @@ describe('Subscribers bounds and overflow', () => {
 
     expect(subscribers.dropped).toBe(1);
     expect(subscribers.droppedCritical).toBe(0);
-    expect(drops).toEqual([{ count: 1, critical: false }]);
 
     await subscribers.flush();
 
+    expect(drops).toEqual([{ count: 1, critical: false }]);
     expect(received).toEqual(['dialog', 'ordinary-2']);
   });
 
@@ -219,10 +220,10 @@ describe('Subscribers bounds and overflow', () => {
     // reported as critical so the transport can log it at error level.
     expect(subscribers.dropped).toBe(1);
     expect(subscribers.droppedCritical).toBe(1);
-    expect(drops).toEqual([{ count: 1, critical: true }]);
 
     await subscribers.flush();
 
+    expect(drops).toEqual([{ count: 1, critical: true }]);
     expect(received).toEqual(['dialog-2']);
   });
 
@@ -236,6 +237,39 @@ describe('Subscribers bounds and overflow', () => {
 
     expect(received).toEqual(['one']);
     expect(subscribers.pending).toBe(0);
+  });
+
+  it('never exceeds the bound when a drop callback emits a critical event', async () => {
+    const drops: { count: number; critical: boolean }[] = [];
+    const pendingDuringCallback: number[] = [];
+    let subscribers: Subscribers<string> | null = null;
+
+    subscribers = new Subscribers<string>({
+      maxBufferedEvents: 1,
+      onDropped: (dropped) => {
+        drops.push(dropped);
+        // The callback that used to re-enter the enqueue path between the
+        // eviction and the push, pushing the queue one past its bound.
+        subscribers?.emit('nested', { critical: true });
+        pendingDuringCallback.push(subscribers?.pending ?? -1);
+      },
+    });
+
+    subscribers.emit('dialog-1', { critical: true });
+    subscribers.emit('dialog-2', { critical: true });
+
+    // Synchronous, before any dispatch turn: the bound held through the drop.
+    expect(subscribers.pending).toBeLessThanOrEqual(1);
+
+    await subscribers.flush();
+
+    expect(drops.length).toBeGreaterThan(0);
+    expect(drops.every((dropped) => dropped.critical)).toBe(true);
+    expect(pendingDuringCallback.length).toBeGreaterThan(0);
+    // And it held while the callback ran, not only after everything settled.
+    expect(Math.max(...pendingDuringCallback)).toBeLessThanOrEqual(1);
+    expect(subscribers.pending).toBeLessThanOrEqual(1);
+    expect(subscribers.droppedCritical).toBeGreaterThanOrEqual(1);
   });
 
   it('rejects an unusable bound instead of buffering without one', () => {
