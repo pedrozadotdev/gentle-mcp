@@ -196,3 +196,17 @@ owns it. Code and tests only for the transport plane, plus the documentation tha
   verifier's `prettier --check` failure on `docs/architecture.md` did not reproduce here; it ran in a
   scratch copy it also contaminated with a package install, so that report is discarded rather than
   acted on.
+- L17 (RDD, native review): the whole Wave 1 candidate (`ff5d0fd..7ddd407`, 21 paths, 4351 authored
+  lines) was refused at preflight with `lens_context_budget_exceeded` — the complete reviewer
+  evidence does not fit the native budget, and no authority was created. Per the offered
+  continuation the candidate was reduced to the correction commit
+  (`6e968e64..7ddd407`, 11 paths, 496 changed lines), reviewed on lineage
+  `review-37b8ae766366ef18` with the risk, resilience and reliability lenses: three reviewer runs,
+  verdict `approved`, authority burned by the exact acknowledgement
+  (`gentle-ai.review-acknowledged/v1`). Delivery stays ordinary repository policy: nothing is
+  pushed, no pull request is opened and the issue is not closed from this session.
+- L18 (gap, open): the six implementation slices before the correction commit are covered by the
+  independent verifier, 135 tests, typecheck, lint and build, but not by a native review
+  transaction: a single transaction cannot hold the whole wave. Splitting them into their own
+  chained candidates (`d1acb95`, `7a4f161`, `05e67da`+`469b9ce`, `6e968e6`) is the follow-up, and
+  each needs its own review budget.
