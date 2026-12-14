@@ -203,6 +203,8 @@ in-scope hardening, not as a Judgment Day fix batch:
   `prettier --check .` clean, `pnpm vitest run` → 22 files, 399 tests passed. Terminal judgment:
   `JUDGMENT: APPROVED`. The judgment creates no delivery authority: push, pull request, and merge
   remain the user's decisions.
+- L13 (user, delivery): PR #21 opened from `issue-7` against `main` with `Closes #7. Refs #14`. CI
+  (`node 22`, `node 24`: format, lint, typecheck, test, build) passed on run 49331419670.
 - L3 (orchestrator, decision): dialog answer transport stays out of scope (#6, parallel workstream).
   The stream observes dialog arrivals and exposes them as protected events plus a `dialog_pending`
   wait target, so acceptance criterion "wait for dialog arrival" is met without inventing a pending
