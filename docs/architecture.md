@@ -1,10 +1,13 @@
 # gentle-mcp architecture
 
-> **Status: Wave 1 — transport implemented.** `src/transport/` is implemented as a library module
-> by issue #2: the managed child-process transport that owns spawning, JSONL framing, request
-> correlation, event routing, and shutdown. Every other runtime component described here is still
-> planned. Issue #1 delivered the design, the supported Gentle Shell contract, and the package
-> skeleton (a bare stdio MCP server plus configuration and compatibility parsing).
+> **Status: Wave 1 — transport and sessions implemented.** `src/transport/` is implemented as a
+> library module by issue #2: the managed child-process transport that owns spawning, JSONL framing,
+> request correlation, event routing, and shutdown. `src/sessions/` is implemented as a library
+> module by issue #3: the registry that mints session ids, enforces the workspace allow-list, gates
+> every spawn on the version probe, and owns per-session lifecycle. Every other runtime component
+> described here is still planned. Issue #1 delivered the design, the supported Gentle Shell
+> contract, and the package skeleton (a bare stdio MCP server plus configuration and compatibility
+> parsing).
 >
 > Status labels used in this document:
 >
@@ -12,6 +15,8 @@
 >   metadata, tooling, and the three Wave 0 source modules).
 > - `shipped (Wave 1, #2)` — present in this repository under `src/transport/`; the binary does
 >   not wire that module up yet.
+> - `shipped (Wave 1, #3)` — present in this repository under `src/sessions/`; the binary does not
+>   wire it up yet, and the MCP surface that drives it is #8.
 > - `planned (#N)` — not implemented; the named roadmap issue delivers it.
 >
 > Related documents: [`./protocols.md`](./protocols.md) owns wire-level detail (frames,
@@ -90,7 +95,7 @@ Wave 1 (#2) adds `src/transport/` as a library module. The remaining directory r
 | `src/compat.ts`  | Parse the `gentle-shell --version --json` probe (`gentle-shell.version/v1`) and produce a compatibility verdict with an actionable diagnostic.                                                                                                      | Spawn a session; interpret protocol frames; guess when the probe output is missing or unparseable.                                                                | shipped (Wave 0)                                                    |
 | `src/transport/` | Own exactly one child process: spawn, JSONL framing on stdin/stdout, stderr capture, write queue, exit and error observation.                                                                                                                       | Correlate the wire-level `id` ↔ `response` pairing and own the §4.2 process state; it MUST NOT interpret command semantics, derive task state, or answer dialogs. | `shipped (Wave 1, #2)`                                              |
 | `src/rpc/`       | Pi RPC client (outer id correlation) and Desktop RPC client (server-minted inner `requestId`, asynchronous widget replies), plus runtime capability discovery.                                                                                      | Spawn or kill children; mint session ids; answer dialogs; assume a Desktop RPC method exists.                                                                     | `planned (#4, #5)`                                                  |
-| `src/sessions/`  | Session registry and workspace lifecycle: mint ids, bind workspace root + child + lifecycle token, drive the per-session state machine, tear down.                                                                                                  | Decide dialog answers; infer task completion; share one child between sessions.                                                                                   | `planned (#3)`                                                      |
+| `src/sessions/`  | Session registry and workspace lifecycle: mint ids, bind workspace root + child + lifecycle token, derive the per-session state from transport evidence, tear down.                                                                                 | Decide dialog answers; infer task completion; share one child between sessions.                                                                                   | `shipped (Wave 1, #3)`                                              |
 | `src/tools/`     | One thin MCP tool per operation: zod input schema, session resolution, delegation to sessions/rpc/events, typed result.                                                                                                                             | Turn `unknown` into success; hide retries; fabricate consent or completion.                                                                                       | `planned (#8, #9)`                                                  |
 | `src/events/`    | Per-session ordered event stream with sequence numbers, bounded buffers and loss accounting, pending-dialog table, wait primitives, status snapshots.                                                                                               | Block the child stdout reader on a slow MCP client; drop a dialog silently; buffer without a bound.                                                               | `planned (#7; dialog transport #6)`                                 |
 
@@ -158,6 +163,10 @@ stdin and reads a child's stdout. These two rules are what keep the two protocol
 States are per session. Every transition is observable — it is caused by a transport event, a
 correlated response, or an explicit server action — and every transition is recorded on the
 session event stream and reflected in the status snapshot.
+
+`shipped (Wave 1, #3)` — `src/sessions/` derives this vocabulary from the transport and adds no
+state of its own; `waiting_for_input` is not derivable before the pending-dialog table (#6/#7), so
+it is deliberately absent rather than guessed.
 
 | State      | Meaning                                                                                                                                   | Observable transition trigger                                                                 |
 | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
@@ -310,6 +319,11 @@ Routing rules:
   evicted only when nothing else can be, which is logged at `error`.
   This is a handoff buffer, not a store: session event history, sequence numbers, retention, loss
   accounting for a slow MCP client and event retrieval stay with `src/events/` (#7).
+- **Per-session fan-out is bounded too** `shipped (Wave 1, #3)`. `src/sessions/` forwards the
+  transport events of its child to the session's own subscribers, tagged with the `sessionId`, over
+  the same bounded, failure-isolated fan-out. A subscriber that throws or falls behind cannot affect
+  the child or another session, and every drop is counted in the session snapshot. The rule that
+  forbids unbounded queues applies one level up as well.
 - **What a subscriber may do** (`shipped (Wave 1, #2)`). A handler runs on the event loop, so the
   contract is explicit: do lightweight, non-blocking work; no CPU-intensive synchronous work; the
   transport never awaits asynchronous work and only watches the single promise a handler returns for
@@ -413,8 +427,9 @@ reported as success at another.
 All four are configurable through `src/config.ts`. The transport-plane defaults were fixed by #2
 and ship in `src/transport/`; the dialog-answer and task-observation defaults are still planned
 (#7/#11). None of the shipped values is wired through `src/config.ts` yet: the transport takes
-every bound as a constructor option (`TransportOptions`), and `src/config.ts` wiring lands with
-#3/#11.
+every bound as a constructor option (`TransportOptions`), and `src/sessions/` passes them through
+unchanged — it consumes only the executable and the workspace allow-list from configuration. The
+bound wiring lands with #11.
 
 The shipped transport defaults (paths relative to `src/transport/`):
 
@@ -571,8 +586,12 @@ Parsing and gating rules, implemented by `src/compat.ts`:
    method is assumed, and no capability is guessed.
 
 The parser and verdict ship in `src/compat.ts` (Wave 0) and are unit-tested without a child
-process. Wiring the probe at startup and again before each session's child is spawned is
-`planned (#3)`; the verdict then becomes part of the status snapshot. Desktop RPC capability
-discovery is a separate, per-session runtime step (#5): it answers "which optional methods does this
-child advertise", not "is this version supported". Version gating is not replaced by discovery,
-and discovery is never assumed to succeed.
+process. The probe ships in `src/sessions/version-probe.ts` (`shipped (Wave 1, #3)`): it runs
+`gentle-shell --version --json` before every session's child is spawned, bounds the wait and the
+payload, and never turns a spawn error, a timeout, or a non-zero exit into a verdict. The manager
+exposes the probe as a constructor seam (`probe`), whose only legitimate replacement is a verdict
+the caller already holds; there is no flag that skips the gate. The verdict is
+recorded on the session and reported in its snapshot. Desktop RPC capability discovery is a
+separate, per-session runtime step (#5): it answers "which optional methods does this child
+advertise", not "is this version supported". Version gating is not replaced by discovery, and
+discovery is never assumed to succeed.
