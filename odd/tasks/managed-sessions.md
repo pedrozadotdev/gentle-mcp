@@ -111,6 +111,7 @@ planned.
 - T4 `src/sessions/session.ts`, `src/sessions/manager.ts`, `src/sessions/index.ts` + `test/managed-sessions.test.ts` — S1–S6, S8–S12, S14–S16, S18–S22, S29–S31 — parent (inline), test-first — commits e55e8ef + 3e6d327
 - T5 `README.md`, `docs/architecture.md`, `docs/security.md` status and behaviour rows for the shipped session plane — S1, S7, S23, S24–S26 — parent (delegated writer, context backstop) — commit 2b94ed5
 - T6 verification (format, lint, typecheck, test, build) + this record — all — parent — evidence in L12
+- T7 Judgment Day adversarial review: 2 blind judges, 2 scoped fix rounds — S6, S15, S16 — parent + `jd-fix-agent` — commit (this slice); ledger and rounds in L16
 
 ## Log
 
@@ -169,4 +170,30 @@ planned.
   primary worktree rather than its scratch copy, so its `format:check`/`lint`/`typecheck`/`test`
   numbers are the same evidence recorded in L12 plus the follow-up re-run in `cd71ddc`, not a second
   independent execution. Nothing contradicts them, and no claim rests on the isolation.
+- L16 (Judgment Day, parent + judges + jd-fix-agent): target `d3049b7..c363866` (tree
+  `dde6310`). Two blind judges (`jd-judge-a`, `jd-judge-b`) produced 5 rows. Frozen ledger:
+  **2 CRITICAL** — `JD-A-001` (create() could register a session after `#closeAll()` had
+  snapshotted the registry, so `shutdown()` resolved with `sessions: 0` while that child came up
+  `ready` and stayed alive) and `JD-A-002` (`close(id)` returned early for any terminal state, so a
+  child left alive by critical-event overflow — `failed` with `exitInfo === null` — was never
+  cascaded and kept working in the workspace) — plus **3 WARNING** (informational, no fix by
+  protocol): `JD-A-003` the manager's `log` is not forwarded to the transport; `JD-A-004` the
+  terminal latch ignores the `exit` event, which reproduces a `waitForTerminal()` hang under
+  `transport.maxBufferedEvents: 1`; `JD-B-003` `session.transport` exposes `shutdown()`. Duplicates
+  folded: `JD-B-001` = `JD-A-002`, `JD-B-002` = `JD-A-001`.
+- L17 (Judgment Day, round 1 of 2): fix batch hash `bc24e99…` (post-probe and post-start closing
+  checks; `close()` cascades whenever `exitInfo === null`). All three regressions were shown RED
+  against the pre-fix manager before GREEN. Re-judgment: `JD-A-002` **verified** by both judges;
+  `JD-A-001` split (`verified` / `corroborated`) and therefore survived, because the child could
+  still start before its registration and shutdown never waited for it.
+- L18 (Judgment Day, round 2 of 2): fix batch hash `f9dd34a…`. The session now registers in its
+  `starting` state before `transport.start()`, `#closeAll()` closes and re-scans until nothing is
+  left un-attempted, a creation transfers its reserved slot to the live session so `maxSessions`
+  counts it exactly once, a failed start de-registers and shuts down, and a creation that loses the
+  race re-checks the latch, closes the child (idempotent, added in controller review) and rejects
+  `shutting_down` with no record. The fix agent had deleted the existing concurrent-limit
+  regression; it was restored. Re-judgment: `JD-A-001` **verified** by both judges. Final
+  verification: format:check, lint, typecheck, `pnpm test` 210/210 over 11 files, build — all green.
+  Verdict: `JUDGMENT: APPROVED`. The three WARNING rows are carried forward as ordinary follow-up
+  work, not delivery blockers.
 

@@ -164,6 +164,11 @@ export class SessionManager {
   /**
    * Creates one session: validates, gates, spawns, and registers.
    *
+   * The session enters the registry in its `starting` state before its child
+   * starts, so `list()` can show it there and a `shutdown()` that begins meanwhile
+   * closes that child instead of missing it: this call then rejects
+   * `shutting_down` rather than returning a terminal session.
+   *
    * Every rejection is a typed {@link SessionError} and leaves no record behind —
    * a failed creation is not a session (`S20`). The workspace reservation is
    * released on every path, so one failure never locks a workspace out.
@@ -173,15 +178,35 @@ export class SessionManager {
 
     const workspaceRoot = await resolveAllowedWorkspace(input?.workspaceRoot, this.#roots);
     this.#reserve(workspaceRoot);
+    let reservationHeld = true;
+    let slotReserved = true;
+    const transferSlotToSession = (): void => {
+      if (!slotReserved) return;
+      this.#reservedSlots -= 1;
+      slotReserved = false;
+    };
+    const releaseReservation = (): void => {
+      if (!reservationHeld) return;
+      this.#release(workspaceRoot, slotReserved);
+      reservationHeld = false;
+    };
 
     try {
       const compat = await this.#gate();
-      const session = await this.#spawn(workspaceRoot, compat);
-      this.#sessions.set(session.id, session);
+      this.#assertOpen();
+      const session = await this.#spawn(workspaceRoot, compat, transferSlotToSession);
+      if (this.#closing) {
+        await this.#shutdown;
+        // Idempotent: the cascade normally closed this child already, but a session
+        // must never leave the registry while its child could still be running.
+        await session.close();
+        this.#sessions.delete(session.id);
+        this.#assertOpen();
+      }
       this.#log?.('debug', `session ${session.id} is ready on ${workspaceRoot}`);
       return session;
     } finally {
-      this.#release(workspaceRoot);
+      releaseReservation();
     }
   }
 
@@ -211,11 +236,11 @@ export class SessionManager {
    * Closes one session and returns its terminal snapshot.
    *
    * Only that session's child is shut down (`S15`), and closing a session that is
-   * already terminal is a no-op that reports the recorded cause.
+   * whose child exit is already observed is a no-op that reports the recorded cause.
    */
   async close(id: string): Promise<SessionSnapshot> {
     const session = this.require(id);
-    if (!isTerminalState(session.state)) await session.close();
+    if (session.transport.exitInfo === null) await session.close();
     return session.snapshot();
   }
 
@@ -233,24 +258,32 @@ export class SessionManager {
   }
 
   async #closeAll(): Promise<SessionShutdownSummary> {
-    const sessions = [...this.#sessions.values()];
-    const results = await Promise.allSettled(
-      sessions.map(async (session) => {
-        await session.close();
-      }),
-    );
+    const attempted = new Set<string>();
     const failures: SessionShutdownFailure[] = [];
-    sessions.forEach((session, index) => {
-      const result = results[index];
-      if (result?.status === 'rejected') {
-        failures.push({ id: session.id, message: describeError(result.reason) });
-      }
-    });
+
+    // #closing rejects new reservations, so each in-flight creation can register at most once.
+    while (true) {
+      const sessions = [...this.#sessions.values()].filter((session) => !attempted.has(session.id));
+      if (sessions.length === 0) break;
+      sessions.forEach((session) => attempted.add(session.id));
+
+      const results = await Promise.allSettled(
+        sessions.map(async (session) => {
+          await session.close();
+        }),
+      );
+      sessions.forEach((session, index) => {
+        const result = results[index];
+        if (result?.status === 'rejected') {
+          failures.push({ id: session.id, message: describeError(result.reason) });
+        }
+      });
+    }
 
     const summary: SessionShutdownSummary = { sessions: this.list(), failures };
     this.#log?.(
       failures.length === 0 ? 'info' : 'error',
-      `closed ${sessions.length - failures.length} of ${sessions.length} session(s)`,
+      `closed ${attempted.size - failures.length} of ${attempted.size} session(s)`,
     );
     return summary;
   }
@@ -297,11 +330,12 @@ export class SessionManager {
    * Without this the workspace would look busy forever after one failed attempt,
    * which is the only way a rejected creation could lock real work out.
    */
-  #release(workspaceRoot: string): void {
+  #release(workspaceRoot: string, slotReserved: boolean): void {
     const inFlight = this.#reservations.get(workspaceRoot) ?? 0;
-    if (inFlight <= 1) this.#reservations.delete(workspaceRoot);
+    if (inFlight === 0) return;
+    if (inFlight === 1) this.#reservations.delete(workspaceRoot);
     else this.#reservations.set(workspaceRoot, inFlight - 1);
-    if (this.#reservedSlots > 0) this.#reservedSlots -= 1;
+    if (slotReserved) this.#reservedSlots -= 1;
   }
 
   /** Runs the compat gate; an incompatible or unproven shell starts nothing. */
@@ -333,7 +367,11 @@ export class SessionManager {
   }
 
   /** Spawns the one child this session will ever own. */
-  async #spawn(workspaceRoot: string, compat: CompatibilityResult): Promise<ManagedSession> {
+  async #spawn(
+    workspaceRoot: string,
+    compat: CompatibilityResult,
+    onRegistered: () => void,
+  ): Promise<ManagedSession> {
     const createdAt = this.#timestamp();
     this.#generation += 1;
 
@@ -354,6 +392,10 @@ export class SessionManager {
       now: this.#now,
     });
 
+    this.#sessions.set(session.id, session);
+    // Transfer the slot from the reservation to the live starting session before awaiting startup.
+    onRegistered();
+
     try {
       await transport.start();
     } catch (cause) {
@@ -365,6 +407,8 @@ export class SessionManager {
       } catch {
         // Nothing else can be done with a handle that already failed to start.
       }
+      this.#sessions.delete(session.id);
+      if (this.#closing) this.#assertOpen();
       throw new SessionError({
         code: 'spawn_failed',
         message: `the session child could not start: ${describeError(cause)}`,

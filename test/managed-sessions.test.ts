@@ -13,6 +13,7 @@ import {
   probeShellVersion,
   type SessionEvent,
   type SessionManagerOptions,
+  type VersionProbeResult,
 } from '../src/sessions/index.js';
 import type { SpawnFunction } from '../src/transport/index.js';
 
@@ -29,7 +30,6 @@ const COMPATIBLE: CompatibilityResult = {
   piVersion: '1.10.0',
 };
 
-const missingBinary = 'gentle-mcp-definitely-missing-binary';
 const VERSION_PROBE_FIXTURE = fileURLToPath(
   new URL('./fixtures/fake-version-probe.mjs', import.meta.url),
 );
@@ -282,6 +282,67 @@ describe('session limits and workspace conflicts', () => {
     expect(second.state).toBe('ready');
   });
 
+  it('counts a creation held in the probe against maxSessions: 1', async () => {
+    let releaseProbe!: (result: VersionProbeResult) => void;
+    let signalProbeStarted!: () => void;
+    const probeStarted = new Promise<void>((resolve) => {
+      signalProbeStarted = resolve;
+    });
+    const probeResult = new Promise<VersionProbeResult>((resolve) => {
+      releaseProbe = resolve;
+    });
+    const { manager, base } = await openManager({
+      maxSessions: 1,
+      probe: async () => {
+        signalProbeStarted();
+        return await probeResult;
+      },
+    });
+    const pathA = await workspace(base, 'repo-a');
+    const pathB = await workspace(base, 'repo-b');
+
+    const creating = manager.create({ workspaceRoot: pathA });
+    await probeStarted;
+    await rejectsWith(manager.create({ workspaceRoot: pathB }), 'session_limit_reached');
+    releaseProbe({ kind: 'verdict', verdict: COMPATIBLE });
+
+    await expect(creating).resolves.toMatchObject({ workspaceRoot: pathA, state: 'ready' });
+    expect(manager.list()).toHaveLength(1);
+  });
+
+  it('counts two creations held in the probe once each against maxSessions: 2', async () => {
+    let releaseProbe!: (result: VersionProbeResult) => void;
+    let signalBothProbes!: () => void;
+    let probesStarted = 0;
+    const bothProbesStarted = new Promise<void>((resolve) => {
+      signalBothProbes = resolve;
+    });
+    const probeResult = new Promise<VersionProbeResult>((resolve) => {
+      releaseProbe = resolve;
+    });
+    const { manager, base } = await openManager({
+      maxSessions: 2,
+      probe: async () => {
+        probesStarted += 1;
+        if (probesStarted === 2) signalBothProbes();
+        return await probeResult;
+      },
+    });
+    const pathA = await workspace(base, 'repo-a');
+    const pathB = await workspace(base, 'repo-b');
+
+    const creations = [
+      manager.create({ workspaceRoot: pathA }),
+      manager.create({ workspaceRoot: pathB }),
+    ];
+    await bothProbesStarted;
+    releaseProbe({ kind: 'verdict', verdict: COMPATIBLE });
+
+    const sessions = await Promise.all(creations);
+    expect(sessions.map((session) => session.workspaceRoot)).toEqual([pathA, pathB]);
+    expect(manager.list()).toHaveLength(2);
+  });
+
   it('refuses one of two concurrent creations when only one slot is free', async () => {
     const { manager, base } = await openManager({ maxSessions: 1 });
     const pathA = await workspace(base, 'repo-a');
@@ -444,20 +505,196 @@ describe('failure reconciliation', () => {
     await expect(manager.close(session.id)).resolves.toEqual(session.snapshot());
   });
 
-  it('reports a spawn failure as a typed error and leaves no record behind', async () => {
-    const { manager, base } = await openManager({ executable: missingBinary });
+  it('removes a failed start from the registry and makes the workspace reusable', async () => {
+    let failFirstSpawn = true;
+    const spawn: SpawnFunction = (executable, args, options) => {
+      if (failFirstSpawn) {
+        failFirstSpawn = false;
+        throw new Error('intentional spawn failure');
+      }
+      return nodeSpawn(executable, [...args], { ...options, stdio: [...options.stdio] });
+    };
+    const { manager, base } = await openManager({ transport: { spawn } });
     const path = await workspace(base, 'repo');
 
     const error = await rejectsWith(manager.create({ workspaceRoot: path }), 'spawn_failed');
     expect(error.cause).toBeInstanceOf(Error);
     expect(manager.list()).toEqual([]);
 
-    // The workspace was released: the retry fails on the spawn, not on a stale reservation.
-    await rejectsWith(manager.create({ workspaceRoot: path }), 'spawn_failed');
+    const retry = await manager.create({ workspaceRoot: path });
+    expect(retry.workspaceRoot).toBe(path);
+    expect(retry.state).toBe('ready');
+    expect(manager.list()).toHaveLength(1);
   });
 });
 
 describe('session close and manager shutdown', () => {
+  it('does not spawn after shutdown wins while the version probe is pending', async () => {
+    let releaseProbe!: (result: VersionProbeResult) => void;
+    let signalProbeStarted!: () => void;
+    const probeStarted = new Promise<void>((resolve) => {
+      signalProbeStarted = resolve;
+    });
+    const probeResult = new Promise<VersionProbeResult>((resolve) => {
+      releaseProbe = resolve;
+    });
+    const spawnSpy = vi.fn<SpawnFunction>(() => {
+      throw new Error('shutdown must prevent the child from spawning');
+    });
+    const { manager, base } = await openManager({
+      probe: async () => {
+        signalProbeStarted();
+        return await probeResult;
+      },
+      transport: { spawn: spawnSpy },
+    });
+
+    const creating = manager.create({ workspaceRoot: await workspace(base, 'repo') });
+    await probeStarted;
+    const summary = await manager.shutdown();
+    releaseProbe({ kind: 'verdict', verdict: COMPATIBLE });
+
+    const [result] = await Promise.allSettled([creating]);
+    expect(result?.status).toBe('rejected');
+    if (result?.status === 'rejected') {
+      expect(result.reason).toBeInstanceOf(SessionError);
+      expect(result.reason).toMatchObject({ code: 'shutting_down' });
+    }
+    expect(spawnSpy).not.toHaveBeenCalled();
+    expect(manager.list()).toEqual([]);
+    expect(summary.sessions).toEqual([]);
+    expect(summary.failures).toEqual([]);
+    await expect(manager.shutdown()).resolves.toBe(summary);
+  });
+
+  it('lists a session as starting while transport startup is pending', async () => {
+    let signalChildSpawned!: () => void;
+    let releaseTransportSpawn: (() => void) | undefined;
+    const childSpawned = new Promise<void>((resolve) => {
+      signalChildSpawned = resolve;
+    });
+    const spawn: SpawnFunction = (executable, args, options) => {
+      const child = nodeSpawn(executable, [...args], { ...options, stdio: [...options.stdio] });
+      child.once('spawn', signalChildSpawned);
+      return new Proxy(child, {
+        get(target, property, receiver) {
+          if (property === 'once') {
+            return (event: string | symbol, listener: (...args: unknown[]) => void) => {
+              if (event === 'spawn') {
+                releaseTransportSpawn = () => listener();
+                return receiver;
+              }
+              const once = Reflect.get(target, property, target) as (...args: unknown[]) => unknown;
+              return Reflect.apply(once, target, [event, listener]);
+            };
+          }
+          const value = Reflect.get(target, property, target) as unknown;
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+    };
+    const { manager, base } = await openManager({ transport: { spawn } });
+    const creating = manager.create({ workspaceRoot: await workspace(base, 'repo') });
+    const settled = creating.then(
+      (session) => ({ status: 'fulfilled' as const, session }),
+      (reason: unknown) => ({ status: 'rejected' as const, reason }),
+    );
+
+    try {
+      await childSpawned;
+      expect(manager.list().map((snapshot) => snapshot.state)).toEqual(['starting']);
+      expect(releaseTransportSpawn).toBeDefined();
+    } finally {
+      releaseTransportSpawn?.();
+      await settled;
+    }
+
+    const result = await settled;
+    expect(result.status).toBe('fulfilled');
+    if (result.status === 'fulfilled') {
+      expect(result.session.state).toBe('ready');
+      expect(manager.list().map((snapshot) => snapshot.state)).toEqual(['ready']);
+    }
+  });
+
+  it('closes a child started while shutdown is waiting for startup', async () => {
+    const managerRef: { current?: SessionManager } = {};
+    let signalSpawnStarted!: () => void;
+    let pid: number | undefined;
+    const spawnStarted = new Promise<void>((resolve) => {
+      signalSpawnStarted = resolve;
+    });
+    const spawn: SpawnFunction = (executable, args, options) => {
+      const child = nodeSpawn(executable, [...args], { ...options, stdio: [...options.stdio] });
+      child.once('spawn', () => {
+        pid = child.pid;
+        void managerRef.current?.shutdown();
+        signalSpawnStarted();
+      });
+      return child;
+    };
+    const opened = await openManager({ transport: { spawn } });
+    const { manager } = opened;
+    managerRef.current = manager;
+
+    const creating = manager.create({ workspaceRoot: await workspace(opened.base, 'repo') });
+    const settled = creating.then(
+      (session) => ({ status: 'fulfilled' as const, session }),
+      (reason: unknown) => ({ status: 'rejected' as const, reason }),
+    );
+
+    try {
+      await spawnStarted;
+      const summary = await manager.shutdown();
+      expect(pid).toBeGreaterThan(0);
+      if (pid === undefined) throw new Error('expected the child to have a pid');
+      const childPid = pid;
+      expect(() => process.kill(childPid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
+
+      const result = await settled;
+      expect(result.status).toBe('rejected');
+      if (result.status === 'rejected') {
+        expect(result.reason).toBeInstanceOf(SessionError);
+        expect(result.reason).toMatchObject({ code: 'shutting_down' });
+      }
+      expect(
+        manager
+          .list()
+          .every((snapshot) => snapshot.state === 'stopped' || snapshot.state === 'failed'),
+      ).toBe(true);
+      expect(summary.failures).toEqual([]);
+      await expect(manager.shutdown()).resolves.toBe(summary);
+    } finally {
+      const result = await settled;
+      if (result.status === 'fulfilled') await manager.close(result.session.id);
+    }
+  });
+
+  it('terminates a child left alive by critical-event overflow when closed', async () => {
+    const { manager, base } = await openManager({ transport: { maxBufferedEvents: 1 } });
+    const session = await manager.create({ workspaceRoot: await workspace(base, 'repo') });
+    const pid = session.snapshot().pid;
+    expect(pid).toBeGreaterThan(0);
+    if (pid === null) throw new Error('expected the child to have a pid');
+
+    await session.transport.send({ type: 'burst', count: 1100, dialog: true });
+    // The burst carries one dialog; queue several dialogs to overflow the critical-only buffer.
+    await Promise.allSettled(
+      Array.from({ length: 64 }, (_, index) =>
+        session.transport.send({ type: 'dialog', dialogId: `overflow-${index}` }),
+      ),
+    );
+    await expect.poll(() => session.state, { timeout: 2_000 }).toBe('failed');
+    expect(session.snapshot().exit).toBeNull();
+    expect(() => process.kill(pid, 0)).not.toThrow();
+
+    const closed = await manager.close(session.id);
+
+    expect(closed.state).toBe('failed');
+    expect(closed.exit).not.toBeNull();
+    expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
+  });
+
   it("terminates only the closed session's child", async () => {
     const { manager, base } = await openManager();
     const sessionA = await manager.create({ workspaceRoot: await workspace(base, 'repo-a') });
