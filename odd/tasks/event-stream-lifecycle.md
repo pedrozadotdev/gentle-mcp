@@ -177,6 +177,31 @@ Remaining limitations, deliberate and documented: `status().losses` keeps 32 ran
 start; run identity is `run-<seq>`, so a caller that supplies a synthetic sequence gets a synthetic
 id, which is the caller's contract to keep honest.
 
+## Second adversarial review (PR #21)
+
+Two remaining P1 defects were confirmed by failing tests and fixed without changing the
+architecture.
+
+| ID   | Severity | Root cause                                                                                                                                                                                                                                             | Resolution                                                                                                                                                                                                                                       |
+| ---- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| P1-1 | P1       | `#recordLoss` assumed loss ranges arrive in sequence order. Protected dialogs can be evicted *after* newer records (the ring skips them, then must take one when nothing else is left), so a lower-sequence range arrived last: merging only looked at the last entry, `shift()` dropped the earliest *inserted* range rather than the lowest sequence, `#forgottenThrough` was assigned that range's `to` and could move backwards, `lossesFrom` named the wrong range, and `lostWithin` preserved storage order. | `#losses` is inserted at its sequence position and merged only with immediate neighbours that are contiguous and of equal critical weight; expiration removes the range with the lowest `from` and latches `#forgottenThrough = max(previous, removed.to)`; `lossesFrom` is the earliest remembered sequence range; `lostWithin` sorts defensively. Counters, bounds and public behaviour otherwise unchanged. |
+| P1-2 | P1       | `applyTaskEvidence` mapped every `prompt_accepted` to a fresh non-terminal run. A command result that settles after the child exited or after the session failed therefore replaced a terminal observation with a run that appears to be working, and there was no session-terminal predicate at all. | Added `isSessionTerminalState` (`process_exited`, `failed`) and a guard in `prompt_accepted` that returns `null`, preserving the run id, the state and `terminal`. `completed`/`aborted` stay task-terminal only, so a live session still starts a new run. The bridge still publishes the late `command` event; no `task` transition is published. |
+
+Regression tests added: `test/event-stream.test.ts` 28 (+5: ordering and `lossesFrom`, monotone
+forgotten boundary, inside/outside the forgotten region, out-of-order eviction with a protected
+dialog taken last, the extended overrun that makes cursor 40 itself incomplete, and a merge with
+both neighbours when the middle protected dialog is evicted after the ranges around it),
+`test/event-wait.test.ts` 27 (+2: ordered `lost` across the boundary, cursor 40 incomplete once
+the region passes it), `test/event-lifecycle.test.ts` 35 (+6: late acceptance after exit and after
+failure, `handled`/`queued` variants, task-terminal states still opening a run, the predicate
+vocabulary, and the reducer-level decline). Events-plane total: 109 tests; repository total: 435.
+
+A range recorded inside a region the history already declared forgotten is absorbed into the
+boundary instead of being retained, so `lossesFrom` can never report a sequence the flags call
+unknowable; its events stay counted in `dropped`/`droppedCritical`. An independent verifier
+confirmed the ordering, merge, bound, monotonicity, completeness and lifecycle fixes and could not
+reproduce that edge with a seeded search.
+
 ## Log
 
 - L1 (user, request): "Following the Roadmap(Issue #14), let's implement Issue #7. When
@@ -246,6 +271,18 @@ id, which is the caller's contract to keep honest.
   resolutions, and limitations are in the "Adversarial hardening pass" section above.
 - L15 (evidence): `pnpm format:check` clean, `pnpm lint` clean, `pnpm typecheck` clean,
   `pnpm build` clean, `pnpm test` → 22 files, 422 tests passed.
+- L16 (second adversarial review, PR #21): two P1 defects confirmed and fixed — loss ranges
+  assumed sequence-ordered arrival (P1-1) and a late accepted prompt reopening a session that had
+  exited or failed (P1-2). Both reproduced RED first. See "Second adversarial review" above.
+- L17 (evidence): `pnpm format:check` clean, `pnpm lint` clean, `pnpm typecheck` clean,
+  `pnpm build` clean, `pnpm test` → 22 files, 435 tests passed (events plane 109).
+- L18 (verification): an independent read-only verifier re-reviewed both P1 fixes. It returned
+  `verified` on ordering, both-neighbour merging, bounds, monotone boundary, `lostWithin` order,
+  conservative completeness flags, exact counters, the session-terminal vocabulary, the late
+  acceptance after exit and after failure, preserved terminal identity, the retained `command`
+  event, and task-terminal states still opening a run; the single `uncertain` item was the
+  documented `lossesFrom` dip, which is now absorbed into the boundary and pinned by the merge
+  test it proposed. No blocker was found.
 - L3 (orchestrator, decision): dialog answer transport stays out of scope (#6, parallel workstream).
   The stream observes dialog arrivals and exposes them as protected events plus a `dialog_pending`
   wait target, so acceptance criterion "wait for dialog arrival" is met without inventing a pending
