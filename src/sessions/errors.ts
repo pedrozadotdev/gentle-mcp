@@ -22,6 +22,21 @@ export const SESSION_ERROR_CODES = [
   'spawn_failed',
 ] as const;
 
+/** Longest value fragment a diagnostic repeats back to the caller. */
+const MAX_DESCRIBED_VALUE_CHARS = 200;
+
+/**
+ * Renders a value for a diagnostic: quoted and escaped, so control bytes never
+ * reach a log line, and bounded, so a hostile argument cannot inflate one.
+ */
+export function describeValue(value: unknown): string {
+  const text =
+    typeof value === 'string' ? JSON.stringify(value) : (JSON.stringify(value) ?? String(value));
+  return text.length > MAX_DESCRIBED_VALUE_CHARS
+    ? `${text.slice(0, MAX_DESCRIBED_VALUE_CHARS)}…`
+    : text;
+}
+
 export type SessionErrorCode = (typeof SESSION_ERROR_CODES)[number];
 
 /** Construction input for {@link SessionError}. */

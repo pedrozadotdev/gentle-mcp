@@ -16,22 +16,7 @@
 import { realpath, stat } from 'node:fs/promises';
 import { isAbsolute, sep } from 'node:path';
 
-import { SessionError } from './errors.js';
-
-/** Longest path fragment a diagnostic repeats back to the caller. */
-const MAX_DESCRIBED_PATH_CHARS = 200;
-
-/**
- * Renders a path for a diagnostic: quoted and escaped, so control bytes never
- * reach a log line, and bounded, so a hostile argument cannot inflate one.
- */
-function describe(value: unknown): string {
-  const text =
-    typeof value === 'string' ? JSON.stringify(value) : (JSON.stringify(value) ?? String(value));
-  return text.length > MAX_DESCRIBED_PATH_CHARS
-    ? `${text.slice(0, MAX_DESCRIBED_PATH_CHARS)}…`
-    : text;
-}
+import { SessionError, describeValue as describe } from './errors.js';
 
 /**
  * Shape check every path-bearing call performs before touching the filesystem

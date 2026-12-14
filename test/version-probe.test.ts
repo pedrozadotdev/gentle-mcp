@@ -113,7 +113,7 @@ describe('probeShellVersion', () => {
     const children: ChildProcess[] = [];
     const closed: Promise<unknown>[] = [];
     const spawnSeam: SpawnFunction = (executable, args, options) => {
-      const child = nodeSpawn(executable, [...args], options);
+      const child = nodeSpawn(executable, [...args], { ...options, stdio: [...options.stdio] });
       children.push(child);
       closed.push(new Promise((resolve) => child.once('close', resolve)));
       return child;
