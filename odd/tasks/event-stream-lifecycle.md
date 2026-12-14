@@ -283,6 +283,18 @@ reproduce that edge with a seeded search.
   event, and task-terminal states still opening a run; the single `uncertain` item was the
   documented `lossesFrom` dip, which is now absorbed into the boundary and pinned by the merge
   test it proposed. No blocker was found.
+- L19 (integration): `main` advanced with #6's headless dialog plane, which added its own files
+  under `src/events/`, so this branch was merged with `main` (83a165c) instead of rebased. Three
+  conflicts were resolved by composition, not by picking a side: `errors.ts` keeps `DialogError` and
+  `EventsError` side by side, `index.ts` exports both halves of the plane, and
+  `docs/architecture.md` states the dialog table/deadline rules and the stream ring/loss rules
+  together. The duplicated fire-and-forget method list was deleted: `normalize.ts` imports
+  `FIRE_AND_FORGET_METHODS` and `isUiRequestRecord` from `dialog-frame.ts`, so the two planes share
+  one vocabulary. Presence of dialogs as a first-class plane does not change D4: the stream still
+  derives no completion or abort signal.
+- L20 (evidence): after the merge, `pnpm format:check`, `pnpm lint`, `pnpm typecheck` and
+  `pnpm build` are clean, and `pnpm test` → 25 files, 496 tests (109 events-plane tests from this
+  feature, 61 dialog-plane tests from #6, the rest pre-existing).
 - L3 (orchestrator, decision): dialog answer transport stays out of scope (#6, parallel workstream).
   The stream observes dialog arrivals and exposes them as protected events plus a `dialog_pending`
   wait target, so acceptance criterion "wait for dialog arrival" is met without inventing a pending
