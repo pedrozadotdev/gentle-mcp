@@ -147,7 +147,8 @@ planned.
   only real failure), `test/managed-sessions.test.ts` 17/17 (RED: module not found). The probe
   fixture ships with mode 100755 like `test/fixtures/fake-rpc-child.mjs`.
 - L11 (commit slice): T1 e920a00 (134), T2 cf45da5 (503), T3 712e91c (381), T4 e55e8ef (1 106) +
-  3e6d327 (34, the shared describer), T5 2b94ed5 (131). Total 2 255 authored lines across six
+  3e6d327 (34, the shared describer), T5 2b94ed5 (131) — the six delivery commits; the two
+  verification-follow-up commits are cd71ddc and aee7241 (L14). Total 2 255 authored lines across six
   commits — past the ~400-line slice. The overrun is concentrated in e55e8ef, where one registry
   module carries every acceptance criterion of the issue and splitting it would have separated one
   module's tests from its behaviour. Delivery shape (a single PR or chained slices) stays the
