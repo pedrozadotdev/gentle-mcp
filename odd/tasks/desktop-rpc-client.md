@@ -120,13 +120,13 @@ bounded pending requests, snapshot retrieval, and the `session_snapshot` event s
 
 ## Tasks
 
-- T1 `odd/tasks/desktop-rpc-client.md` + Engram mirror + todo list — S1–S39 — parent — commit 7cb21cd
-- T2 `src/desktop/errors.ts`, `src/desktop/envelope.ts` + `test/desktop-envelope.test.ts` — S2, S4, S7, S15, S23–S26, S34–S36 — parent (inline), test-first — commit aeb3fc6
-- T3 `src/desktop/capabilities.ts`, `src/desktop/snapshot.ts`, `src/desktop/sequence.ts` + `test/desktop-capabilities.test.ts`, `test/desktop-snapshot.test.ts`, `test/desktop-sequence.test.ts` — S5, S9–S11, S17–S19, S21, S27, S28, S33 — parent (inline), test-first — commit 7d450e4
-- T4 `src/desktop/client.ts`, `src/desktop/index.ts`, `test/fixtures/fake-desktop-child.mjs` + `test/desktop-client.test.ts` — S1, S3, S6, S8, S12–S14, S16, S20, S22, S29–S32, S37–S39 — parent (inline), test-first — commit 7d450e4
-- T5 `README.md`, `docs/architecture.md`, `docs/protocols.md` status rows for the shipped Desktop RPC client — S1, S4–S12 — parent (inline) — commit 0f683f5
+- T1 `odd/tasks/desktop-rpc-client.md` + Engram mirror + todo list — S1–S39 — parent — commit e0f3eab
+- T2 `src/desktop/errors.ts`, `src/desktop/envelope.ts` + `test/desktop-envelope.test.ts` — S2, S4, S7, S15, S23–S26, S34–S36 — parent (inline), test-first — commit 0a42c6f
+- T3 `src/desktop/capabilities.ts`, `src/desktop/snapshot.ts`, `src/desktop/sequence.ts` + `test/desktop-capabilities.test.ts`, `test/desktop-snapshot.test.ts`, `test/desktop-sequence.test.ts` — S5, S9–S11, S17–S19, S21, S27, S28, S33 — parent (inline), test-first — commit c625cbb
+- T4 `src/desktop/client.ts`, `src/desktop/index.ts`, `test/fixtures/fake-desktop-child.mjs` + `test/desktop-client.test.ts` — S1, S3, S6, S8, S12–S14, S16, S20, S22, S29–S32, S37–S39 — parent (inline), test-first — commit c625cbb
+- T5 `README.md`, `docs/architecture.md`, `docs/protocols.md` status rows for the shipped Desktop RPC client — S1, S4–S12 — parent (inline) — commit f8ac2bd
 - T6 verification (format, lint, typecheck, test, build) — all — parent — evidence in L5
-- T7 Judgment Day adversarial review: 2 blind judges, at most 2 scoped fix rounds — all — parent + `jd-fix-agent` — frozen tree af63761, fix batch e7aadc2, ledger and rounds in L6-L7
+- T7 Judgment Day adversarial review: 2 blind judges, at most 2 scoped fix rounds — all — parent + `jd-fix-agent` — frozen tree 4fb158a (`af63761` before the rebase), fix batch 69a794d (`e7aadc2` before the rebase), ledger and rounds in L6-L7
 
 ## Log
 
@@ -153,7 +153,7 @@ bounded pending requests, snapshot retrieval, and the `session_snapshot` event s
   real `ProcessTransport` and the fake child, so the widget records it consumes are the ones the
   transport actually forwards.
 - L6 (Judgment Day): target is the `src/desktop/` slice with its tests and fixture; base `775cc48`,
-  frozen candidate tree `af63761` (tree `496bd43`). Two blind judges ran one exhaustive read-only
+  frozen candidate tree `4fb158a` (`af63761` before the rebase; tree `496bd43`). Two blind judges ran one exhaustive read-only
   sweep each; `skill_resolution: none` (no project skill matches this target). The initial ledger
   froze three severe rows after canonicalization (hash `f4422e5e…`): five candidates named three
   distinct defects — `JD-B-001` is `JD-A-001` and `JD-B-004` is `JD-A-002`, and the severity
@@ -171,7 +171,7 @@ bounded pending requests, snapshot retrieval, and the `session_snapshot` event s
     (only first discovery enters `discovering`), the gate is the strict frozen one again, and the
     refresh provably reaches the child under `maxPendingRequests: 1`. Scoped re-judgment:
     `JD-A-002 verified`.
-  - Fix batch commit `e7aadc2` (three files, +247/−11), all inside the authorized surfaces.
+  - Fix batch commit `69a794d` (three files, +247/−11), all inside the authorized surfaces.
 - L7 (Judgment Day close): final verification on the candidate tree — `pnpm test` 281/281 across 16
   files, `pnpm typecheck`, `pnpm lint`, `pnpm format:check` and `pnpm build` all exit 0. Terminal
   judgment: **`JUDGMENT: APPROVED`**; no severe row survives, two fix rounds used of the two
@@ -188,3 +188,11 @@ bounded pending requests, snapshot retrieval, and the `session_snapshot` event s
   - Follow-ups named for the human rather than folded into this slice: `JD-B-002` (a call cancelled
     before its write must not execute a mutating method) and `JD-B-005` (a non-array `widgetLines`
     is a protocol defect). Both are small, testable changes in `src/desktop/client.ts`.
+- L8 (evidence, rebase): the branch was rebased onto `91e144a` (main with PR #18 / issue #4) so the
+  PR reviews against the current base instead of a stale one. Both PRs touch `README.md`,
+  `docs/architecture.md` and `docs/protocols.md`; the conflicts were resolved by combining the two
+  status stories, and the follow-up commit `333e844` removed the now-false "Desktop RPC planned"
+  claims from the status legend and the component-boundary paragraph. The eight rebased commits are
+  `e0f3eab`, `0a42c6f`, `c625cbb`, `f8ac2bd`, `4fb158a`, `69a794d`, `c7f1d22`, `333e844`; the
+  pre-rebase hashes quoted above are kept only as history. Full gate re-run after the rebase:
+  315/315 across 18 files, typecheck, lint, format and build all exit 0.
