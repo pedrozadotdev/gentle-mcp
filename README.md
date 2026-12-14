@@ -6,7 +6,7 @@ The intended design: the client speaks MCP over stdio, while one gentle-mcp proc
 long-lived Gentle Shell runtime per managed session and proxies requests to it. It is a bridge,
 not an orchestrator.
 
-## Status: Wave 1 and Wave 2 library modules
+## Status: Wave 1, Wave 2, and Wave 3 library modules
 
 This repository contains the package skeleton, tooling, CI, the two pure modules that later waves
 build on (`src/config.ts`, `src/compat.ts`), the Wave 1 managed child-process transport, the Wave 1
@@ -26,10 +26,16 @@ before anything is written, discovers the session's methods and events with `cap
 refuses every other method until discovery succeeds, correlates the domain reply by the inner
 `requestId` on `setWidget` records while reading the outer Pi response as command acceptance only,
 bounds and times out pending calls, retrieves snapshots with a caller chosen section selection, and
-tracks the `session_snapshot` event sequence with explicit gap reporting and snapshot resync. The
-binary does **not** wire any of these modules up yet — the MCP tool surface is issue #8 — so there
-is still **no working bridge from this checkout**: the binary starts an MCP server over stdio and
-registers zero tools.
+tracks the `session_snapshot` event sequence with explicit gap reporting and snapshot resync.
+`src/events/` is the Wave 3 dialog plane (issue #6): it parses the child's `extension_ui_request`
+records, keeps one pending-dialog table per session, answers `select`, `input`, `confirm`, and
+`editor` exactly once with the documented `extension_ui_response` shape, refuses an unknown,
+foreign, expired, already-answered, or closed-session answer before writing anything, and
+republishes each settlement on a bounded dialog event queue with a promise long poll. Its general
+per-session event stream, retention, and task waiters are still issue #7, and it registers no MCP
+tool. The binary does **not** wire any of these modules up yet — the MCP tool surface is issue #8 —
+so there is still **no working bridge from this checkout**: the binary starts an MCP server over
+stdio and registers zero tools.
 
 Design and policy documents live in [`docs/`](docs/): architecture, protocol, and security. They
 describe shipped transport behaviour alongside the target design of the later waves.
@@ -61,7 +67,10 @@ input, and it forces `GENTLE_SHELL_INTERACTIVE_HOST=1` onto the child it spawns 
 reading a configured value (see the security note below). `src/sessions/` consumes
 `GENTLE_SHELL_BIN` and `GENTLE_MCP_WORKSPACE_ROOTS` through its constructor and fails closed: an
 empty root list opens no workspace at all, and a root that does not resolve stops the manager from
-opening.
+opening. `src/events/` likewise reads no environment variable: the dialog timeout (300 000 ms,
+shortened by any `timeout` a request advertises), the pending-dialog capacity (16), and the retained
+dialog events (256) are constructor options, a dialog wait takes its bound per call (30 000 ms by
+default), and wiring any of them to configuration is #11.
 
 | Variable                     | Default        | Accepted values                                                   |
 | ---------------------------- | -------------- | ----------------------------------------------------------------- |
@@ -117,6 +126,13 @@ src/
     commands.ts            documented frame builders, input validation, response projection
     client.ts              one client bound to one session id and one transport
     index.ts               barrel: the single import surface of the command plane
+  events/     the headless dialog plane: UI-request parsing, one pending table, one bounded queue
+    errors.ts              typed dialog failures with a stable code and a not-sent/unknown outcome
+    dialog-frame.ts        UI request parsing and the one documented answer frame per dialog
+    dialog-registry.ts     the per-session pending table: admission, one-time answers, deadlines
+    dialog-queue.ts        bounded, sequenced dialog event queue with a promise long poll
+    dialogs.ts             one session's controller: the table plus the queue, bound to one child
+    index.ts               barrel: the single import surface of the dialog plane
 test/         vitest suites: the pure modules, plus transport, session, and rpc suites that spawn fakes
   fixtures/fake-rpc-child.mjs     test double for `gentle-shell --mode rpc`
   fixtures/fake-version-probe.mjs test double for `gentle-shell --version --json`
@@ -124,9 +140,9 @@ docs/         architecture, protocol, and security documents
 .github/      CI workflow (format, lint, typecheck, test, build on Node 22 and 24)
 ```
 
-Later waves add event and tool modules under `src/`, mirroring the roadmap waves;
-`src/transport/`, `src/sessions/`, and `src/rpc/` are the Wave 1 and Wave 2 modules and nothing
-imports them from `src/index.ts` yet.
+Later waves add the remaining event and tool modules under `src/`, mirroring the roadmap waves;
+`src/transport/`, `src/sessions/`, `src/rpc/`, `src/desktop/`, and `src/events/` are the Wave 1–3
+modules and nothing imports them from `src/index.ts` yet.
 `src/index.ts` deliberately stays small and prints every diagnostic to stderr, because stdout
 carries the MCP protocol (see spec S10).
 
