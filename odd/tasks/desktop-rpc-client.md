@@ -65,10 +65,14 @@ bounded pending requests, snapshot retrieval, and the `session_snapshot` event s
   permissive.** Every method call except `capabilities` refuses with `capabilities_unavailable`
   until discovery succeeds, and then refuses unadvertised methods locally with
   `unsupported_method` without writing a frame (S12, S16, S19, S22, S28).
-- **D3 — `unsupported_method` from the child degrades, it does not crash.** The advertised set is
-  re-read through a fresh `capabilities` probe and the typed error carries
-  `capabilitiesRefreshed: true|false`; a probe that fails inside that path leaves the cached set
-  untouched and never throws out of the client (S11, S33).
+- **D3 — `unsupported_method` from the child degrades, it does not crash.** The refused call is
+  settled first, then the advertised set is re-read through a fresh `capabilities` probe. The
+  refresh is asynchronous, so the caller observes its outcome through `capabilities_changed` and
+  `client.capabilities`; the typed error preserves the protocol code and is never delayed by the
+  refresh. A probe that fails inside that path restores the previously discovered contract and
+  never throws out of the client. A background refresh keeps that contract `ready` so the method
+  gate keeps deciding on it; only first discovery, which has no contract, enters `discovering` and
+  refuses every other method (S11, S33).
 - **D4 — Malformed widget payloads are protocol facts, not exceptions in the event path.** A
   `widgetLines` entry that is not valid JSON, a JSON value that is not an envelope, a wrong
   `schema`, or an envelope with a `kind` other than `response`/`event` is dropped with a
@@ -109,8 +113,10 @@ bounded pending requests, snapshot retrieval, and the `session_snapshot` event s
   with a real child. The seam is structural, not a narrow interface invented at the call site.
 - **D12 — No `setWidget` is ever written and no outer `id` is ever reused.** The client writes only
   Pi `prompt` frames to stdin; both ids are minted by one monotonic counter and the inner
-  `requestId` is registered before the write, so reuse is impossible by construction (S36, S37,
-  S38).
+  `requestId` is registered before the write, so reuse is impossible within the client (S36, S37,
+  S38). Uniqueness is per client instance, not global: the session plane owns exactly one client
+  per managed child (#8), and the outer id is namespaced `pi-desktop-<n>` to stay out of the
+  command surface's own id space.
 
 ## Tasks
 
@@ -120,7 +126,7 @@ bounded pending requests, snapshot retrieval, and the `session_snapshot` event s
 - T4 `src/desktop/client.ts`, `src/desktop/index.ts`, `test/fixtures/fake-desktop-child.mjs` + `test/desktop-client.test.ts` — S1, S3, S6, S8, S12–S14, S16, S20, S22, S29–S32, S37–S39 — parent (inline), test-first — commit 7d450e4
 - T5 `README.md`, `docs/architecture.md`, `docs/protocols.md` status rows for the shipped Desktop RPC client — S1, S4–S12 — parent (inline) — commit 0f683f5
 - T6 verification (format, lint, typecheck, test, build) — all — parent — evidence in L5
-- T7 Judgment Day adversarial review: 2 blind judges, at most 2 scoped fix rounds — all — parent + `jd-fix-agent` — ledger and rounds in L6
+- T7 Judgment Day adversarial review: 2 blind judges, at most 2 scoped fix rounds — all — parent + `jd-fix-agent` — frozen tree af63761, fix batch e7aadc2, ledger and rounds in L6-L7
 
 ## Log
 
@@ -146,5 +152,39 @@ bounded pending requests, snapshot retrieval, and the `session_snapshot` event s
   `pnpm format:check` and `pnpm build` all exit 0 on commit 0f683f5. The client suite runs against a
   real `ProcessTransport` and the fake child, so the widget records it consumes are the ones the
   transport actually forwards.
-- L6 (Judgment Day): target is the `src/desktop/` slice with its tests and fixture, base `775cc48`,
-  head `0f683f5`; ledger, fix rounds and the terminal judgment are appended when the review closes.
+- L6 (Judgment Day): target is the `src/desktop/` slice with its tests and fixture; base `775cc48`,
+  frozen candidate tree `af63761` (tree `496bd43`). Two blind judges ran one exhaustive read-only
+  sweep each; `skill_resolution: none` (no project skill matches this target). The initial ledger
+  froze three severe rows after canonicalization (hash `f4422e5e…`): five candidates named three
+  distinct defects — `JD-B-001` is `JD-A-001` and `JD-B-004` is `JD-A-002`, and the severity
+  disagreement between the judges neither promoted nor demoted a row.
+  - `JD-A-001` CRITICAL `src/desktop/client.ts:316` — a failed prompt write was reported as
+    `prompt_rejected`/`not-sent` even when the transport said `unknown`.
+  - `JD-A-002` CRITICAL `src/desktop/client.ts:391` — a failed probe destroyed a discovered
+    contract, and the automatic refresh was issued while the refusing entry still held a slot.
+  - `JD-A-004` CRITICAL `src/desktop/client.ts:356` — no sequence reset after `switch_session`, so
+    the new session's events were dropped as out-of-order while `desynced` read false.
+  - Round 1 (`jd-fix-agent`, `1 of 2`): all three patched with focused tests. Scoped re-judgment:
+    `JD-A-001 verified`, `JD-A-004 verified`, `JD-A-002 regression` — the patch had widened the
+    method gate to accept `discovering`, admitting calls against a contract being re-read.
+  - Round 2 (`jd-fix-agent`, `2 of 2`): a background refresh now keeps the cached contract `ready`
+    (only first discovery enters `discovering`), the gate is the strict frozen one again, and the
+    refresh provably reaches the child under `maxPendingRequests: 1`. Scoped re-judgment:
+    `JD-A-002 verified`.
+  - Fix batch commit `e7aadc2` (three files, +247/−11), all inside the authorized surfaces.
+- L7 (Judgment Day close): final verification on the candidate tree — `pnpm test` 281/281 across 16
+  files, `pnpm typecheck`, `pnpm lint`, `pnpm format:check` and `pnpm build` all exit 0. Terminal
+  judgment: **`JUDGMENT: APPROVED`**; no severe row survives, two fix rounds used of the two
+  allowed.
+  - Informational rows (never scheduled as fixes, per the Judgment Day contract): `JD-A-003`
+    WARNING — D3 promised a `capabilitiesRefreshed` flag the implementation never carried; the
+    decision text now states the contract the code has. `JD-A-005` WARNING — request-id uniqueness
+    is per instance, so two clients sharing one transport can collide; D12 now states the
+    one-client-per-child ownership instead of claiming global uniqueness. `JD-B-002` WARNING — an
+    already-aborted signal still lets the prompt write reach the child. `JD-B-003` WARNING — the
+    outer `pi-desktop-<n>` id is namespaced but not coordinated with other writers on the same
+    transport. `JD-B-005` WARNING — a scalar `widgetLines` entry is wrapped and parsed instead of
+    being reported as malformed.
+  - Follow-ups named for the human rather than folded into this slice: `JD-B-002` (a call cancelled
+    before its write must not execute a mutating method) and `JD-B-005` (a non-array `widgetLines`
+    is a protocol defect). Both are small, testable changes in `src/desktop/client.ts`.
