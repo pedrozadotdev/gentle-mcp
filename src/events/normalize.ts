@@ -20,26 +20,23 @@
  */
 import type { CommandResult } from '../rpc/index.js';
 import type { TransportEvent } from '../transport/index.js';
+import { FIRE_AND_FORGET_METHODS, isUiRequestRecord } from './dialog-frame.js';
 import type { SessionEventError, SessionEventPayload, TaskEvidence } from './types.js';
 
 /**
- * The UI methods `docs/protocols.md` §3.4 documents as fire-and-forget.
+ * Whether a UI request is documented as fire-and-forget rather than blocking.
  *
- * The protocol defines exactly two groups, so a method outside both is treated
- * as a blocking dialog: prompting a human about a frame nobody classified is
+ * The vocabulary is the dialog plane's, not a second copy of it: `src/events/
+ * dialog-frame.ts` owns the method list `docs/protocols.md` §3.4 freezes, so the
+ * stream and the answer path cannot disagree about which frames block. The
+ * protocol defines exactly two groups, so a method outside both is treated as a
+ * blocking dialog: prompting a human about a frame nobody classified is
  * recoverable, while silently discarding a real question is not.
  */
-const FIRE_AND_FORGET_UI_METHODS = new Set([
-  'notify',
-  'setStatus',
-  'setWidget',
-  'setTitle',
-  'set_editor_text',
-]);
-
-/** Whether a UI request is documented as fire-and-forget rather than blocking. */
 export function isFireAndForgetUiMethod(method: unknown): boolean {
-  return typeof method === 'string' && FIRE_AND_FORGET_UI_METHODS.has(method);
+  return (
+    typeof method === 'string' && (FIRE_AND_FORGET_METHODS as readonly string[]).includes(method)
+  );
 }
 
 /**
@@ -133,10 +130,10 @@ export function taskEvidenceForCommand(result: CommandResult): CommandTaskEviden
 
 /** Splits one child record into the stream kind it is, or into nothing. */
 function normalizeRecord(record: Record<string, unknown>): readonly SessionEventPayload[] {
-  if (record.type === 'extension_ui_request' && isFireAndForgetUiMethod(record.method)) {
+  if (isUiRequestRecord(record) && isFireAndForgetUiMethod(record['method'])) {
     return [{ kind: 'child_record', record }];
   }
-  if (record.type === 'extension_ui_request') {
+  if (isUiRequestRecord(record)) {
     // The id is the child's correlation token, so it is kept only when it is one:
     // a malformed dialog still arrives, but as an explicitly unidentified one.
     return [

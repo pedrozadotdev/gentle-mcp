@@ -1,6 +1,7 @@
 # Protocol contract
 
-> **Status: Wave 2 — JSONL transport, Pi RPC command plane, and Desktop RPC client shipped.** The transport plane in
+> **Status: Wave 2 — JSONL transport, Pi RPC command plane, and Desktop RPC client shipped; Wave 3
+> headless UI dialogs shipped.** The transport plane in
 > `src/transport/` (issue #2) implements the framing rules of §3.1, the generic outer `id` →
 > `response` pairing of §6 without interpreting any command, and the desync and partial-line rows
 > of the failure matrix. The Pi RPC command plane in `src/rpc/` (issue #4) implements §2-§4 on top of
@@ -9,9 +10,13 @@
 > typed envelope and its local refusals, mandatory per-session capability discovery and gating,
 > inner `requestId` correlation of asynchronous `setWidget` replies, a bounded pending table with
 > deadlines and cancellation, the snapshot model, and the `session_snapshot` sequence and gap
-> reporting. Everything above it — the event router, dialogs, and the tool surface — is not
-> implemented yet. Read `./architecture.md` for process ownership and event routing, and
-> `./security.md` for trust boundaries and the stdio transport model.
+> reporting. The dialog plane in `src/events/` (issue #6) implements the dialog half of §3.4: it
+> tracks `select`, `input`, `confirm`, and `editor` requests in one pending table per session,
+> answers each exactly once with the documented `extension_ui_response` shape, and republishes the
+> outcome on a bounded, sequenced dialog event queue with a promise long poll. The general event
+> router (#7) and the tool surface (#8, #9) are not implemented yet. Read `./architecture.md` for
+> process ownership and event routing, and `./security.md` for trust boundaries and the stdio
+> transport model.
 
 This document is the contract a `gentle-mcp` implementer codes against. It defines two
 protocols that are **not** interchangeable, and two correlation layers that must never be
@@ -226,10 +231,114 @@ Correlation rules:
 - The UI response reuses the request's own `id` and produces **no** ordinary command
   response (`pi-coding-agent/docs/rpc.md:48`).
 - A dialog blocks the child until answered. When the request carries `timeout`, the
-  agent-side auto-resolves it and the client does not track the deadline
-  (`pi-coding-agent/docs/rpc-extension-ui.md:6-9`).
+  agent-side auto-resolves it (`pi-coding-agent/docs/rpc-extension-ui.md:6-9`); the client does
+  not rely on that resolution and applies its own observation deadline, which never answers the
+  dialog (see the server-side dialog plane below).
 - In RPC mode with the interactive host enabled, `ctx.mode === "rpc"` and
   `ctx.hasUI === true` (`pi-coding-agent/docs/rpc-extension-ui.md:31`).
+
+#### Server-side dialog plane `shipped (Wave 3, #6)`
+
+`src/events/` implements the client half of this section. Every `extension_ui_request` the
+transport parses is classified once (`dialog-frame.ts`), answerable requests enter one pending
+table per session (`dialog-registry.ts`), and one controller per session binds that table and its
+event queue to exactly one child (`dialogs.ts`).
+
+| `method`                                                                       | Treatment                                                                                       |
+| ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------- |
+| `select`, `input`, `confirm`, `editor`                                         | Tracked dialog: waits for exactly one answer and holds a server-side deadline.                  |
+| `notify`, `setStatus`, `setWidget`, `setTitle`, `set_editor_text`              | Ignored: fire-and-forget, never entered in the pending table, never answered.                   |
+| Any other method string                                                        | Reported as an unsupported request with its raw id; never entered, never answered.              |
+| Missing or empty `id`, or a malformed required field (`options`, `message`, …) | Reported as an invalid request, with its raw id when it has one; never entered, never answered. |
+
+A request the plane did not understand is reported, never answered: a question it cannot answer must
+not look like one that was never asked, and the child is still blocked on it.
+
+| Dialog method      | Accepted answer | Frame written                                                     |
+| ------------------ | --------------- | ----------------------------------------------------------------- |
+| `select`           | `value`         | `{"type":"extension_ui_response","id":…,"value":…}`               |
+| `input`, `editor`  | `value`         | the same `value` frame                                            |
+| `confirm`          | `confirmed`     | `{"type":"extension_ui_response","id":…,"confirmed":true\|false}` |
+| any tracked dialog | `cancelled`     | `{"type":"extension_ui_response","id":…,"cancelled":true}`        |
+
+Rules:
+
+- **The answer kind must match the advertised method.** A `confirm` dialog accepts only
+  `confirmed`; a `select`/`input`/`editor` dialog accepts only `value`. Nothing is coerced: a
+  mismatch is refused with `invalid_dialog_answer` before any byte is written, so it can neither
+  consume the dialog nor reach the child. A `select` value must also be one of the labels the
+  request advertised; the label→provider-value mapping stays with Gentle Shell, so no opaque token
+  is minted on this side.
+- **Exactly one answer, and the write decides the outcome.** A dialog is consumed when the write is
+  attempted, and the id counts as settled from that moment: a child that reuses it while the write
+  is still in flight opens a new incarnation, so the in-flight answer cannot be followed by a stale
+  one. A refusal returned by the transport with outcome `not-sent` (not ready, shutting
+  down, local refusal) provably never left, so the dialog returns to `pending` and the attempt is
+  reported as `dialog_write_failed`. Any other write failure may have been applied: the dialog
+  stays consumed with outcome `unknown`, is reported as `dialog_write_unknown`, and is never
+  retried. A second answer for the same dialog is refused with `dialog_already_answered`.
+- **The table is per session.** A dialog id is only meaningful to the child that minted it, so an
+  id another session holds is not found here. Unknown, foreign, expired, already-consumed, and
+  closed-session answers are all refused before any write (`dialog_not_found`, `dialog_expired`,
+  `dialog_already_answered`, `dialog_session_closed`).
+- **Every answer names the incarnation it read.** `DialogView.incarnation` is the monotonic
+  admission number of exactly that request, and `respond` requires it for every answer, not only a
+  reused id: a missing or different number is refused with `dialog_incarnation_mismatch` and
+  nothing is written. That comparison is the whole reuse guard, so no bounded history of settled
+  ids is needed and an id reused after any number of settlements cannot receive an answer formed
+  for an earlier request.
+- **An answer frame carries no incarnation.** `extension_ui_response` names only the request id, so a
+  child that reuses an id while a previously written answer for that id is still in flight may apply
+  the old frame to the new request, and no client can recall a written frame. This server validates
+  every answer it writes and refuses every stale caller answer, but that residual window is a child
+  protocol violation: a child MUST NOT reuse a request id, and a controller that observes two
+  admissions under one id should treat the earlier settlement as untrusted.
+- **Capacity is bounded and refusal is reported.** The table holds `maxPendingDialogs` pending
+  dialogs (16 by default) plus a bounded history of settled ones from which a late answer is
+  reported as `dialog_already_answered` rather than `dialog_not_found`. A request that arrives
+  while the table is full is refused and reported as `capacity_exceeded` with its raw id; it is
+  not tracked, never discarded silently, and never auto-answered.
+- **The server-side deadline is `min(configured, advertised)`.** The configured bound is
+  `dialogTimeoutMs`, 300 000 ms by default; a request that advertises a shorter `timeout` wins and
+  the advertised value is preserved as `advertisedTimeoutMs`. The deadline bounds observation only.
+- **Expiry is state, never an answer.** A dialog past its deadline is settled `expired` and
+  reported; no frame is written for it, no default is chosen, and the child's own auto-resolution
+  is never inferred. A late answer is refused with `dialog_expired` instead of being forwarded to
+  whatever dialog is current.
+- **Multi-select is a sequence, not one frame.** A multi-select question arrives as a sequence of
+  independent `select` requests, each answered once with the protocol's single `value`. This
+  contract defines no array-valued answer, so none is invented. A `multiSelect`/`multiple` flag on
+  the incoming frame is exposed as the normalized `multiSelect` field, and `raw` keeps the exact
+  original values.
+- **Nothing the child said is dropped.** `id`, `title`, `options`, `placeholder`, `prefill`,
+  `message`, the advertised `timeout`, and any unrecognized field are kept on the dialog; the
+  verbatim record is retained as `raw`.
+- **Metadata and context are explicit, passive views.** `metadata` holds only the fields this layer
+  does not read: the normalized fields (`type`, `id`, `method`, `title`, `timeout`, `multiSelect`,
+  `multiple`, `toolName`, `toolCallId`, `questionIndex`, and the method's own `options`,
+  `message`, `placeholder` or `prefill`) are excluded, and `raw` holds the exact original record.
+  `multiSelect` is a tri-state — `null` when neither flag was sent, `true` when one of them is
+  literally `true`, `false` otherwise — and a conflicting or non-boolean raw value stays exact in
+  `raw`. `context` is passive enrichment copied from `toolName`, `toolCallId` and `questionIndex`
+  only, `null` when absent; this plane reads no Desktop RPC snapshot (#5), so it never invents an
+  association. A future caller can expose more observed fields without changing the answer
+  protocol, because the protocol never reads `context`.
+
+**Dialog events `shipped (Wave 3, #6)`.** Each settlement is published on a bounded dialog event
+queue (`dialog-queue.ts`):
+
+| Property          | Contract                                                                                                                                                                                                                                            |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Retained events   | 256 by default (`maxDialogEvents`).                                                                                                                                                                                                                 |
+| Event kinds       | `admitted`, `answered`, `cancelled`, `expired`, `closed`, `answer_unknown`, `refused`; each carries the dialog view or the refusal.                                                                                                                 |
+| Ordering          | One monotonic `seq` per session dialog queue, assigned once in arrival order; a cursor is the last `seq` a reader has seen.                                                                                                                         |
+| Loss              | Settled events are evicted first; every eviction is counted and reported as `{count, firstSeq, lastSeq}`, so a gap is never reported as "no events".                                                                                                |
+| Non-blocking read | Events retained after a cursor, plus the next cursor and the loss record.                                                                                                                                                                           |
+| Wait              | A promise that resolves the moment an event after the cursor is pushed — no timer polling. Default bound 30 000 ms per wait, abortable, and it never answers a dialog. A closed queue settles the wait as `closed` once nothing is left to deliver. |
+
+Every dialog bound is a per-controller constructor option (`dialogTimeoutMs`, `maxPendingDialogs`,
+`maxSettledDialogs`, `maxDialogEvents`); environment wiring is #11, as are per-record byte caps and
+the session-level failure escalation on a pathological table.
 
 ### 3.5 Gentle-pi tool names are not UI methods
 
@@ -469,7 +578,7 @@ Rules:
 | -------------------------------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Child exits unexpectedly         | stdout EOF / process exit event, no `response` for a pending `id`                               | Report the session as failed with exit code/signal; resolve every pending outer request as failed or `unknown`, never success; drop the child (recovery is `./architecture.md`'s decision)                                                                                                                                                                                                  |
 | `success: false` response        | `response` frame with `success:false` and `error`                                               | Surface the command failure with the `error` string; do not retry the same `id`; do not read it as task failure of an accepted prompt                                                                                                                                                                                                                                                       |
-| Dialog with no answer            | Pending `extension_ui_request` dialog method, child blocked                                     | Surface the pending dialog to the MCP client. If a `timeout` is present, let the agent auto-resolve it and take that value; if not, the child blocks until answered — this must be visible, never silent                                                                                                                                                                                    |
+| Dialog with no answer            | Pending `extension_ui_request` dialog method, child blocked                                     | Surface the pending dialog to the MCP client. If a `timeout` is present, let the agent auto-resolve it; if not, the child blocks until answered — this must be visible, never silent. The server-side deadline of [§3.4](#34-ui-dialogs) settles the dialog `expired` and writes no frame: an expired dialog is never answered, defaulted, or treated as consent                            |
 | Reply with unknown `requestId`   | `setWidget` payload whose `requestId` has no pending entry                                      | Discard it, log to stderr, and do not satisfy any other request                                                                                                                                                                                                                                                                                                                             |
 | Widget replaced or never emitted | No `setWidget` for a `requestId` before the client deadline, or a newer widget line replaces it | Report that request as `unknown`; never convert transport silence or replacement into success                                                                                                                                                                                                                                                                                               |
 | `unsupported_method`             | `ok:false` with `code:"unsupported_method"`                                                     | Treat the method as unavailable, re-read `capabilities`, and fall back to what is advertised or to no operation                                                                                                                                                                                                                                                                             |

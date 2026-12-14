@@ -20,7 +20,12 @@ import { randomUUID } from 'node:crypto';
 import type { CompatibilityResult } from '../compat.js';
 import { ProcessTransport, type TransportLog, type TransportOptions } from '../transport/index.js';
 import { SessionError, describeValue } from './errors.js';
-import { ManagedSession, isTerminalState, type SessionSnapshot } from './session.js';
+import {
+  ManagedSession,
+  isTerminalState,
+  type ManagedSessionDialogsOptions,
+  type SessionSnapshot,
+} from './session.js';
 import { probeShellVersion, type VersionProbe, type VersionProbeResult } from './version-probe.js';
 import { resolveAllowedWorkspace, resolveWorkspaceRoots } from './workspace.js';
 
@@ -55,6 +60,13 @@ export interface SessionManagerOptions {
   readonly probe?: VersionProbe;
   /** How many session events may wait for a subscriber before the oldest drops. */
   readonly maxBufferedSessionEvents?: number;
+  /**
+   * Dialog bounds for every session's pending table (issue #6).
+   *
+   * One controller is created per session; absent keeps the events-plane defaults,
+   * so a caller that does not care about dialogs needs no configuration.
+   */
+  readonly dialogs?: ManagedSessionDialogsOptions;
   /** The clock behind every timestamp; injectable so a test can be exact. */
   readonly now?: () => Date;
   /** Diagnostics sink; nothing is ever written to stdout. */
@@ -113,6 +125,7 @@ export class SessionManager {
     Omit<TransportOptions, 'executable' | 'workspaceRoot' | 'env'>
   >;
   readonly #maxBufferedEvents: number | undefined;
+  readonly #dialogs: ManagedSessionDialogsOptions | undefined;
   readonly #now: () => Date;
   readonly #log: TransportLog | undefined;
 
@@ -135,6 +148,7 @@ export class SessionManager {
       options.maxBufferedSessionEvents,
       'maxBufferedSessionEvents',
     );
+    this.#dialogs = options.dialogs;
     this.#now = options.now ?? (() => new Date());
     this.#log = options.log;
   }
@@ -388,6 +402,7 @@ export class SessionManager {
       compat,
       createdAt,
       maxBufferedEvents: this.#maxBufferedEvents,
+      ...(this.#dialogs === undefined ? {} : { dialogs: this.#dialogs }),
       log: this.#log,
       now: this.#now,
     });

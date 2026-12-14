@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { CompatibilityResult } from '../src/compat.js';
+import { DialogError } from '../src/events/index.js';
 import {
   DEFAULT_MAX_SESSIONS,
   SessionError,
@@ -92,6 +93,16 @@ async function rejectsWith(promise: Promise<unknown>, code: string): Promise<Ses
   expect(error).toBeInstanceOf(SessionError);
   expect((error as SessionError).code).toBe(code);
   return error as SessionError;
+}
+
+/** Reads the incarnation a caller must name to answer `id` right now. */
+function incarnationOf(
+  dialogs: { get(id: string): { readonly incarnation: number } | null },
+  id: string,
+): number {
+  const view = dialogs.get(id);
+  if (view === null) throw new Error(`expected dialog ${JSON.stringify(id)} to be tracked`);
+  return view.incarnation;
 }
 
 afterEach(async () => {
@@ -743,5 +754,109 @@ describe('session close and manager shutdown', () => {
     const again = await manager.shutdown();
     expect(again.sessions).toEqual(summary.sessions);
     expect(again.failures).toEqual([]);
+  });
+});
+
+describe('headless dialogs per session', () => {
+  it('tracks and answers a dialog, and reports its count in the snapshot', async () => {
+    const { manager, base } = await openManager();
+    const session = await manager.create({ workspaceRoot: await workspace(base, 'repo') });
+
+    expect(session.snapshot().pendingDialogs).toBe(0);
+    await session.transport.send({
+      type: 'dialog',
+      dialogId: 'sess-q1',
+      method: 'select',
+      title: 'Pick a branch',
+      options: ['main', 'feature/x'],
+    });
+    await expect.poll(() => session.snapshot().pendingDialogs, { timeout: 2_000 }).toBe(1);
+    expect(session.snapshot()).toMatchObject({ pendingDialogs: 1 });
+
+    const answer = await session.dialogs.respond(
+      'sess-q1',
+      { kind: 'value', value: 'feature/x' },
+      { incarnation: incarnationOf(session.dialogs, 'sess-q1') },
+    );
+
+    expect(answer.frame).toEqual({
+      type: 'extension_ui_response',
+      id: 'sess-q1',
+      value: 'feature/x',
+    });
+    expect(session.snapshot().pendingDialogs).toBe(0);
+    const received = await session.transport.request({ id: 'answers-1', type: 'ui_answers' });
+    expect(received['data']).toEqual({
+      count: 1,
+      answers: [{ type: 'extension_ui_response', id: 'sess-q1', value: 'feature/x' }],
+    });
+  });
+
+  it('closes a pending dialog with the session and refuses any later answer', async () => {
+    const { manager, base } = await openManager();
+    const session = await manager.create({ workspaceRoot: await workspace(base, 'repo') });
+
+    await session.transport.send({
+      type: 'dialog',
+      dialogId: 'sess-q2',
+      method: 'confirm',
+      title: 'Proceed?',
+      message: 'Now?',
+    });
+    await expect.poll(() => session.snapshot().pendingDialogs, { timeout: 2_000 }).toBe(1);
+
+    const closed = await manager.close(session.id);
+
+    expect(closed.state).toBe('stopped');
+    expect(session.dialogs.closure?.reason).toBe('the session was closed');
+    expect(session.dialogs.get('sess-q2')?.state).toBe('closed');
+    const error = await session.dialogs
+      .respond(
+        'sess-q2',
+        { kind: 'confirm', confirmed: true },
+        {
+          incarnation: incarnationOf(session.dialogs, 'sess-q2'),
+        },
+      )
+      .then(
+        () => {
+          throw new Error('the call resolved but a rejection was expected');
+        },
+        (reason: unknown) => reason,
+      );
+    expect(error).toBeInstanceOf(DialogError);
+    expect((error as DialogError).code).toBe('dialog_session_closed');
+  });
+
+  it('keeps a UI request that arrives before an overflow of ordinary events', async () => {
+    const { manager, base } = await openManager({ maxBufferedSessionEvents: 1 });
+    const session = await manager.create({ workspaceRoot: await workspace(base, 'repo') });
+    const events: SessionEvent[] = [];
+    session.subscribe((event) => events.push(event));
+
+    // The UI request comes FIRST and the ordinary events follow, so a one-event
+    // buffer keeps it only because it is marked critical. Without that flag the
+    // first eviction would discard it.
+    await session.transport.send({
+      type: 'dialogs',
+      requests: [
+        {
+          type: 'extension_ui_request',
+          id: 'kept-first',
+          method: 'confirm',
+          title: 'Proceed?',
+          message: 'Now?',
+        },
+      ],
+      then: 4,
+    });
+
+    await expect
+      .poll(() => recordsOf(events).some((record) => record['id'] === 'kept-first'), {
+        timeout: 2_000,
+      })
+      .toBe(true);
+    expect(session.snapshot().droppedEvents).toBeGreaterThan(0);
+    expect(session.dialogs.pendingCount).toBe(1);
   });
 });

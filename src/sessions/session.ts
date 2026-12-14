@@ -9,6 +9,7 @@
  * resolves (`docs/architecture.md` §4.2).
  */
 import type { CompatibilityResult } from '../compat.js';
+import { SessionDialogs, isUiRequestRecord } from '../events/index.js';
 import {
   DEFAULT_MAX_BUFFERED_EVENTS,
   Subscribers,
@@ -62,8 +63,18 @@ export interface SessionSnapshot {
   readonly compat: CompatibilityResult;
   readonly exit: ExitInfo | null;
   readonly pendingRequests: number;
+  /** Dialogs waiting for an answer; `docs/architecture.md:335` consumer (c). */
+  readonly pendingDialogs: number;
   /** Transport events this session could not hand to a subscriber. */
   readonly droppedEvents: number;
+}
+
+/** Dialog bounds and the clock seam of one session's dialog controller. */
+export interface ManagedSessionDialogsOptions {
+  readonly dialogTimeoutMs?: number;
+  readonly maxPendingDialogs?: number;
+  readonly maxSettledDialogs?: number;
+  readonly maxDialogEvents?: number;
 }
 
 /** Construction input for {@link ManagedSession}; the manager is the only caller. */
@@ -75,6 +86,8 @@ export interface ManagedSessionInit {
   readonly compat: CompatibilityResult;
   readonly createdAt: string;
   readonly maxBufferedEvents?: number | undefined;
+  /** Dialog bounds; absent keeps the events-plane defaults (issue #6, D6). */
+  readonly dialogs?: ManagedSessionDialogsOptions | undefined;
   readonly log?: TransportLog | undefined;
   readonly now: () => Date;
 }
@@ -94,6 +107,13 @@ export class ManagedSession {
   readonly lifecycleToken: LifecycleToken;
   readonly compat: CompatibilityResult;
   readonly createdAt: string;
+  /**
+   * The pending-dialog table and dialog event queue of this session (issue #6).
+   *
+   * One controller per child, because a pending table is state and a dialog id is
+   * only meaningful to the child that minted it (`docs/architecture.md:113`).
+   */
+  readonly dialogs: SessionDialogs;
 
   readonly #now: () => Date;
   readonly #subscribers: Subscribers<SessionEvent>;
@@ -121,6 +141,16 @@ export class ManagedSession {
           `session ${this.id} dropped ${dropped.count} buffered event(s): no subscriber kept up with the child`,
         );
       },
+    });
+
+    // The controller subscribes to the transport directly: a dialog is routed to
+    // the pending table, not into a lossy ring (`docs/architecture.md:311`).
+    this.dialogs = new SessionDialogs({
+      sessionId: this.id,
+      transport: this.transport,
+      now: this.#now,
+      ...(init.log === undefined ? {} : { log: init.log }),
+      ...(init.dialogs ?? {}),
     });
 
     this.transport.subscribe((event) => {
@@ -157,6 +187,7 @@ export class ManagedSession {
       compat: this.compat,
       exit: this.transport.exitInfo,
       pendingRequests: this.transport.pendingRequests,
+      pendingDialogs: this.dialogs.pendingCount,
       droppedEvents: this.droppedEvents,
     };
   }
@@ -203,12 +234,21 @@ export class ManagedSession {
    * already terminal returns without touching a pid (`docs/architecture.md` §8.3).
    */
   async close(): Promise<void> {
+    // Settle the dialogs first: after this point no answer may be written, even
+    // if the child is still draining (`docs/security.md:277`).
+    this.dialogs.close('the session was closed');
     await this.transport.shutdown();
     this.#settleTerminal();
   }
 
   #observe(event: TransportEvent): void {
-    this.#subscribers.emit({ sessionId: this.id, event });
+    // A UI request must not be evicted while an ordinary record still can be; the
+    // transport already classifies it that way, and the session fan-out mirrors
+    // the rule for its own subscribers (`docs/architecture.md:311`).
+    this.#subscribers.emit(
+      { sessionId: this.id, event },
+      { critical: event.kind === 'record' && isUiRequestRecord(event.record) },
+    );
     if (event.kind === 'state' && isTerminalState(event.state)) this.#settleTerminal();
   }
 
