@@ -50,11 +50,13 @@ plane, plus the documentation that stops describing `src/rpc/` as planned.
 
 ## Locked decisions (parent-owned, not open)
 
-- **D1 — A dedicated `src/rpc/` layer, not methods on the session.** `docs/architecture.md:97` already
-  names `src/rpc/` for the Pi RPC client; #4 delivers its Pi half only and #5 owns Desktop RPC. The
-  layer takes a session id and its `SessionManager`, resolves the session there, and reaches the
-  transport through the session. It never mints sessions and never spawns, signals, or kills
-  (S28, S29).
+- **D1 — A dedicated `src/rpc/` layer, bound to one transport, never importing `sessions`.**
+  `docs/architecture.md:97` names `src/rpc/` for the Pi RPC client, and `docs/architecture.md:109`
+  fixes the direction: "`src/rpc/` may import `transport`; it MUST NOT import `sessions`." So the
+  client is constructed from an explicit target `{ sessionId, transport }` and holds no registry,
+  no lookup, and no ambient "current session". The composition `sessionId → transport` stays where
+  the session plane already does it, and the client never mints sessions, spawns, signals, or
+  kills (S28, S29). `#5` adds the Desktop RPC client to the same directory.
 - **D2 — The command result has one shape, and its `state` cannot mean "done".** Every call returns
   `{ sessionId, requestId, command, state, submittedAt, settledAt, disposition?, error? }` with
   `state` one of `accepted | rejected | unknown` (S7). `accepted` means the child answered
@@ -65,11 +67,14 @@ plane, plus the documentation that stops describing `src/rpc/` as planned.
   `message` and forward it byte-for-byte: no trimming, no whitespace normalization, no template
   expansion, no rewriting of any kind (S9, S5). Everything the caller did not ask for — `images`,
   `streamingBehavior` — is either forwarded exactly as validated or refused, never invented.
-- **D4 — `get_state` is the only status command.** S4 asks for the status/session commands the
-  target Pi RPC supports; the supported floor documents `get_state` (S32) and nothing in this issue
-  needs another. Its result is an observation: `isStreaming` and `pendingMessageCount` describe the
-  child at that moment, not whether a task succeeded (S6, S22, S23). `abort` deliberately does not
-  wait for or invent a stopped state (S27).
+- **D4 — `get_state` is the only status command, and its result is a bounded projection.** S4 asks
+  for the status/session commands the target Pi RPC supports; the supported floor documents
+  `get_state` (S32) and nothing in this issue needs another. Its result is an observation:
+  `isStreaming`, `isCompacting`, `messageCount`, and `pendingMessageCount` describe the child at that
+  moment, not whether a task succeeded (S6, S22, S23). Model, thinking, and session-file payloads are
+  not republished — `docs/architecture.md:377` forbids copying raw child payloads into tool output,
+  and `#9` owns richer inspection. `abort` deliberately does not wait for or invent a stopped state
+  (S27).
 - **D5 — Cancellation is per call, and it is not task abort.** A caller `AbortSignal` cancels the
   pending response wait only, which lands on `state: 'unknown'` with the transport's abort cause
   (S26, S8). Stopping work is the separate `abort` command (S27).
@@ -85,12 +90,28 @@ plane, plus the documentation that stops describing `src/rpc/` as planned.
   `streamingBehavior` the child rejects the prompt (S33), so this layer forwards the documented
   field when the caller sets it and otherwise sends nothing extra: the child's rejection is
   reported as `rejected`, not converted into a silent `steer`.
+- **D9 — Rejection labels come from the transport's outcome table, not from a second copy of it.**
+  `TransportError.outcome` already separates `not-sent` from `unknown` (`src/transport/errors.ts:59`),
+  so a refused write (`not_ready`, `shutting_down`, `queue_full`, pre-aborted `cancelled`) becomes
+  `state: 'rejected'`, and every cause that could have reached the child (`request_timeout`,
+  `process_exit`, `shutdown_abandoned`, `write_timeout`, `stdin_closed`, `protocol_desync`,
+  `record_too_large`, `event_overflow`) becomes `state: 'unknown'`. A `success: false` response is
+  `rejected` with the stable code `command_rejected` and a bounded child message; a response that
+  is not a decodable `response` record is `unknown` with `invalid_response`, never `accepted`.
+- **D10 — `abort` accepts any success payload.** The documented wire answer carries no `data`
+  (S31) while the shared test double answers `disposition: "none"`; disposition is therefore
+  reported only when it is one of the documented values, and never inferred into a stopped state
+  (S27).
+- **D11 — Invalid input is refused locally with a typed error, before anything is written.**
+  Empty, non-string, or unknown-keyed input throws `RpcError` (`invalid_command_input`), which is
+  provably `not-sent`; the command result type therefore only describes commands the transport
+  actually received. Message text is never trimmed or normalized on the way (S9).
 
 ## Tasks
 
 - T1 `odd/tasks/pi-rpc-command-surface.md` + Engram mirror + todo list — S1–S33 — parent — commit (this file)
 - T2 `src/rpc/errors.ts`, `src/rpc/commands.ts` + `test/rpc-commands.test.ts` — S1–S5, S9, S18–S21, S30, S31, S33 — parent, test-first — commit
-- T3 `src/rpc/client.ts` + `test/rpc-client.test.ts` — S1–S8, S11–S17, S22–S29, S32 — parent, test-first — commits
+- T3 `src/rpc/client.ts`, `test/fixtures/fake-rpc-child.mjs` + `test/rpc-client.test.ts` — S1–S8, S11–S17, S22–S29, S32 — parent, test-first — commits
 - T4 `src/rpc/index.ts`, `README.md`, `docs/architecture.md`, `docs/protocols.md` status rows — S10, S29 — parent — commit
 - T5 verification (format, lint, typecheck, test, build) — all — parent — evidence in Log
 - T6 Judgment Day adversarial review: 2 blind judges, at most 2 scoped fix rounds — S6, S8, S17 — parent + `jd-fix-agent` — ledger in Log
@@ -104,3 +125,18 @@ plane, plus the documentation that stops describing `src/rpc/` as planned.
   (`docs/rpc-commands.md:7-44`), `steer` (`:46-69`), `abort` (`:94-105`) and `get_state` (`:157-186`);
   `prompt` carries optional `images` and `streamingBehavior`, and explicitly returns
   `success: false` for a prompt rejected before acceptance.
+- L4 (evidence, explorer): `SessionSnapshot`/`ManagedSession` expose `id`, `workspaceRoot`, `transport`,
+  `createdAt`, and derived `state`; `SessionManager` offers `open, create, get, require, list, close,
+  shutdown`. The transport resolves the whole `response` record, accepts a per-request
+  `PendingRequestOptions.signal`, and its codes split into `outcome: 'not-sent'` and `'unknown'`
+  (`src/transport/errors.ts:59-66`). `ManagedSession.transport` is the documented command handle
+  (`src/sessions/session.ts:86-93`). The shared fixture already answers `prompt`, `steer`, and `abort`
+  and echoes `message` into `data.echo`; it has no `get_state`, and its `abort` answer carries
+  `disposition: "none"` (`test/fixtures/fake-rpc-child.mjs:85-96`). Tests use real fixture children
+  plus `expect.poll`, never fake timers.
+- L5 (decision, parent): the exploration found `docs/architecture.md:109` forbids `src/rpc/` from
+  importing `sessions`, which contradicts the planning draft's D1. D1 was rewritten to bind the
+  client to `{ sessionId, transport }`, and D9-D11 were added so rejection labels reuse the
+  transport's outcome table, `abort` tolerates an absent or extra `data` payload, and local input
+  refusals stay typed and provably `not-sent`.
+- L6 (baseline): `pnpm test` 210/210 in 11 files at `3c67c12`, before any `src/rpc/` file exists.
