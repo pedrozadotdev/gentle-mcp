@@ -87,17 +87,58 @@ task/run lifecycle model that never invents a terminal state, and Desktop RPC se
 ## Tasks
 
 - T1 `src/events/types.ts`, `src/events/errors.ts`, `src/events/ring.ts`, `src/events/stream.ts`,
-  `src/events/wait.ts` — S1, S3, S4, S5, S7, S8, S9, S10 — commit 82ddea0
+  `src/events/wait.ts` — S1, S3, S4, S5, S7, S8, S9, S10 — commit cf9174e
 - T2 `test/event-stream.test.ts`, `test/event-wait.test.ts` (31 tests) — S1, S3, S4, S5, S6, S7,
-  S8, S9, S10 — commit 82ddea0
-- T3 `src/events/lifecycle.ts`, `src/events/normalize.ts` — S2, S11, S12, S13 — test-first —
-  commit _(pending)_
-- T4 `src/events/wait.ts` — S8, S9, S10 — commit 82ddea0
-- T5 `src/events/desktop-sync.ts` — S14, S15 — test-first — commit _(pending)_
-- T6 `src/events/index.ts` — S1, S2 — commit _(pending)_
-- T7 `test/event-wait.test.ts`, `test/event-lifecycle.test.ts`, `test/desktop-sync.test.ts` — S8-S15
-  — commit _(pending)_
-- T8 `docs/architecture.md`, `docs/protocols.md` — S16 — commit _(pending)_
+  S8, S9, S10 — commit cf9174e
+- T3 `src/events/lifecycle.ts`, `src/events/normalize.ts`, `src/events/attach.ts` — S2, S11, S12,
+  S13 — commit 764c1be
+- T4 `src/events/wait.ts` — S8, S9, S10 — commit cf9174e
+- T5 `src/events/desktop-sync.ts` — S14, S15 — commit 8735711
+- T6 `src/events/index.ts` — S1, S2 — commit 39f232e
+- T7 `test/event-lifecycle.test.ts` (18 tests), `test/desktop-sync.test.ts` (8 tests) — S8-S15 —
+  commits 764c1be, 8735711
+- T8 `docs/architecture.md`, `docs/protocols.md` — S16 — commit 472a936
+- T9 `test/event-stream.test.ts`, `test/event-wait.test.ts` — S1, S3-S10 — commit cf9174e
+
+## Judgment Day ledger
+
+Target frozen at `472a936` (branch `issue-7`), baseline `main` `46e788d`. Two blind judges
+(`jd-judge-a`, `jd-judge-b`) swept the same tree with the same criteria and produced 22 candidate
+rows. Severity is theirs; nothing was renamed to obtain fix admission.
+
+### Severe rows (fix batch authorized)
+
+| ID         | Severity | Location                | Claim                                                                                                                              |
+| ---------- | -------- | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `JD-A-001` | BLOCKER  | `src/events/wait.ts:49` | A protected dialog at the ring head hid every loss behind it: `read` reported `truncated: false` and `lost: []` for 64 dropped events. |
+| `JD-A-002` | CRITICAL | `src/events/normalize.ts:88` | Every `extension_ui_request` became a blocking dialog, so `setWidget`/`notify` published `dialog_requested` and `waiting_for_input`. |
+| `JD-A-003` | CRITICAL | `src/events/stream.ts:394` | An evicted `dialog_retired` resurrected its still-retained request in the pending set, so a controller could re-ask an answered dialog. |
+
+Frozen ledger SHA-256 (round 1): `6d124b8aa7ccc70efa123b568e4a7128886af27c422c5a54025b023d62213a1a`.
+Fix batch: commit 79be8bd, nine authorized files, plus regression tests for all three.
+
+### Informational rows (never schedule fixes)
+
+One-time rows, kept for the record. The corroborated ones were later addressed as ordinary
+in-scope hardening, not as a Judgment Day fix batch:
+
+- `JD-A-004`/`JD-B-006` — a dialog evicted beyond the protection quota was counted as non-critical.
+- `JD-A-005` — a matched wait reported the match's sequence as its cursor, so resuming from it
+  skipped the events the wait did not match.
+- `JD-A-006` — `wait` defaulted `since` to `lastSeq`, so `dialog_pending` could not see a dialog
+  that was already held.
+- `JD-A-007` — `applied` was published for a snapshot carrying no `seq`.
+- `JD-A-008`/`JD-B-007` — `capabilities_unavailable` was reported as `unsupported`.
+- `JD-A-009` — `attachSessionEvents` owned a private tracker while `publishCommandResult` took an
+  optional one, so an accepted prompt could produce no task observation at all.
+- `JD-A-010`/`JD-A-011` — `docs/architecture.md` §6 still described the pre-implementation design.
+- `JD-B-001` — the stream accepts any task payload; the evidence-safe path is `trackTask`.
+- `JD-B-005` — a batched eviction collapsed to one min–max range across retained events.
+- `JD-B-008` — a timeout above `2_147_483_647` ms is clamped by Node to 1 ms.
+- `JD-A-012` — `#stamp` overwrites a payload field named `seq`/`at`; the payload union has none.
+- `JD-A-013` — `src/events/` imports the `DesktopRpcError` value; the documented dependency rule
+  says "desktop types".
+- `JD-A-014` — two runtime assertions only re-state that `tsc` accepted a type.
 
 ## Log
 
@@ -124,6 +165,25 @@ task/run lifecycle model that never invents a terminal state, and Desktop RPC se
   protection makes it unreachable — a dialog that cannot be protected is evicted as a critical
   loss range, which is already reported. Keeping an unreachable kind would document a state the
   code cannot produce.
+- L6 (evidence): the slices are cf9174e (stream + waits, 31 tests), 764c1be (lifecycle,
+  normalization, attach, 18 tests), 8735711 (Desktop gap recovery, 8 tests), 39f232e (barrel),
+  472a936 (docs, this document). `pnpm typecheck`, `pnpm lint`, and `pnpm vitest run` are green at
+  the tip: 22 test files, 383 tests. The whole feature is 3861 authored changed lines across six
+  commits, so the review slice boundary is the commit boundary above; publishing shape is the
+  user's decision.
+- L7 (orchestrator, defect found and fixed): the `desktop_resync` payload first carried its
+  snapshot baseline in a field named `seq`, which the stream overwrote with its own local sequence
+  stamp. The field is now `snapshotSeq`, so an event carries both numbers without ambiguity, and
+  `test/desktop-sync.test.ts` asserts them side by side.
+- L8 (Judgment Day, round 1): two blind judges swept `472a936`; 22 candidate rows, 3 severe
+  (`JD-A-001` BLOCKER, `JD-A-002` CRITICAL, `JD-A-003` CRITICAL). Fix batch dispatched as
+  `jd-fix-agent` round 1 of 2 against the frozen digest above, applied in commit 79be8bd, and
+  verified locally (`typecheck`, `lint`, `prettier --check`, 389 tests). Judge B independently
+  corroborated all three mechanisms.
+- L9 (orchestrator, decision): the 19 non-severe rows are informational under the Judgment Day
+  contract and never schedule a fix batch. The corroborated defects among them are fixed as
+  ordinary in-scope hardening of a module this feature owns, with their own tests, and are listed
+  in the ledger above so the record separates the two batches.
 - L3 (orchestrator, decision): dialog answer transport stays out of scope (#6, parallel workstream).
   The stream observes dialog arrivals and exposes them as protected events plus a `dialog_pending`
   wait target, so acceptance criterion "wait for dialog arrival" is met without inventing a pending

@@ -364,10 +364,12 @@ the response of the request that caused them (`:332-334`):
 A gap in that `seq` is not silence. `src/events/` publishes `desktop_sequence_gap` and requests
 exactly one fresh snapshot through `get_snapshot` (the client's `resync()`), coalescing gaps that
 arrive while the request is in flight and bounding consecutive failed attempts. The outcome is
-published as `desktop_resync` with `applied` (the snapshot `seq` became the new baseline),
-`unsupported` (the session does not advertise the method, so the gap stays open), or `failed`
-(the request was made and did not produce a baseline). A gap is never reported as closed
-without a snapshot.
+published as `desktop_resync` with `applied` and its `snapshotSeq` baseline (a snapshot carrying
+no `seq` proves no baseline and is reported `failed` with `snapshot_without_seq`), `unsupported`
+only for an `unsupported_method` answer (the session does not advertise the method, so the gap
+stays open), or `failed` with the code the client reported — including a local
+`capabilities_unavailable` refusal, which says nothing about the session's capabilities. A gap is
+never reported as closed without a snapshot.
 
 ### 5.5 Capability discovery
 

@@ -129,7 +129,9 @@ Dependency direction (binding, not a suggestion):
 - `src/rpc/` may import `transport`; it MUST NOT import `sessions`.
 - `src/transport/` imports neither `rpc`, `sessions`, `tools`, nor `events`; it emits parsed frames,
   raw stderr chunks, and lifecycle signals upward.
-- `src/events/` imports `transport` and `desktop` types plus `rpc` vocabulary; it MUST NOT import
+- `src/events/` imports the `transport` and `rpc` type surfaces plus the `desktop` client's event
+  and error contract — including the `DesktopRpcError` value, which `instanceof` requires — and it
+  MUST NOT import
   `sessions`, `tools`, or `index`, so the stream stays usable by the session plane without a cycle.
 - `src/config.ts` and `src/compat.ts` are leaves: they import nothing from the runtime graph and are
   unit-testable without a child process.
@@ -290,7 +292,7 @@ flowchart LR
   parse --> kind{"frame kind"}
   kind -->|"response"| corr["rpc: correlate by outer id"]
   kind -->|"event"| seq["events: assign per-session sequence"]
-  kind -->|"dialog request"| dlg["events: pending-dialog table<br/>not in the lossy ring"]
+  kind -->|"dialog request"| dlg["events: protected ring slot<br/>never evicted for ordinary traffic"]
   kind -->|"unparseable"| desync["failure path: session desync"]
   seq --> buf["bounded ring buffer"]
   buf --> stream["(a) MCP client event stream"]
@@ -317,20 +319,26 @@ Routing rules:
 - **Order per session is preserved end to end.** A sequence number is assigned once, at parse time,
   and is not reordered, collapsed, or renumbered. Ordering across different sessions is not defined
   and MUST NOT be claimed.
-- **A dialog request is never dropped.** Dialog frames bypass the lossy ring and enter a reserved
-  pending-dialog table, from which they are emitted to (a), (b), and (c) as they arrive. A dialog
-  frame MUST NOT be discarded to make room for ordinary events.
+- **A dialog request is never dropped for ordinary traffic** `shipped (Wave 3, #7)`. Dialog frames
+  are ordinary ring slots with eviction protection (`protectedDialogs`, default 32), so an ordinary
+  overflow takes a later event instead. Beyond that quota the ring stays bounded by evicting a
+  dialog too, and that eviction is reported as critical: no consumer can mistake a lost dialog for
+  an ordinary loss. Retirements outlive their ring event as bounded tombstones while their request
+  is retained, so an answered dialog cannot reappear as pending.
 - **Unbounded queues are forbidden.** Ordinary events go into a fixed-capacity per-session ring.
   The capacity is configuration (`src/config.ts`, fixed in #7/#11); it is not part of the Wave 0
   contract.
-- **Overflow is explicit.** When the ring is full, the oldest events are dropped and a loss record
-  carrying the dropped sequence range and count is emitted on the same stream, counted in the
-  snapshot, and surfaced to any waiter that depended on the lost range. Loss is never silent, and
-  it is never reported as "no events".
-- **Dialogs are bounded by deadline, not by ring capacity.** The pending-dialog table is bounded by
-  the dialog answer deadline and the session limit. If the table itself is exhausted — only
-  reachable through pathological child behaviour — the session transitions to `failed` and the
-  pending dialog is reported as unanswered. It is not silently discarded or auto-answered.
+- **Overflow is explicit** `shipped (Wave 3, #7)`. When the ring is full, a contiguous run of the
+  oldest events is dropped and a `LossRange` carrying its sequence range and count is recorded, one
+  range per contiguous run, so a retained event between two dropped ones is never reported as lost.
+  Every read returns `truncated` plus the ranges the caller's cursor skipped, the status carries the
+  cumulative ranges and counters, and a waiter that depended on a dropped range resolves
+  `cursor_lost`. Loss is never silent, and it is never reported as "no events".
+- **Dialog deadlines and the answer path are #6's** `planned (#6)`. The stream holds no
+  answer-deadline state: it publishes `dialog_requested` for a blocking method only, derives the
+  pending set from retained requests minus their retirements, and never answers, defaults, or
+  auto-approves one. The answer deadline and the per-session dialog limit arrive with the dialog
+  transport.
 - **The transport hands events over through a bounded queue** `shipped (Wave 1, #2)`. Emitting
   appends to a bounded FIFO and returns; the fan-out runs in a later check phase, **after** the bytes
   already delivered have been parsed and correlated. Ordering is the reader's ordering, handlers are
@@ -360,7 +368,7 @@ Routing rules:
   killed (its stream is intact) and `shutdown()` still runs the full cascade. Ordinary overflow stays
   bounded and is reported as a warning.
 - **The reader keeps draining.** A slow MCP client never applies backpressure to the child's stdout:
-  dropping-oldest with an explicit loss record is preferable to stalling the child and losing the
+  dropping-oldest with an explicit loss range is preferable to stalling the child and losing the
   protocol plane.
 
 ### 6.1 The local event stream `shipped (Wave 3, #7)`
@@ -410,6 +418,11 @@ Bounded memory and explicit loss:
 - A cursor read is `read({ after, limit, kinds })` → ordered events, the cursor reached, `firstSeq`,
   `lastSeq`, `truncated`, `lost`, and the status snapshot. Reconnect recovery is exactly that call
   with the last cursor the client saw.
+- A wait observes; it never advances a read cursor. `wait({ since, target, timeoutMs, signal })`
+  returns the matched events and reports the caller's own `since` as its cursor, so
+  `read({ after: result.cursor })` still returns everything the wait did not match. `since`
+  defaults to the newest assigned sequence number, except for the state-shaped `dialog_pending`
+  target, which defaults to `0` so a dialog the stream already holds answers immediately.
 
 ### 6.2 Task and run observations `shipped (Wave 3, #7)`
 
@@ -437,8 +450,11 @@ The Desktop client already rejects an out-of-range event `seq` and reports `sequ
 events plane consumes that verdict: it publishes `desktop_sequence_gap`, then requests exactly one
 fresh snapshot through the client's `resync()` (which calls the capability-gated `get_snapshot`),
 coalesces gaps observed while a request is in flight, and bounds consecutive failed attempts
-(default 3). The outcome is published as `desktop_resync` with `applied` and the snapshot `seq`,
-`unsupported` when the session does not advertise the method, or `failed` with the error code.
+(default 3). The outcome is published as `desktop_resync` with `applied` and the snapshot baseline
+(`snapshotSeq`), `unsupported` only when the client answered `unsupported_method` — the session
+does not advertise `get_snapshot` — or `failed` with the error code. A snapshot that carried no
+`seq` proves no baseline and is reported `failed` (`snapshot_without_seq`), as is a local
+`capabilities_unavailable` refusal, which says nothing about the session's capabilities.
 `unsupported` and `failed` leave the gap open and say so; a gap is never reported as closed
 without a snapshot that re-baselined the tracker.
 
