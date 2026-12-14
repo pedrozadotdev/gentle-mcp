@@ -1,0 +1,114 @@
+/**
+ * The normalization bridges of issue #7 (S2).
+ *
+ * Three planes observe the same child, and the stream must not tell their story
+ * three times: the transport reports frames and process facts, the command plane
+ * reports what a command attempt achieved, and the task/run model reports where
+ * the work stands. Each function here is a pure projection from one plane's
+ * vocabulary into {@link SessionEventPayload} — no state, no clock, no I/O —
+ * because the sequence number and timestamp belong to the stream alone
+ * (`docs/architecture.md` §6).
+ *
+ * Two projections deliberately return nothing:
+ *
+ * - a `response` record is not a child record. The command plane already
+ *   published that answer as a `command` event, and republishing it would count
+ *   one fact twice.
+ * - `stderr` is never a stream event (D5). Child diagnostics belong to the
+ *   diagnostics plane (`docs/architecture.md` §5), and the stream carries
+ *   protocol-plane observations only.
+ */
+import type { CommandResult } from '../rpc/index.js';
+import type { TransportEvent } from '../transport/index.js';
+import type { SessionEventError, SessionEventPayload, TaskEvidence } from './types.js';
+
+/**
+ * Projects one transport observation into what the stream carries (S2).
+ *
+ * The list is ordered and may be empty; the transport's `stderr` and a
+ * correlated `response` are the two cases that produce nothing.
+ */
+export function normalizeTransportEvent(event: TransportEvent): readonly SessionEventPayload[] {
+  switch (event.kind) {
+    case 'record':
+      return normalizeRecord(event.record);
+    case 'state':
+      return [{ kind: 'session_state', state: event.state, previous: event.previous }];
+    case 'exit':
+      return [{ kind: 'process_exit', exit: event.exit, state: event.state }];
+    case 'desync':
+      return [{ kind: 'desync', cause: event.cause, detail: event.detail }];
+    case 'truncated':
+      return [{ kind: 'truncated', bytes: event.bytes }];
+    case 'stderr':
+      // D5: diagnostics never enter the stream.
+      return [];
+    default:
+      return [];
+  }
+}
+
+/**
+ * Projects one command result into the stream's `command` event (S2).
+ *
+ * The projection copies the stable fields and the bounded error pair; it never
+ * republishes the child's raw answer (`docs/architecture.md` §7).
+ */
+export function normalizeCommandResult(result: CommandResult): SessionEventPayload {
+  return {
+    kind: 'command',
+    command: result.command,
+    state: result.state,
+    requestId: result.requestId,
+    disposition: result.disposition ?? null,
+    error: commandError(result),
+  };
+}
+
+/**
+ * The task evidence a command result carries, if any.
+ *
+ * Acceptance of a `prompt` is evidence that the child took the work — nothing
+ * more. The protocol reports acceptance, never completion, so this evidence
+ * starts a run and can never end one (`docs/architecture.md` §7, S13): reading
+ * `accepted` as "done" is exactly the misrepresentation #14 forbids.
+ */
+export function taskEvidenceForCommand(result: CommandResult): TaskEvidence | null {
+  if (result.state === 'rejected') {
+    return 'command_rejected';
+  }
+  if (result.command === 'prompt' && result.state === 'accepted') {
+    return 'prompt_accepted';
+  }
+  return null;
+}
+
+/** Splits one child record into the stream kind it is, or into nothing. */
+function normalizeRecord(record: Record<string, unknown>): readonly SessionEventPayload[] {
+  if (record.type === 'extension_ui_request') {
+    // The id is the child's correlation token, so it is kept only when it is one:
+    // a malformed dialog still arrives, but as an explicitly unidentified one.
+    return [
+      {
+        kind: 'dialog_requested',
+        dialogId: typeof record.id === 'string' ? record.id : null,
+        method: typeof record.method === 'string' ? record.method : 'unknown',
+        record,
+      },
+    ];
+  }
+  if (record.type === 'response') {
+    // Already published by the command plane as a `command` event (S2).
+    return [];
+  }
+  return [{ kind: 'child_record', record }];
+}
+
+/** Copies the stable error pair, so no raw child payload survives the projection. */
+function commandError(result: CommandResult): SessionEventError | null {
+  const error = result.error;
+  if (error === undefined) {
+    return null;
+  }
+  return { code: error.code, message: error.message };
+}
