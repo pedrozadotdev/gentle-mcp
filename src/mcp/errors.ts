@@ -25,6 +25,7 @@ import {
 import { DesktopRpcError, type DesktopCapabilitySnapshot } from '../desktop/errors.js';
 import { DialogError, EventsError } from '../events/errors.js';
 import { RpcError } from '../rpc/errors.js';
+import { ToolLimitError } from './limits.js';
 import { SessionError } from '../sessions/errors.js';
 import { TransportError } from '../transport/errors.js';
 
@@ -153,6 +154,9 @@ function toUnredactedToolErrorBody(
   // transport `not-sent`/`unknown` pair, so it is deliberately not mapped.
   if (error instanceof EventsError) {
     return { code: error.code, message: error.message };
+  }
+  if (error instanceof ToolLimitError) {
+    return { code: error.code, message: error.message, outcome: 'not-sent' };
   }
   if (error instanceof ConfigError) {
     return { code: error.code, message: error.message };

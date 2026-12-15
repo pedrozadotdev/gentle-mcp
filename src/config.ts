@@ -33,6 +33,10 @@ export const CONFIG_VARIABLES = {
   maxSettledDialogs: 'GENTLE_MCP_MAX_SETTLED_DIALOGS',
   maxDialogEvents: 'GENTLE_MCP_MAX_DIALOG_EVENTS',
   maxRetainedRuntimes: 'GENTLE_MCP_MAX_RETAINED_RUNTIMES',
+  maxToolInputBytes: 'GENTLE_MCP_MAX_TOOL_INPUT_BYTES',
+  maxToolResponseBytes: 'GENTLE_MCP_MAX_TOOL_RESPONSE_BYTES',
+  maxConcurrentRequests: 'GENTLE_MCP_MAX_CONCURRENT_REQUESTS',
+  maxRequestsPerSecond: 'GENTLE_MCP_MAX_REQUESTS_PER_SECOND',
 } as const;
 
 /** Every accepted `GENTLE_MCP_LOG_LEVEL` value, in documentation order. */
@@ -108,6 +112,10 @@ export interface OperationalLimits {
   readonly maxSettledDialogs: number;
   readonly maxDialogEvents: number;
   readonly maxRetainedRuntimes: number;
+  readonly maxToolInputBytes: number;
+  readonly maxToolResponseBytes: number;
+  readonly maxConcurrentRequests: number;
+  readonly maxRequestsPerSecond: number;
 }
 
 /** The documented safe defaults of every {@link OperationalLimits} field. */
@@ -124,6 +132,10 @@ export const DEFAULT_LIMITS: OperationalLimits = {
   maxSettledDialogs: 64,
   maxDialogEvents: 256,
   maxRetainedRuntimes: 32,
+  maxToolInputBytes: 65_536,
+  maxToolResponseBytes: 262_144,
+  maxConcurrentRequests: 16,
+  maxRequestsPerSecond: 120,
 };
 
 /** Validated configuration of the gentle-mcp server. */
@@ -193,6 +205,26 @@ const LIMIT_SPECS: Readonly<Record<keyof OperationalLimits, LimitSpec>> = {
   maxSettledDialogs: { variable: CONFIG_VARIABLES.maxSettledDialogs, min: 1, max: 1_024 },
   maxDialogEvents: { variable: CONFIG_VARIABLES.maxDialogEvents, min: 1, max: 4_096 },
   maxRetainedRuntimes: { variable: CONFIG_VARIABLES.maxRetainedRuntimes, min: 1, max: 256 },
+  maxToolInputBytes: {
+    variable: CONFIG_VARIABLES.maxToolInputBytes,
+    min: 1_024,
+    max: 16_777_216,
+  },
+  maxToolResponseBytes: {
+    variable: CONFIG_VARIABLES.maxToolResponseBytes,
+    min: 1_024,
+    max: 16_777_216,
+  },
+  maxConcurrentRequests: {
+    variable: CONFIG_VARIABLES.maxConcurrentRequests,
+    min: 1,
+    max: 256,
+  },
+  maxRequestsPerSecond: {
+    variable: CONFIG_VARIABLES.maxRequestsPerSecond,
+    min: 1,
+    max: 10_000,
+  },
 };
 
 function isLogLevel(value: string): value is LogLevel {
@@ -305,6 +337,19 @@ function parseLimits(env: Readonly<Record<string, string | undefined>>): Operati
     maxRetainedRuntimes: parseLimit(
       'maxRetainedRuntimes',
       env[CONFIG_VARIABLES.maxRetainedRuntimes],
+    ),
+    maxToolInputBytes: parseLimit('maxToolInputBytes', env[CONFIG_VARIABLES.maxToolInputBytes]),
+    maxToolResponseBytes: parseLimit(
+      'maxToolResponseBytes',
+      env[CONFIG_VARIABLES.maxToolResponseBytes],
+    ),
+    maxConcurrentRequests: parseLimit(
+      'maxConcurrentRequests',
+      env[CONFIG_VARIABLES.maxConcurrentRequests],
+    ),
+    maxRequestsPerSecond: parseLimit(
+      'maxRequestsPerSecond',
+      env[CONFIG_VARIABLES.maxRequestsPerSecond],
     ),
   };
 }

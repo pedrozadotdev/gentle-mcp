@@ -175,6 +175,12 @@ async function main(): Promise<void> {
     log,
     version: SERVER_VERSION,
     redactor,
+    toolLimits: {
+      maxInputBytes: config.limits.maxToolInputBytes,
+      maxResponseBytes: config.limits.maxToolResponseBytes,
+      maxConcurrentRequests: config.limits.maxConcurrentRequests,
+      requestsPerSecond: config.limits.maxRequestsPerSecond,
+    },
   });
   const transport = new StdioServerTransport();
 

@@ -63,6 +63,10 @@ describe('parseConfig defaults', () => {
       maxSettledDialogs: 64,
       maxDialogEvents: 256,
       maxRetainedRuntimes: 32,
+      maxToolInputBytes: 65_536,
+      maxToolResponseBytes: 262_144,
+      maxConcurrentRequests: 16,
+      maxRequestsPerSecond: 120,
     });
   });
 
@@ -223,6 +227,10 @@ describe('parseConfig resource limits', () => {
       GENTLE_MCP_MAX_SETTLED_DIALOGS: '128',
       GENTLE_MCP_MAX_DIALOG_EVENTS: '512',
       GENTLE_MCP_MAX_RETAINED_RUNTIMES: '64',
+      GENTLE_MCP_MAX_TOOL_INPUT_BYTES: '131072',
+      GENTLE_MCP_MAX_TOOL_RESPONSE_BYTES: '524288',
+      GENTLE_MCP_MAX_CONCURRENT_REQUESTS: '32',
+      GENTLE_MCP_MAX_REQUESTS_PER_SECOND: '240',
     });
 
     expect(config.limits).toEqual({
@@ -238,6 +246,10 @@ describe('parseConfig resource limits', () => {
       maxSettledDialogs: 128,
       maxDialogEvents: 512,
       maxRetainedRuntimes: 64,
+      maxToolInputBytes: 131072,
+      maxToolResponseBytes: 524288,
+      maxConcurrentRequests: 32,
+      maxRequestsPerSecond: 240,
     });
   });
 
@@ -249,6 +261,8 @@ describe('parseConfig resource limits', () => {
       [CONFIG_VARIABLES.maxRecordBytes, '1.5', 'an integer from 64 to 16777216'],
       [CONFIG_VARIABLES.stderrTailBytes, '   ', 'an integer from 1 to 1048576'],
       [CONFIG_VARIABLES.dialogTimeoutMs, '1h', 'an integer from 1 to 3600000'],
+      [CONFIG_VARIABLES.maxToolInputBytes, '512', 'an integer from 1024 to 16777216'],
+      [CONFIG_VARIABLES.maxRequestsPerSecond, '0', 'an integer from 1 to 10000'],
     ];
 
     for (const [variable, raw, accepted] of cases) {

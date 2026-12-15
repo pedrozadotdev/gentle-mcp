@@ -166,23 +166,27 @@ not resolve stops the manager from opening. `src/events/` and the transport boun
 the `GENTLE_MCP_*` limits below; every value is an integer in its documented range, and an invalid
 value stops startup with an error naming the variable.
 
-| Variable                           | Default        | Accepted values                                                   |
-| ---------------------------------- | -------------- | ----------------------------------------------------------------- |
-| `GENTLE_SHELL_BIN`                 | `gentle-shell` | a non-empty executable name or path                               |
-| `GENTLE_MCP_LOG_LEVEL`             | `info`         | `silent`, `error`, `warn`, `info`, `debug`                        |
-| `GENTLE_MCP_WORKSPACE_ROOTS`       | none           | absolute directory paths, separated by the OS path list separator |
-| `GENTLE_MCP_MAX_SESSIONS`          | `8`            | integer 1–64: live managed sessions                               |
-| `GENTLE_MCP_MAX_BUFFERED_EVENTS`   | `1024`         | integer 1–16384: transport and session handoff event buffers      |
-| `GENTLE_MCP_EVENT_CAPACITY`        | `512`          | integer 4–8192: retained events per session stream                |
-| `GENTLE_MCP_MAX_RECORD_BYTES`      | `1048576`      | integer 64–16777216: JSONL child stdout record ceiling            |
-| `GENTLE_MCP_STDERR_TAIL_BYTES`     | `8192`         | integer 1–1048576: retained child stderr tail                     |
-| `GENTLE_MCP_MAX_PENDING_REQUESTS`  | `64`           | integer 1–1024: outstanding commands per session                  |
-| `GENTLE_MCP_REQUEST_TIMEOUT_MS`    | `60000`        | integer 1–3600000: command round-trip deadline                    |
-| `GENTLE_MCP_DIALOG_TIMEOUT_MS`     | `300000`       | integer 1–3600000: pending dialog answer deadline                 |
-| `GENTLE_MCP_MAX_PENDING_DIALOGS`   | `16`           | integer 1–256: pending dialogs per session                        |
-| `GENTLE_MCP_MAX_SETTLED_DIALOGS`   | `64`           | integer 1–1024: settled dialog history per session                |
-| `GENTLE_MCP_MAX_DIALOG_EVENTS`     | `256`          | integer 1–4096: dialog event queue per session                    |
-| `GENTLE_MCP_MAX_RETAINED_RUNTIMES` | `32`           | integer 1–256: finished runtimes whose history is retained        |
+| Variable                             | Default        | Accepted values                                                   |
+| ------------------------------------ | -------------- | ----------------------------------------------------------------- |
+| `GENTLE_SHELL_BIN`                   | `gentle-shell` | a non-empty executable name or path                               |
+| `GENTLE_MCP_LOG_LEVEL`               | `info`         | `silent`, `error`, `warn`, `info`, `debug`                        |
+| `GENTLE_MCP_WORKSPACE_ROOTS`         | none           | absolute directory paths, separated by the OS path list separator |
+| `GENTLE_MCP_MAX_SESSIONS`            | `8`            | integer 1–64: live managed sessions                               |
+| `GENTLE_MCP_MAX_BUFFERED_EVENTS`     | `1024`         | integer 1–16384: transport and session handoff event buffers      |
+| `GENTLE_MCP_EVENT_CAPACITY`          | `512`          | integer 4–8192: retained events per session stream                |
+| `GENTLE_MCP_MAX_RECORD_BYTES`        | `1048576`      | integer 64–16777216: JSONL child stdout record ceiling            |
+| `GENTLE_MCP_STDERR_TAIL_BYTES`       | `8192`         | integer 1–1048576: retained child stderr tail                     |
+| `GENTLE_MCP_MAX_PENDING_REQUESTS`    | `64`           | integer 1–1024: outstanding commands per session                  |
+| `GENTLE_MCP_REQUEST_TIMEOUT_MS`      | `60000`        | integer 1–3600000: command round-trip deadline                    |
+| `GENTLE_MCP_DIALOG_TIMEOUT_MS`       | `300000`       | integer 1–3600000: pending dialog answer deadline                 |
+| `GENTLE_MCP_MAX_PENDING_DIALOGS`     | `16`           | integer 1–256: pending dialogs per session                        |
+| `GENTLE_MCP_MAX_SETTLED_DIALOGS`     | `64`           | integer 1–1024: settled dialog history per session                |
+| `GENTLE_MCP_MAX_DIALOG_EVENTS`       | `256`          | integer 1–4096: dialog event queue per session                    |
+| `GENTLE_MCP_MAX_RETAINED_RUNTIMES`   | `32`           | integer 1–256: finished runtimes whose history is retained        |
+| `GENTLE_MCP_MAX_TOOL_INPUT_BYTES`    | `65536`        | integer 1024–16777216: JSON tool input byte ceiling               |
+| `GENTLE_MCP_MAX_TOOL_RESPONSE_BYTES` | `262144`       | integer 1024–16777216: JSON tool result byte ceiling              |
+| `GENTLE_MCP_MAX_CONCURRENT_REQUESTS` | `16`           | integer 1–256: tool handler calls in flight across the server     |
+| `GENTLE_MCP_MAX_REQUESTS_PER_SECOND` | `120`          | integer 1–10000: per-tool token-bucket rate                       |
 
 ## Development
 
@@ -272,6 +276,11 @@ Diagnostics are structured JSON lines on stderr with `level`, redacted `message`
 sensitive host environment variables are redacted from diagnostics, child stderr exposure (events,
 retained tail, exit snapshot), and tool error messages; prompt and dialog content are never logged
 by default. `GENTLE_MCP_LOG_LEVEL=silent` suppresses every diagnostic.
+
+Every MCP tool call passes through size, rate, and concurrency bounds
+(`GENTLE_MCP_MAX_TOOL_INPUT_BYTES`, `GENTLE_MCP_MAX_TOOL_RESPONSE_BYTES`,
+`GENTLE_MCP_MAX_CONCURRENT_REQUESTS`, `GENTLE_MCP_MAX_REQUESTS_PER_SECOND`): oversized inputs or
+results and throttled calls return a typed `not-sent` error before a handler can touch a child.
 
 Session creation resolves the workspace before the compatibility probe and revalidates it
 immediately before spawn; a symlink or path retargeted during the probe fails closed without
