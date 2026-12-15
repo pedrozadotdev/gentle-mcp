@@ -187,7 +187,7 @@ export const dialogAnswerSchema = z
     z.object({ kind: z.literal('cancel') }),
   ])
   .describe(
-    'The answer to deliver. Use kind "value" for select/input/editor, "confirm" for confirmations, and "cancel" to dismiss.',
+    'The answer to deliver. Use kind "value" for select/input/editor, "confirm" for confirmations, and "cancel" to dismiss. For select, value must be an exact advertised option label; never invent an opaque token or substitute a closed consent/authorization option.',
   );
 
 /** The workspace path one session is bound to. */

@@ -40,8 +40,8 @@ through its own user channel, and the MCP server stays a passive transport adapt
 
 ## Tasks
 
-- T1 `docs/autonomous-dialog-contract.md`, `docs/architecture.md`, `docs/security.md`, `README.md` — S1–S11, S13–S16 — inline — docs slice
-- T2 `src/mcp/tools/dialogs.ts`, `src/mcp/schemas.ts`, `test/mcp-dialogs.test.ts` — S5–S12, S14–S16 — inline — pending
+- T1 `docs/autonomous-dialog-contract.md`, `docs/architecture.md`, `docs/security.md`, `README.md` — S1–S11, S13–S16 — inline — `dddad15`
+- T2 `src/mcp/tools/dialogs.ts`, `src/mcp/schemas.ts`, `test/mcp-dialogs.test.ts` — S5–S12, S14–S16 — inline — code slice
 - T3 verification: cheap gates + OCR per slice — S12–S16 — verify — pending
 
 ## Log
@@ -57,3 +57,6 @@ through its own user channel, and the MCP server stays a passive transport adapt
   Missing MCP-level coverage for foreign `get_dialog`/`cancel_dialog`/`get_pending_dialogs`, unknown
   answer, expired answer, cancel-after-consumed, exact-label rejection, and provenance payloads.
   Tool descriptions lacked the autonomous/escalation policy and exact-label/consent guidance.
+- L4 (evidence, checks): `pnpm format:check`, `pnpm lint`, `pnpm typecheck`, `pnpm test` (656 tests
+  over 37 files), `pnpm build`, and `npx fallow audit` pass after T2 tests. The docs-only commit
+  `dddad15` skipped OCR per the instruction for docs/feature-document commits.

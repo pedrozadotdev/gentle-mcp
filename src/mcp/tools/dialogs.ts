@@ -179,7 +179,7 @@ export function registerDialogTools(server: McpServer, context: ToolContext): vo
     {
       title: 'List pending session dialogs',
       description:
-        "List the dialogs this session is waiting on, in arrival order, with their options, deadline, and lifecycle state. An empty list means no question reached this session's pending table; a question the session refused (an unsupported method, a full table) is reported only on its own dialog event queue, which no tool exposes, so an empty list is not proof the child is running freely.",
+        "List the dialogs this session is waiting on, in arrival order, with their options, context, metadata, incarnation, deadline, and lifecycle state. This server is a passive transport adapter: it never answers, classifies, or auto-approves a dialog. Routine in-scope technical/implementation/testing/low-risk reversible questions are for the external controller to answer itself; user preferences, missing requirements, secrets, provider consent, maintenance or deployment approval, destructive actions, and out-of-scope decisions must be escalated by the controller through its own channel. An empty list means no question reached this session's pending table; a question the session refused (an unsupported method, a full table) is reported only on its own dialog event queue, which no tool exposes, so an empty list is not proof the child is running freely.",
       inputSchema: { sessionId: sessionIdSchema },
     },
     async ({ sessionId }) =>
@@ -201,7 +201,7 @@ export function registerDialogTools(server: McpServer, context: ToolContext): vo
     {
       title: 'Read one session dialog',
       description:
-        'Read one dialog by id, whether it is still pending or already settled, including the answer that was delivered. An id this session does not hold is refused.',
+        'Read one dialog by id, whether it is still pending or already settled, including its exact title, message, options, context, metadata, incarnation, deadline, and delivered answer. Options are the exact labels the child advertised: never fabricate an opaque choice token or substitute a label. The server preserves this provenance but never decides the answer. An id this session does not hold is refused.',
       inputSchema: { sessionId: sessionIdSchema, dialogId: dialogIdSchema },
     },
     async ({ sessionId, dialogId }) =>
@@ -216,7 +216,7 @@ export function registerDialogTools(server: McpServer, context: ToolContext): vo
     {
       title: 'Answer a session dialog',
       description:
-        'Deliver one answer to a pending dialog: kind "value" for a selection or typed text, kind "confirm" for a confirmation, kind "cancel" to dismiss it. Pass the `incarnation` you read with the dialog: it is redeemed once, and an answer carrying a stale one is refused instead of being applied to a dialog the child reused. Delivering an answer is the external AI\'s decision, not this server\'s: it only transports the answer, exactly one per dialog, and reports the resulting dialog state. The top-level `outcome` is the delivery verdict: "sent" the answer was written, "unknown" it may never have reached the child and must not be replayed blindly.',
+        'Deliver one answer to a pending dialog: kind "value" for a selection or typed text, kind "confirm" for a confirmation, kind "cancel" to dismiss it. The external controller decides: route routine in-scope technical/implementation/testing/low-risk reversible questions autonomously without involving a human, and escalate preferences, missing requirements, secrets/credentials, provider consent, maintenance authorization, production deploys, destructive/irreversible actions, or out-of-scope choices through the controller\'s own channel. Classify generic select/confirm prompts before answering; never fabricate a closed provider consent/authorization option or an exact opaque token, and pass the exact advertised option label instead. For a select, the value must match one advertised label; answer kinds must match the method and are never reinterpreted. This server only transports the answer, never decides, defaults, or auto-approves one. Pass the `incarnation` you read with the dialog: it is redeemed once, and an answer carrying a stale one is refused instead of being applied to a dialog the child reused. Exactly one answer is accepted per dialog and the resulting dialog state is reported. The top-level `outcome` is the delivery verdict: "sent" the answer was written, "unknown" it may never have reached the child and must not be replayed blindly.',
       inputSchema: {
         sessionId: sessionIdSchema,
         dialogId: dialogIdSchema,
@@ -237,7 +237,7 @@ export function registerDialogTools(server: McpServer, context: ToolContext): vo
     {
       title: 'Cancel a session dialog',
       description:
-        'Dismiss one pending dialog without choosing an option. Equivalent to answering it with kind "cancel", and it reports the same dialog state and delivery `outcome`. Pass the `incarnation` you read with the dialog, exactly as gentle_answer_dialog requires it.',
+        'Dismiss one pending dialog without choosing an option. Equivalent to answering it with kind "cancel", and it reports the same dialog state and delivery `outcome`. Cancellation is not approval and must not be used to fake a negative consent answer; leave human-only dialogs pending and escalate through the controller\'s own channel instead. Pass the `incarnation` you read with the dialog, exactly as gentle_answer_dialog requires it.',
       inputSchema: {
         sessionId: sessionIdSchema,
         dialogId: dialogIdSchema,
