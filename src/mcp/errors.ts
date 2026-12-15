@@ -124,10 +124,7 @@ export function toToolErrorBody(
   return redactBody(toUnredactedToolErrorBody(error, onUnexpected), redactor);
 }
 
-function toUnredactedToolErrorBody(
-  error: unknown,
-  onUnexpected?: (error: unknown) => void,
-): ToolErrorBody {
+function mapSessionPlaneError(error: unknown): ToolErrorBody | null {
   if (error instanceof SessionError) {
     return { code: error.code, message: error.message };
   }
@@ -147,6 +144,10 @@ function toUnredactedToolErrorBody(
   if (error instanceof TransportError) {
     return { code: error.code, message: error.message, outcome: error.outcome };
   }
+  return null;
+}
+
+function mapToolPlaneError(error: unknown): ToolErrorBody | null {
   if (error instanceof RpcError) {
     return { code: error.code, message: error.message };
   }
@@ -156,10 +157,27 @@ function toUnredactedToolErrorBody(
     return { code: error.code, message: error.message };
   }
   if (error instanceof ToolLimitError) {
-    return { code: error.code, message: error.message, outcome: 'not-sent' };
+    return {
+      code: error.code,
+      message: error.message,
+      // A response cap is checked after the handler ran, so side effects may
+      // exist and a retry is not proven safe; pre-handler refusals are not-sent.
+      outcome: error.code === 'response_too_large' ? 'unknown' : 'not-sent',
+    };
   }
   if (error instanceof ConfigError) {
     return { code: error.code, message: error.message };
+  }
+  return null;
+}
+
+function toUnredactedToolErrorBody(
+  error: unknown,
+  onUnexpected?: (error: unknown) => void,
+): ToolErrorBody {
+  const known = mapSessionPlaneError(error) ?? mapToolPlaneError(error);
+  if (known !== null) {
+    return known;
   }
   onUnexpected?.(error);
   return {

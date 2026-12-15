@@ -9,6 +9,7 @@ import type { CompatibilityResult } from '../src/compat.js';
 import { DialogError } from '../src/events/index.js';
 import {
   DEFAULT_MAX_SESSIONS,
+  SESSION_ERROR_CODES,
   SessionError,
   SessionManager,
   probeShellVersion,
@@ -112,6 +113,14 @@ afterEach(async () => {
   await Promise.all(
     directories.map(async (directory) => rm(directory, { recursive: true, force: true })),
   );
+});
+
+describe('session error vocabulary', () => {
+  it('publishes the stable codes including workspace_changed', () => {
+    expect(SESSION_ERROR_CODES).toContain('workspace_changed');
+    expect(SESSION_ERROR_CODES).toContain('workspace_not_allowed');
+    expect(new Set(SESSION_ERROR_CODES).size).toBe(SESSION_ERROR_CODES.length);
+  });
 });
 
 describe('SessionManager.open', () => {

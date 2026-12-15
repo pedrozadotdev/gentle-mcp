@@ -295,7 +295,9 @@ by default. `GENTLE_MCP_LOG_LEVEL=silent` suppresses every diagnostic.
 Every MCP tool call passes through size, rate, and concurrency bounds
 (`GENTLE_MCP_MAX_TOOL_INPUT_BYTES`, `GENTLE_MCP_MAX_TOOL_RESPONSE_BYTES`,
 `GENTLE_MCP_MAX_CONCURRENT_REQUESTS`, `GENTLE_MCP_MAX_REQUESTS_PER_SECOND`): oversized inputs or
-results and throttled calls return a typed `not-sent` error before a handler can touch a child.
+results and throttled calls return typed errors: oversized inputs and throttled calls are `not-sent`
+before a handler touches a child, while an oversized result (`response_too_large`) is `unknown`
+because the handler already ran.
 
 Session creation resolves the workspace before the compatibility probe and revalidates it
 immediately before spawn; a symlink or path retargeted during the probe fails closed without

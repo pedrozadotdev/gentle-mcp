@@ -30,7 +30,7 @@ function errorOf(result: unknown): { code: string; message: string; outcome?: st
 
 async function connectTestServer(toolLimits: ToolLimiterOptions) {
   const sessions = {
-    list: () => [],
+    list: vi.fn(() => []),
     create: vi.fn(),
     require: vi.fn(() => {
       throw new SessionError({ code: 'session_not_found', message: 'no such session' });
@@ -154,6 +154,9 @@ describe('ToolLimitError mapping', () => {
     expect(
       toToolErrorBody(new ToolLimitError({ code: 'input_too_large', message: 'big' })),
     ).toEqual(expect.objectContaining({ code: 'input_too_large', outcome: 'not-sent' }));
+    expect(
+      toToolErrorBody(new ToolLimitError({ code: 'response_too_large', message: 'big result' })),
+    ).toEqual(expect.objectContaining({ code: 'response_too_large', outcome: 'unknown' }));
   });
 });
 
@@ -174,6 +177,24 @@ describe('MCP tool limiter integration', () => {
     expect(result.isError).toBe(true);
     expect(errorOf(result)).toMatchObject({ code: 'input_too_large', outcome: 'not-sent' });
     expect(sessions.require).not.toHaveBeenCalled();
+  });
+
+  it('rejects oversized raw arguments even when the schema would strip them', async () => {
+    const { client, sessions } = await connectTestServer({
+      maxInputBytes: 40,
+      maxResponseBytes: 1_024,
+      maxConcurrentRequests: 4,
+      requestsPerSecond: 10,
+    });
+
+    const result = (await client.callTool({
+      name: 'gentle_list_sessions',
+      arguments: { padding: 'x'.repeat(100) },
+    })) as CallToolResult;
+
+    expect(result.isError).toBe(true);
+    expect(errorOf(result)).toMatchObject({ code: 'input_too_large', outcome: 'not-sent' });
+    expect(sessions.list).not.toHaveBeenCalled();
   });
 
   it('rejects a second call over the per-tool rate limit', async () => {
@@ -198,10 +219,10 @@ describe('MCP tool limiter integration', () => {
     expect(errorOf(second)).toMatchObject({ code: 'rate_limited', outcome: 'not-sent' });
   });
 
-  it('refuses a result larger than the response ceiling', async () => {
+  it('refuses a result payload larger than the response ceiling', async () => {
     const { client } = await connectTestServer({
       maxInputBytes: 1_024,
-      maxResponseBytes: 80,
+      maxResponseBytes: 8,
       maxConcurrentRequests: 4,
       requestsPerSecond: 10,
     });
@@ -212,6 +233,6 @@ describe('MCP tool limiter integration', () => {
     })) as CallToolResult;
 
     expect(result.isError).toBe(true);
-    expect(errorOf(result)).toMatchObject({ code: 'response_too_large', outcome: 'not-sent' });
+    expect(errorOf(result)).toMatchObject({ code: 'response_too_large', outcome: 'unknown' });
   });
 });

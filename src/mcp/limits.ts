@@ -53,6 +53,8 @@ export interface ToolLimiterOptions {
 
 /** One limiter shared by the whole MCP server. */
 export interface ToolLimiter {
+  /** Refuses an input whose serialized UTF-8 size exceeds the configured cap. */
+  checkInput(toolName: string, args: unknown): void;
   /** Reserves one handler slot; returns an idempotent release callback. */
   begin(toolName: string, args: unknown): () => void;
   /** Refuses a result that would exceed the configured response byte cap. */
@@ -130,24 +132,29 @@ export function createToolLimiter(options: ToolLimiterOptions = {}): ToolLimiter
     return true;
   };
 
+  const checkInput = (toolName: string, args: unknown): void => {
+    const inputBytes = byteLength(args);
+    if (inputBytes === null) {
+      throw new ToolLimitError({
+        code: 'input_too_large',
+        message: `the ${toolName} input cannot be serialized for size validation`,
+        limit: maxInputBytes,
+      });
+    }
+    if (inputBytes > maxInputBytes) {
+      throw new ToolLimitError({
+        code: 'input_too_large',
+        message: `the ${toolName} input is ${inputBytes} bytes, above the ${maxInputBytes} byte limit`,
+        limit: maxInputBytes,
+        actual: inputBytes,
+      });
+    }
+  };
+
   return {
+    checkInput,
     begin(toolName: string, args: unknown): () => void {
-      const inputBytes = byteLength(args);
-      if (inputBytes === null) {
-        throw new ToolLimitError({
-          code: 'input_too_large',
-          message: `the ${toolName} input cannot be serialized for size validation`,
-          limit: maxInputBytes,
-        });
-      }
-      if (inputBytes > maxInputBytes) {
-        throw new ToolLimitError({
-          code: 'input_too_large',
-          message: `the ${toolName} input is ${inputBytes} bytes, above the ${maxInputBytes} byte limit`,
-          limit: maxInputBytes,
-          actual: inputBytes,
-        });
-      }
+      checkInput(toolName, args);
 
       if (inFlight >= maxConcurrentRequests) {
         throw new ToolLimitError({
