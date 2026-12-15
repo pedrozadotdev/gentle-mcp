@@ -69,6 +69,11 @@ interface ToolError {
   readonly message: string;
   readonly method?: string;
   readonly remoteCode?: string;
+  readonly capabilities?: {
+    readonly state: string;
+    readonly methods: readonly string[];
+    readonly events: readonly string[];
+  };
 }
 
 /** The `gentle_get_status` payload, narrowed to the fields these tests read. */
@@ -598,6 +603,134 @@ describe('capability-gated Desktop RPC tools', () => {
     expect(status.desktop.capabilitiesError).toBeUndefined();
 
     await forwarding;
+  });
+
+  it('normalizes job output and diff replies while preserving child fields', async () => {
+    const transport = new FakeDesktopTransport({
+      advertised: ['capabilities', 'get_job_output', 'get_change_diff'],
+      answers: new Map<string, DesktopAnswer>([
+        [
+          'get_job_output',
+          { ok: true, data: { job: { id: 'job-1', status: 'done' }, output: 'tail' } },
+        ],
+        [
+          'get_change_diff',
+          {
+            ok: true,
+            data: { diff: 'line\n', added: 1, root: 'child-root' },
+          },
+        ],
+      ]),
+    });
+    const { client } = await openHarness([buildSession('session-1', transport)]);
+
+    const job = payloadOf<{
+      data: { output: string; truncated: boolean; job: unknown };
+      truncated: boolean;
+      truncation?: unknown;
+    }>(
+      (await client.callTool({
+        name: 'gentle_get_job_output',
+        arguments: { sessionId: 'session-1', jobId: 'job-1' },
+      })) as CallToolResult,
+    );
+    expect(job.data).toEqual({
+      job: { id: 'job-1', status: 'done' },
+      output: 'tail',
+      truncated: false,
+    });
+    expect(job.truncated).toBe(false);
+    expect(job.truncation).toBeUndefined();
+
+    const diff = payloadOf<{
+      data: {
+        diff: string;
+        root: string;
+        path: string;
+        truncated: boolean;
+        bytes: number;
+        added: number;
+      };
+      truncated: boolean;
+    }>(
+      (await client.callTool({
+        name: 'gentle_get_diff',
+        arguments: { sessionId: 'session-1', root: 'req-root', path: 'src/a.ts' },
+      })) as CallToolResult,
+    );
+    expect(diff.data).toEqual({
+      diff: 'line\n',
+      added: 1,
+      root: 'child-root',
+      path: 'src/a.ts',
+      truncated: false,
+      bytes: 5,
+    });
+    expect(diff.truncated).toBe(false);
+  });
+
+  it('bounds a large forwarded payload and exposes truncation metadata', async () => {
+    const transport = new FakeDesktopTransport({
+      advertised: ['capabilities', 'list_jobs'],
+      answers: new Map<string, DesktopAnswer>([
+        ['list_jobs', { ok: true, data: { jobs: [], blob: 'x'.repeat(400_000) } }],
+      ]),
+    });
+    const { client } = await openHarness([buildSession('session-1', transport)]);
+
+    const result = (await client.callTool({
+      name: 'gentle_list_jobs',
+      arguments: { sessionId: 'session-1' },
+    })) as CallToolResult;
+
+    const payload = payloadOf<{
+      data: {
+        truncated: boolean;
+        preview: string;
+        originalBytes: number;
+        limitBytes: number;
+      };
+      truncated: boolean;
+      truncation: {
+        limitBytes: number;
+        originalBytes: number;
+        returnedBytes: number;
+        continuation: string;
+      };
+    }>(result);
+
+    expect(payload.truncated).toBe(true);
+    expect(payload.truncation.limitBytes).toBe(256 * 1024);
+    expect(payload.truncation.originalBytes).toBeGreaterThan(256 * 1024);
+    expect(payload.truncation.returnedBytes).toBe(Buffer.byteLength(payload.data.preview, 'utf8'));
+    expect(payload.truncation.continuation).toContain('not supported');
+    expect(payload.data.truncated).toBe(true);
+    expect(payload.data.originalBytes).toBe(payload.truncation.originalBytes);
+    expect(payload.data.limitBytes).toBe(256 * 1024);
+    expect(Buffer.byteLength(payload.data.preview, 'utf8')).toBeLessThanOrEqual(32 * 1024);
+    // Both the structured payload and the text rendering stay bounded.
+    expect(JSON.stringify(result).length).toBeLessThan(256 * 1024);
+  });
+
+  it('includes capability metadata in the tool error for an unadvertised method', async () => {
+    const transport = new FakeDesktopTransport({
+      advertised: ['capabilities', 'get_snapshot', 'list_jobs'],
+    });
+    const { client } = await openHarness([buildSession('session-1', transport)]);
+    await discover(client, 'session-1');
+
+    const error = errorOf(
+      (await client.callTool({
+        name: 'gentle_list_agents',
+        arguments: { sessionId: 'session-1' },
+      })) as CallToolResult,
+    );
+
+    expect(error.capabilities).toEqual({
+      state: 'ready',
+      methods: ['capabilities', 'get_snapshot', 'list_jobs'],
+      events: [],
+    });
   });
 
   it('forwards the documented parameter names of every method it owns', async () => {

@@ -16,7 +16,7 @@
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
 import { ConfigError } from '../config.js';
-import { DesktopRpcError } from '../desktop/errors.js';
+import { DesktopRpcError, type DesktopCapabilitySnapshot } from '../desktop/errors.js';
 import { DialogError, EventsError } from '../events/errors.js';
 import { RpcError } from '../rpc/errors.js';
 import { SessionError } from '../sessions/errors.js';
@@ -43,6 +43,8 @@ export interface ToolErrorBody {
   readonly method?: string;
   /** The code the child reported, distinct from this server's own code. */
   readonly remoteCode?: string;
+  /** The session's capability snapshot at failure time, when known (S10). */
+  readonly capabilities?: DesktopCapabilitySnapshot;
 }
 
 /** The MCP error result, as the SDK expects it. */
@@ -51,6 +53,27 @@ function errorResult(body: ToolErrorBody): CallToolResult {
     isError: true,
     content: [{ type: 'text', text: `${body.code}: ${body.message}` }],
     structuredContent: { error: body },
+  };
+}
+
+/** Projects one Desktop RPC failure without leaking undefined optional keys. */
+function desktopErrorBody(error: DesktopRpcError): ToolErrorBody {
+  const { method, remoteCode, capabilities } = error;
+  return {
+    code: error.code,
+    message: error.message,
+    outcome: error.outcome,
+    ...(typeof method === 'string' ? { method } : {}),
+    ...(typeof remoteCode === 'string' ? { remoteCode } : {}),
+    ...(capabilities === undefined
+      ? {}
+      : {
+          capabilities: {
+            state: capabilities.state,
+            methods: [...capabilities.methods],
+            events: [...capabilities.events],
+          },
+        }),
   };
 }
 
@@ -79,14 +102,7 @@ export function toToolErrorBody(
     };
   }
   if (error instanceof DesktopRpcError) {
-    const { method, remoteCode } = error;
-    return {
-      code: error.code,
-      message: error.message,
-      outcome: error.outcome,
-      ...(typeof method === 'string' ? { method } : {}),
-      ...(typeof remoteCode === 'string' ? { remoteCode } : {}),
-    };
+    return desktopErrorBody(error);
   }
   if (error instanceof TransportError) {
     return { code: error.code, message: error.message, outcome: error.outcome };

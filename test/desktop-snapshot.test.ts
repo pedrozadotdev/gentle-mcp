@@ -79,6 +79,42 @@ describe('parseSnapshot', () => {
     expect(snapshot.seq).toBe(9);
   });
 
+  it('reads the current {sequence, state: {session}} shape', () => {
+    const snapshot = parseSnapshot(
+      {
+        sequence: 17,
+        state: {
+          config: { permission: 'ask' },
+          session: { project: { root: '/work' }, jobs: [1, 2] },
+        },
+      },
+      ['project', 'jobs', 'model'],
+    );
+
+    expect(snapshot.sections['project']).toEqual({ root: '/work' });
+    expect(snapshot.sections['jobs']).toEqual([1, 2]);
+    expect(snapshot.missing).toEqual(['model']);
+    expect(snapshot.unparsed).toBe(false);
+    expect(snapshot.seq).toBe(17);
+  });
+
+  it('prefers seq over sequence and falls back to the flat payload when state.session is not an object', () => {
+    expect(parseSnapshot({ seq: 4, sequence: 9, state: { session: {} } }, [])['seq']).toBe(4);
+    const flat = parseSnapshot(
+      { sequence: 5, state: { session: 'not-an-object' }, project: { root: '/flat' } },
+      ['project'],
+    );
+    expect(flat.sections['project']).toEqual({ root: '/flat' });
+    expect(flat.missing).toEqual([]);
+    expect(flat.seq).toBe(5);
+  });
+
+  it('falls back to sequence when seq is present but not a safe integer', () => {
+    expect(parseSnapshot({ seq: null, sequence: 12 }, [])['seq']).toBe(12);
+    expect(parseSnapshot({ seq: '3', sequence: 12 }, [])['seq']).toBe(12);
+    expect(parseSnapshot({ seq: 3.5, sequence: 12 }, [])['seq']).toBe(12);
+  });
+
   it('reads only the sections the caller asked for', () => {
     const snapshot = parseSnapshot({ project: { root: '/work' }, jobs: [1, 2] }, ['jobs']);
 

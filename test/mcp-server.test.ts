@@ -210,6 +210,15 @@ describe('session lifecycle through MCP', () => {
       ['gentle_get_agent_thread', { sessionId: 'nope', agentId: 'agent-1' }],
       ['gentle_cancel_agent', { sessionId: 'nope', agentId: 'agent-1' }],
       ['gentle_get_job_output', { sessionId: 'nope', jobId: 'job-1' }],
+      ['gentle_cancel_job', { sessionId: 'nope', jobId: 'job-1' }],
+      ['gentle_list_child_sessions', { sessionId: 'nope' }],
+      ['gentle_switch_child_session', { sessionId: 'nope', targetSessionId: 'target-1' }],
+      ['gentle_get_config', { sessionId: 'nope', store: 'profiles' }],
+      ['gentle_get_permission_mode', { sessionId: 'nope' }],
+      ['gentle_get_review_mode', { sessionId: 'nope' }],
+      ['gentle_get_usage_stats', { sessionId: 'nope' }],
+      ['gentle_get_subscription_usage', { sessionId: 'nope' }],
+      ['gentle_get_profile_binding', { sessionId: 'nope' }],
     ] as const) {
       const result = (await client.callTool({ name, arguments: arguments_ })) as CallToolResult;
       expect(errorOf(result).code, name).toBe('session_not_found');

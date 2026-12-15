@@ -32,7 +32,11 @@
  * published as `failed` with its own code (S15, `docs/protocols.md` §5.5).
  */
 import { DesktopRpcError } from '../desktop/errors.js';
-import type { DesktopClientEvent } from '../desktop/index.js';
+import type {
+  DesktopClientEvent,
+  DesktopSwitchAttempt,
+  DesktopSwitchBoundary,
+} from '../desktop/index.js';
 
 import { EventsError } from './errors.js';
 import type { SessionEventStream } from './stream.js';
@@ -78,6 +82,8 @@ const NOOP_DETACH = (): void => {
 export interface DesktopSyncSource {
   readonly sequence: { readonly desynced: boolean; readonly lastSeq: number | null };
   subscribe(handler: (event: DesktopClientEvent) => void): () => void;
+  /** Synchronous ordered observation hook when the source provides one. */
+  subscribeSync?(handler: (event: DesktopClientEvent) => void): () => void;
   resync(options?: unknown): Promise<{ readonly seq: number | null }>;
 }
 
@@ -220,7 +226,11 @@ export class DesktopSequenceSync {
     if (this.#stopped) {
       return NOOP_DETACH;
     }
-    this.#unsubscribe = this.#source.subscribe((event) => {
+    const subscribe =
+      this.#source.subscribeSync !== undefined
+        ? this.#source.subscribeSync.bind(this.#source)
+        : this.#source.subscribe.bind(this.#source);
+    this.#unsubscribe = subscribe((event) => {
       this.#onClientEvent(event);
     });
     const detach = (): void => {
@@ -258,8 +268,8 @@ export class DesktopSequenceSync {
   /**
    * Handles one client observation, in the order the client emitted it.
    *
-   * Only three kinds are stream observations, and the rest are ignored on
-   * purpose. `out_of_order_event`, `duplicate_event`, `malformed_payload`,
+   * Only the stream observations below are published, and the rest are ignored
+   * on purpose. `out_of_order_event`, `duplicate_event`, `malformed_payload`,
    * `unknown_response`, `capabilities_changed`, and `closed` are diagnostics the
    * client already reports on its own channel; none of them is a gap this stream
    * could close, and republishing them would put a second copy of the client's
@@ -267,8 +277,33 @@ export class DesktopSequenceSync {
    * `seq` in particular is not a gap: the protocol defines the stream as
    * monotonic, so a repeat is a defect the client reports, not missing data.
    */
+  #publishSwitchAttempt(event: DesktopSwitchAttempt): void {
+    this.#publish({
+      kind: 'session_switch_attempt',
+      state: event.state,
+      sessionId: this.#stream.sessionId,
+      targetSessionId: event.targetSessionId,
+    });
+  }
+
+  #publishSwitchBoundary(event: DesktopSwitchBoundary): void {
+    this.#publish({
+      kind: 'session_switched',
+      outcome: event.outcome,
+      sessionId: this.#stream.sessionId,
+      targetSessionId: event.targetSessionId,
+      currentSessionId: event.currentSessionId,
+    });
+  }
+
   #onClientEvent(event: DesktopClientEvent): void {
     switch (event.kind) {
+      case 'switch_attempt':
+        this.#publishSwitchAttempt(event);
+        return;
+      case 'switch_boundary':
+        this.#publishSwitchBoundary(event);
+        return;
       case 'event':
         this.#publish({
           kind: 'desktop_event',

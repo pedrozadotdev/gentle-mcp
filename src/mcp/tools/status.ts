@@ -19,6 +19,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 
 import type { DesktopCapabilities } from '../../desktop/capabilities.js';
 import type { DesktopRpcClient } from '../../desktop/client.js';
+import { emptyCapabilitySnapshot } from '../../desktop/errors.js';
 import type { DesktopSnapshot } from '../../desktop/snapshot.js';
 import type { ToolContext } from '../context.js';
 import { describeFailure, guarded } from '../context.js';
@@ -106,6 +107,7 @@ async function resolveCapabilities(
         code: 'capability_probe_failed',
         message:
           'the capability probe of this session already failed, so its Desktop RPC surface is unavailable; reopen the session to probe again',
+        capabilities: emptyCapabilitySnapshot('failed'),
       },
     };
   }

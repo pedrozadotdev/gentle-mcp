@@ -4,7 +4,9 @@
  * `gentle_get_changes` lists the session's changed files across its Git roots and
  * `gentle_get_diff` reads one file's diff. Both forward the documented Desktop RPC
  * methods — `get_changes` and `get_change_diff` — and return the child's answer
- * under `data`, so no path or hunk is reshaped on the way through.
+ * under `data`. `get_change_diff` normalizes `root`, `path`, `diff`, boolean `truncated`,
+ * and UTF-8 `bytes`, cutting oversized diffs on a character boundary; both replies
+ * pass through the shared MCP output bound with explicit truncation metadata.
  *
  * A root id is opaque and scoped to the child's answer: it is not a path, and a
  * stale one is refused by the child with `not_found` rather than resolved here.
@@ -36,7 +38,7 @@ export function registerChangeTools(server: McpServer, context: ToolContext): vo
     {
       title: 'Read one file diff',
       description:
-        "Read the diff of one changed file: pass a `root` id from gentle_get_changes and the file `path` reported with it. Returns the child's answer under `data`, with `diff` and `truncated` when the text was cut. An absolute or escaping path is refused here; an unknown root or a path outside the change set is refused by the child with `not_found`. Desktop RPC method `get_change_diff`.",
+        "Read the diff of one changed file: pass a `root` id from gentle_get_changes and the file `path` reported with it. Returns the child's answer under `data` normalized with `root`, `path`, `diff`, boolean `truncated`, and UTF-8 `bytes`; oversized diffs are cut on a valid character boundary, and the result carries `truncated` plus `truncation` metadata when cut. An absolute or escaping path is refused here; an unknown root or a path outside the change set is refused by the child with `not_found`. Desktop RPC method `get_change_diff`.",
       inputSchema: {
         sessionId: sessionIdSchema,
         root: changeRootSchema,

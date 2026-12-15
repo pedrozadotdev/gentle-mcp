@@ -35,14 +35,25 @@ import {
   readWidgetLines,
   type DesktopEventEnvelope,
   type DesktopParams,
+  type EncodedDesktopRequest,
 } from './envelope.js';
-import { DesktopRpcError, desktopErrorFromRemote, type DesktopRpcErrorOutcome } from './errors.js';
+import {
+  DesktopRpcError,
+  desktopErrorFromRemote,
+  emptyCapabilitySnapshot,
+  type DesktopCapabilitySnapshot,
+  type DesktopCapabilityState,
+  type DesktopRpcErrorOptions,
+  type DesktopRpcErrorOutcome,
+} from './errors.js';
+export type { DesktopCapabilityState } from './errors.js';
 import { DesktopSequenceTracker, type DesktopSequenceState } from './sequence.js';
 import {
   buildSnapshotParams,
   normalizeSnapshotSections,
   parseSnapshot,
   type DesktopSnapshot,
+  type DesktopSnapshotSection,
 } from './snapshot.js';
 
 /** Default per-request deadline, matching the transport's own default. */
@@ -53,9 +64,6 @@ export const DEFAULT_DESKTOP_MAX_PENDING_REQUESTS = 64;
 export const DESKTOP_SETTLED_ID_MEMORY = 1024;
 /** Prefix of the ids this client mints. */
 export const DEFAULT_DESKTOP_REQUEST_ID_PREFIX = 'desktop';
-
-/** Where capability discovery stands for one session. */
-export type DesktopCapabilityState = 'unknown' | 'discovering' | 'ready' | 'failed';
 
 /** Log levels, matching the transport's. */
 export type DesktopLogLevel = 'debug' | 'info' | 'warn' | 'error';
@@ -96,6 +104,21 @@ export interface DesktopSnapshotOptions extends DesktopCallOptions {
   readonly sections?: readonly string[];
 }
 
+/** One observed child-session switch boundary. */
+export interface DesktopSwitchBoundary {
+  readonly kind: 'switch_boundary';
+  readonly outcome: 'confirmed' | 'unknown';
+  readonly targetSessionId: string | null;
+  readonly currentSessionId: string | null;
+}
+
+/** The dispatch or non-boundary closure of a child-session switch attempt. */
+export interface DesktopSwitchAttempt {
+  readonly kind: 'switch_attempt';
+  readonly state: 'pending' | 'closed';
+  readonly targetSessionId: string | null;
+}
+
 /**
  * Everything the client tells a subscriber.
  *
@@ -110,6 +133,8 @@ export type DesktopClientEvent =
   | { readonly kind: 'duplicate_event'; readonly seq: number }
   | { readonly kind: 'malformed_payload'; readonly reason: string }
   | { readonly kind: 'unknown_response'; readonly requestId: string | null }
+  | DesktopSwitchAttempt
+  | DesktopSwitchBoundary
   | {
       readonly kind: 'capabilities_changed';
       readonly state: DesktopCapabilityState;
@@ -122,6 +147,7 @@ interface PendingEntry {
   readonly requestId: string;
   readonly piId: string;
   readonly method: string;
+  readonly targetSessionId: string | null;
   readonly resolve: (value: unknown) => void;
   readonly reject: (error: DesktopRpcError) => void;
   readonly signal: AbortSignalLike | undefined;
@@ -148,6 +174,40 @@ function requirePositiveInteger(value: number, name: string): number {
   return value;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** True when a successful switch reply explicitly reports that no switch happened. */
+function reportsNoSwitch(data: unknown): boolean {
+  return isPlainObject(data) && (data['changed'] === false || data['cancelled'] === true);
+}
+
+function switchTarget(params: DesktopParams): string | null {
+  const id = params['id'];
+  return typeof id === 'string' && id !== '' ? id : null;
+}
+
+/**
+ * Classifies a successful switch reply into the boundary it proves, or null for
+ * an explicit no-op/cancellation. Only `changed: true` is a confirmed switch;
+ * missing switch facts are ambiguous, never confirmation.
+ */
+function switchBoundaryForSuccess(
+  data: unknown,
+): { readonly outcome: 'confirmed' | 'unknown'; readonly currentSessionId: string | null } | null {
+  if (reportsNoSwitch(data)) {
+    return null;
+  }
+  if (!isPlainObject(data) || data['changed'] !== true) {
+    return { outcome: 'unknown', currentSessionId: null };
+  }
+  return {
+    outcome: 'confirmed',
+    currentSessionId: typeof data['id'] === 'string' ? data['id'] : null,
+  };
+}
+
 /** Keep a transport's known refusal; an unproven write outcome is unknown. */
 function outcomeOf(error: unknown): DesktopRpcErrorOutcome {
   if (error instanceof Error && (error as { outcome?: unknown }).outcome === 'not-sent') {
@@ -169,6 +229,7 @@ export class DesktopRpcClient {
   readonly #maxPendingRequests: number;
   readonly #requestIdPrefix: string;
   readonly #log: DesktopLog;
+  readonly #syncHandlers = new Set<(event: DesktopClientEvent) => void>();
   readonly #events = new Subscribers<DesktopClientEvent>({
     onError: (error: unknown) => {
       this.#log('error', `desktop subscriber threw: ${String(error)}`);
@@ -247,6 +308,17 @@ export class DesktopRpcClient {
   }
 
   /**
+   * Subscribes to client observations synchronously, in processing order, before
+   * a later widget line can be processed. Returns the unsubscribe function.
+   */
+  subscribeSync(handler: (event: DesktopClientEvent) => void): () => void {
+    this.#syncHandlers.add(handler);
+    return () => {
+      this.#syncHandlers.delete(handler);
+    };
+  }
+
+  /**
    * Discovers the session's contract (`capabilities`), replacing any cached one.
    *
    * The probe is the one call that never needs a prior contract: it is the call
@@ -281,18 +353,26 @@ export class DesktopRpcClient {
     options: DesktopCallOptions = {},
   ): Promise<unknown> {
     if (this.#closed) {
-      throw new DesktopRpcError({ code: 'client_closed', message: 'the client is closed', method });
+      throw this.#createError({ code: 'client_closed', message: 'the client is closed', method });
     }
 
     // Built and validated first: an invalid method name is `invalid_request`, not
     // an unadvertised method, and an oversized payload never reaches the child.
     const requestId = this.#nextRequestId();
-    const encoded = encodeDesktopCall({ requestId, method, params });
+    let encoded: EncodedDesktopRequest;
+    try {
+      encoded = encodeDesktopCall({ requestId, method, params });
+    } catch (error) {
+      if (error instanceof DesktopRpcError) {
+        throw this.#withCapabilities(error);
+      }
+      throw error;
+    }
 
     this.#requireSupported(method);
 
     if (this.#pending.size >= this.#maxPendingRequests) {
-      throw new DesktopRpcError({
+      throw this.#createError({
         code: 'queue_full',
         message: `too many Desktop RPC calls in flight (${String(this.#maxPendingRequests)}); request ${requestId} was not sent`,
         requestId,
@@ -308,7 +388,7 @@ export class DesktopRpcClient {
     // It is provably `not-sent` because this branch is the only path that
     // returns before the frame reaches the transport.
     if (signal !== undefined && signal.aborted) {
-      throw new DesktopRpcError({
+      throw this.#createError({
         code: 'cancelled',
         message: `the caller cancelled ${method} (${requestId}) before it was written`,
         outcome: 'not-sent',
@@ -317,7 +397,7 @@ export class DesktopRpcClient {
       });
     }
 
-    const promise = this.#register(requestId, piId, method, options);
+    const promise = this.#register(requestId, piId, method, options, params);
 
     // Registration can settle synchronously from a signal that aborted between
     // the check above and the listener installation. If it did, the entry is
@@ -336,6 +416,9 @@ export class DesktopRpcClient {
         return;
       }
       pending.writeStarted = true;
+      if (pending.method === 'switch_session') {
+        this.#emitSwitchAttempt(pending, 'pending');
+      }
       try {
         await this.#transport.send({ id: piId, type: 'prompt', message: encoded.prompt });
       } catch (error) {
@@ -345,7 +428,7 @@ export class DesktopRpcClient {
         }
         this.#settle(
           entry,
-          new DesktopRpcError({
+          this.#createError({
             code: 'prompt_rejected',
             message: `the transport refused the desktop prompt (${String(error)})`,
             outcome: outcomeOf(error),
@@ -367,7 +450,15 @@ export class DesktopRpcClient {
    * documented default request (`{}`), never a selection the caller did not make.
    */
   async getSnapshot(options: DesktopSnapshotOptions = {}): Promise<DesktopSnapshot> {
-    const requested = normalizeSnapshotSections(options.sections);
+    let requested: DesktopSnapshotSection[];
+    try {
+      requested = normalizeSnapshotSections(options.sections);
+    } catch (error) {
+      if (error instanceof DesktopRpcError) {
+        throw this.#withCapabilities(error);
+      }
+      throw error;
+    }
     const data = await this.call('get_snapshot', buildSnapshotParams(requested), {
       ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
@@ -409,7 +500,7 @@ export class DesktopRpcClient {
     for (const entry of [...this.#pending.values()]) {
       this.#settle(
         entry,
-        new DesktopRpcError({
+        this.#createError({
           code: 'cancelled',
           outcome: entry.writeStarted ? 'unknown' : 'not-sent',
           message: entry.writeStarted
@@ -442,26 +533,27 @@ export class DesktopRpcClient {
       const failure =
         error instanceof DesktopRpcError
           ? error
-          : new DesktopRpcError({
+          : this.#createError({
               code: 'capability_probe_failed',
               message: `capability probe failed: ${String(error)}`,
               cause: error,
             });
-      const probeError =
-        failure.code === 'capability_probe_failed'
-          ? failure
-          : new DesktopRpcError({
-              code: 'capability_probe_failed',
-              message: `capability probe failed: ${failure.message}`,
-              outcome: failure.outcome,
-              requestId: failure.requestId,
-              cause: failure,
-            });
+      const alreadyProbeFailure = failure.code === 'capability_probe_failed';
       this.#setCapabilityState(
         cachedCapabilities === null ? 'failed' : 'ready',
         cachedCapabilities,
       );
-      throw probeError;
+      throw this.#createError({
+        code: 'capability_probe_failed',
+        message: alreadyProbeFailure
+          ? failure.message
+          : `capability probe failed: ${failure.message}`,
+        outcome: failure.outcome,
+        requestId: failure.requestId,
+        method: failure.method,
+        cause: alreadyProbeFailure ? failure.cause : failure,
+        capabilities: this.#capabilitySnapshot(),
+      });
     }
   }
 
@@ -485,6 +577,34 @@ export class DesktopRpcClient {
     }
   }
 
+  #emitSwitchAttempt(entry: PendingEntry, state: 'pending' | 'closed'): void {
+    const event: DesktopSwitchAttempt = {
+      kind: 'switch_attempt',
+      state,
+      targetSessionId: entry.targetSessionId,
+    };
+    this.#emit(event, true);
+  }
+
+  #emitSwitchBoundary(
+    entry: PendingEntry,
+    outcome: 'confirmed' | 'unknown',
+    currentSessionId: string | null,
+  ): void {
+    const event: DesktopSwitchBoundary = {
+      kind: 'switch_boundary',
+      outcome,
+      targetSessionId: entry.targetSessionId,
+      currentSessionId: outcome === 'confirmed' ? currentSessionId : null,
+    };
+    this.#emit(event, true);
+  }
+
+  #resetAfterSwitch(): void {
+    this.#sequence.reset();
+    this.#setCapabilityState('unknown', null);
+  }
+
   #setCapabilityState(
     state: DesktopCapabilityState,
     capabilities: DesktopCapabilities | null,
@@ -494,22 +614,67 @@ export class DesktopRpcClient {
     this.#emit({ kind: 'capabilities_changed', state, capabilities }, true);
   }
 
+  #capabilitySnapshot(): DesktopCapabilitySnapshot {
+    if (this.#capabilities === null) {
+      return emptyCapabilitySnapshot(this.#capabilityState);
+    }
+    return {
+      state: this.#capabilityState,
+      methods: [...this.#capabilities.methods],
+      events: [...this.#capabilities.events],
+    };
+  }
+
+  /**
+   * Builds a client-owned failure carrying the session's capability snapshot.
+   * Every error raised by the client includes it when known (issue #9, D4), so
+   * an external agent can adapt its next call instead of guessing.
+   */
+  #createError(
+    options: Omit<DesktopRpcErrorOptions, 'capabilities'> & {
+      readonly capabilities?: DesktopCapabilitySnapshot | undefined;
+    },
+  ): DesktopRpcError {
+    return new DesktopRpcError({
+      ...options,
+      capabilities: options.capabilities ?? this.#capabilitySnapshot(),
+    });
+  }
+
+  /** Adds the current capability snapshot to an error that arrived without one. */
+  #withCapabilities(error: DesktopRpcError): DesktopRpcError {
+    if (error.capabilities !== undefined) {
+      return error;
+    }
+    return this.#createError({
+      code: error.code,
+      message: error.baseMessage,
+      outcome: error.outcome,
+      requestId: error.requestId,
+      remoteCode: error.remoteCode,
+      method: error.method,
+      cause: error,
+    });
+  }
+
   #requireSupported(method: string): void {
     if (method === 'capabilities') {
       return;
     }
     if (this.#capabilityState !== 'ready' || this.#capabilities === null) {
-      throw new DesktopRpcError({
+      throw this.#createError({
         code: 'capabilities_unavailable',
         message: `capabilities must be discovered before calling ${method} (state: ${this.#capabilityState})`,
         method,
+        capabilities: this.#capabilitySnapshot(),
       });
     }
     if (!isSupportedMethod(this.#capabilities, method)) {
-      throw new DesktopRpcError({
+      throw this.#createError({
         code: 'unsupported_method',
         message: `${method} is not advertised by this session's capabilities`,
         method,
+        capabilities: this.#capabilitySnapshot(),
       });
     }
   }
@@ -526,6 +691,7 @@ export class DesktopRpcClient {
     piId: string,
     method: string,
     options: DesktopCallOptions,
+    params: DesktopParams,
   ): Promise<unknown> {
     const timeoutMs = requirePositiveInteger(
       options.timeoutMs ?? this.#requestTimeoutMs,
@@ -537,6 +703,7 @@ export class DesktopRpcClient {
         requestId,
         piId,
         method,
+        targetSessionId: method === 'switch_session' ? switchTarget(params) : null,
         resolve,
         reject,
         signal: options.signal,
@@ -552,7 +719,7 @@ export class DesktopRpcClient {
       entry.timer = setTimeout(() => {
         this.#settle(
           entry,
-          new DesktopRpcError({
+          this.#createError({
             code: 'request_timeout',
             message: `no desktop reply for ${method} (${requestId}) within ${String(timeoutMs)}ms; its outcome is unknown`,
             requestId,
@@ -567,7 +734,7 @@ export class DesktopRpcClient {
         const onAbort = (): void => {
           this.#settle(
             entry,
-            new DesktopRpcError({
+            this.#createError({
               code: 'cancelled',
               // The frame may already be in the child's stdin, so a cancellation
               // after the write can never claim the method did not run.
@@ -606,7 +773,20 @@ export class DesktopRpcClient {
     this.#rememberSettled(entry.requestId);
 
     if (error !== null) {
-      entry.reject(error);
+      const rejection = this.#withCapabilities(error);
+      if (entry.method === 'switch_session') {
+        if (rejection.outcome === 'unknown') {
+          // The child may already have switched, so the old sequence baseline and
+          // contract can no longer describe the session. Publish the uncertainty
+          // boundary before any later widget event in the same dispatch can enter
+          // the stream.
+          this.#emitSwitchBoundary(entry, 'unknown', null);
+          this.#resetAfterSwitch();
+        } else if (entry.writeStarted) {
+          this.#emitSwitchAttempt(entry, 'closed');
+        }
+      }
+      entry.reject(rejection);
       return;
     }
     entry.resolve(value);
@@ -632,7 +812,7 @@ export class DesktopRpcClient {
         return;
       case 'exit':
         this.#failAll(
-          new DesktopRpcError({
+          this.#createError({
             code: 'transport_failure',
             message: `the child exited before answering ${String(this.#pending.size)} desktop call(s)`,
             cause: event.exit,
@@ -641,7 +821,7 @@ export class DesktopRpcClient {
         return;
       case 'desync':
         this.#failAll(
-          new DesktopRpcError({
+          this.#createError({
             code: 'transport_failure',
             message: `the child stream desynchronised (${event.cause}); in-flight desktop calls are unknown`,
             cause: event.detail,
@@ -688,7 +868,7 @@ export class DesktopRpcClient {
       }
       this.#settle(
         entry,
-        new DesktopRpcError({
+        this.#createError({
           code: 'prompt_rejected',
           message: `the child rejected the desktop prompt for ${entry.method} (${entry.requestId})`,
           requestId: entry.requestId,
@@ -744,7 +924,13 @@ export class DesktopRpcClient {
 
     if (envelope.ok) {
       if (entry.method === 'switch_session') {
-        this.#sequence.reset();
+        const boundary = switchBoundaryForSuccess(envelope.data);
+        if (boundary !== null) {
+          this.#emitSwitchBoundary(entry, boundary.outcome, boundary.currentSessionId);
+          this.#resetAfterSwitch();
+        } else {
+          this.#emitSwitchAttempt(entry, 'closed');
+        }
       }
       this.#settle(entry, null, envelope.data);
       return;
@@ -754,6 +940,7 @@ export class DesktopRpcClient {
       requestId,
       entry.method,
       envelope.error ?? { code: 'remote_error', message: 'failed response without an error' },
+      this.#capabilitySnapshot(),
     );
     this.#settle(entry, error);
     if (error.code === 'unsupported_method') {
@@ -812,8 +999,9 @@ export class DesktopRpcClient {
     for (const entry of [...this.#pending.values()]) {
       this.#settle(
         entry,
-        new DesktopRpcError({
+        this.#createError({
           code: error.code,
+          outcome: error.outcome,
           message: error.message,
           requestId: entry.requestId,
           method: entry.method,
@@ -829,6 +1017,16 @@ export class DesktopRpcClient {
   }
 
   #emit(event: DesktopClientEvent, critical = false): void {
+    for (const handler of [...this.#syncHandlers]) {
+      try {
+        handler(event);
+      } catch (error) {
+        this.#log(
+          'error',
+          `a synchronous desktop subscriber threw: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
     this.#events.emit(event, { critical });
   }
 }

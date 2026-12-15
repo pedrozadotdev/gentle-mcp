@@ -1,7 +1,8 @@
 # gentle-mcp architecture
 
-> **Status: Wave 3 — transport, sessions, the Pi RPC command plane, the Desktop RPC client, the
-> headless dialog plane, and the per-session event stream implemented.**
+> **Status: Wave 4 — transport, sessions, the Pi RPC command plane, the Desktop RPC client, the
+> headless dialog plane, the per-session event stream, and the MCP tool surface (issues #8 and #9)
+> implemented.**
 > `src/transport/` is implemented as a library module by issue #2: the managed child-process
 > transport that owns spawning, JSONL framing, request correlation, event routing, and shutdown.
 > `src/sessions/` is implemented as a library module by issue #3: the registry that mints session
@@ -42,6 +43,9 @@
 > - `shipped (Wave 3, #7)` — present in this repository under `src/events/` as the per-session
 >   ordered event stream with wait primitives and Desktop RPC sequence recovery; the binary does not
 >   wire it up yet, and the MCP tools that read it are #8.
+> - `shipped (Wave 4, #8, #9)` — present in this repository under `src/mcp/` as the MCP server,
+>   per-session runtime registry, bounded error/result/output helpers, and capability-aware tool
+>   modules. The binary wires the registry, server, and stdio transport together.
 > - `planned (#N)` — not implemented; the named roadmap issue delivers it.
 >
 > Related documents: [`./protocols.md`](./protocols.md) owns wire-level detail (frames,
@@ -125,7 +129,7 @@ until the named issue lands.
 | `src/rpc/`       | Pi RPC command client (outer `id` correlation): validate `prompt`/`steer`/`abort`/`get_state`, build the documented frames, and project each answer into an acceptance result.                                                                                                                                                                                                                                                                                                           | Spawn or kill children; mint session ids; answer dialogs; turn acceptance into completion; assume a Desktop RPC method exists.                                                                                                    | `shipped (Wave 2, #4)`     |
 | `src/desktop/`   | Gentle Shell Desktop RPC client: typed envelope and local refusals, mandatory capability discovery and per-session gating, inner `requestId` correlation of asynchronous `setWidget` replies, bounded pending table with deadlines and cancellation, snapshot model, and the `session_snapshot` sequence with gap reporting and resync.                                                                                                                                                  | Write a `setWidget` record or any `extension_ui_request`; read the outer Pi response as the domain result; assume a method exists; infer support from the schema version.                                                         | `shipped (Wave 2, #5)`     |
 | `src/sessions/`  | Session registry and workspace lifecycle: mint ids, bind workspace root + child + lifecycle token, derive the per-session state from transport evidence, tear down.                                                                                                                                                                                                                                                                                                                      | Decide dialog answers; infer task completion; share one child between sessions.                                                                                                                                                   | `shipped (Wave 1, #3)`     |
-| `src/tools/`     | One thin MCP tool per operation: zod input schema, session resolution, delegation to sessions/rpc/events, typed result.                                                                                                                                                                                                                                                                                                                                                                  | Turn `unknown` into success; hide retries; fabricate consent or completion.                                                                                                                                                       | `planned (#8, #9)`         |
+| `src/mcp/`       | One thin capability-gated MCP tool per operation: zod input schema, session resolution, delegation to sessions/rpc/events/desktop, typed bounded result, and explicit capability metadata on errors.                                                                                                                                                                                                                                                                                     | Turn `unknown` into success; hide retries; fabricate consent or completion; assume an unadvertised Desktop RPC method.                                                                                                            | `shipped (Wave 4, #8, #9)` |
 | `src/events/`    | One composable plane with two halves. Stream (#7): local sequence numbers and timestamps assigned once, bounded ring with explicit loss accounting, protected dialog events, wait primitives (filters, timeout, cancellation), task/run observations derived only from evidence, and Desktop RPC sequence-gap recovery. Dialog plane (#6): UI-request parsing, the per-session pending-dialog table, the bounded dialog event queue, and the once-only controller that answers a dialog. | Block the child stdout reader on a slow MCP client; drop a dialog silently; buffer without a bound; derive a terminal task state from an absent event; invent a completion signal; answer a dialog the controller did not supply. | `shipped (Wave 3, #6, #7)` |
 
 Dependency direction (binding, not a suggestion):
@@ -406,25 +410,52 @@ Routing rules:
 session. It is a library module: `src/index.ts` does not wire it up yet, so #8 owns the tools that
 read it.
 
-One `SessionEventStream` represents one session incarnation. `publish` is the only write path:
+One `SessionEventStream` belongs to one managed MCP session (its managed child process and
+workspace), not to a single underlying Gentle Shell session. A dispatched child-session switch
+records `session_switch_attempt` with `state: "pending"`; it ends either at a terminal
+`session_switched` boundary or at `session_switch_attempt` with `state: "closed"` when the attempt
+produced no switch boundary. Upstream Gentle Shell explicitly documents that the replacement
+session may publish an event before the switch response, so the pending-attempt interval is part of
+the contract: observations received inside it cannot be attributed silently to the old session.
+
+A `session_switched` boundary carries `outcome: "confirmed"` only for an explicit `changed: true`,
+`outcome: "unknown"` for an ambiguous successful answer or an unknown-outcome failure (timeout,
+post-write cancellation, transport failure), and no boundary for an explicit no-op, cancellation,
+known pre-execution failure, or pre-execution prompt rejection. Unknown boundaries keep
+`currentSessionId: null`; retained pre-switch history therefore remains identifiable instead of
+being mistaken for evidence from the replacement underlying session. Known pre-execution switch
+refusals (`not_found`, `sessions_unavailable`, `invalid_request`, `session_switching`) are classified
+`not-sent` with their original `remoteCode` preserved; ambiguous remote errors stay `unknown`.
+
+The Desktop client observes switch attempts and boundaries synchronously, in widget processing order,
+and the bridge publishes them before any later Desktop event in the same dispatch. A Desktop event
+in the same widget record therefore receives a later stream sequence than the boundary; an event
+that arrives before the response is preceded by the pending attempt marker. With a `confirmed`
+boundary, earlier events belong to the previous underlying session and later events belong to the
+replacement. With an `unknown` boundary, earlier events are only those observed before the outcome
+became uncertain, and later events may belong to either session; the consumer must refresh
+status/capabilities rather than attribute them to the previous session. `publish` is the only write
+path:
 it assigns the next local `seq` and an ISO `at` timestamp exactly once, appends the event to the
 ring, records whatever the ring had to drop, and resolves the waits that now match. Sequence
 numbers are never reordered, collapsed, or renumbered, and a dropped range never consumes one:
 a cursor counts observations only.
 
-| Event kind             | Observation                                                                                                               |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `session_state`        | Transport state transition (`starting`…`failed`), with the previous state.                                                |
-| `child_record`         | A parsed child record that is not a response or blocking dialog request; fire-and-forget UI methods remain child records. |
-| `dialog_requested`     | Blocking `extension_ui_request` (`select`, `confirm`, `input`, `editor`), with `dialogId`/`method` and the record.        |
-| `dialog_retired`       | A dialog that is no longer pending (published by the answer path, #6).                                                    |
-| `command`              | A Pi RPC command outcome: `accepted`, `rejected`, `observed`, or `unknown`.                                               |
-| `task`                 | A derived task/run observation (§6.2).                                                                                    |
-| `process_exit`         | Child exit with code, signal, and timestamp.                                                                              |
-| `desync` / `truncated` | Protocol desync and oversized-line facts from the reader.                                                                 |
-| `desktop_event`        | An advertised Desktop RPC event, with `known` marking unadvertised names.                                                 |
-| `desktop_sequence_gap` | The tracker's verdict that an event `seq` was skipped.                                                                    |
-| `desktop_resync`       | What the automatic fresh-snapshot request achieved (§6.3).                                                                |
+| Event kind               | Observation                                                                                                                                                                                                    |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `session_state`          | Transport state transition (`starting`…`failed`), with the previous state.                                                                                                                                     |
+| `child_record`           | A parsed child record that is not a response or blocking dialog request; fire-and-forget UI methods remain child records.                                                                                      |
+| `dialog_requested`       | Blocking `extension_ui_request` (`select`, `confirm`, `input`, `editor`), with `dialogId`/`method` and the record.                                                                                             |
+| `dialog_retired`         | A dialog that is no longer pending (published by the answer path, #6).                                                                                                                                         |
+| `command`                | A Pi RPC command outcome: `accepted`, `rejected`, `observed`, or `unknown`.                                                                                                                                    |
+| `task`                   | A derived task/run observation (§6.2).                                                                                                                                                                         |
+| `process_exit`           | Child exit with code, signal, and timestamp.                                                                                                                                                                   |
+| `desync` / `truncated`   | Protocol desync and oversized-line facts from the reader.                                                                                                                                                      |
+| `desktop_event`          | An advertised Desktop RPC event, with `known` marking unadvertised names.                                                                                                                                      |
+| `desktop_sequence_gap`   | The tracker's verdict that an event `seq` was skipped.                                                                                                                                                         |
+| `desktop_resync`         | What the automatic fresh-snapshot request achieved (§6.3).                                                                                                                                                     |
+| `session_switch_attempt` | Dispatch (`pending`) or boundary-free closure (`closed`) of a child-session switch attempt, with managed MCP `sessionId` and target.                                                                           |
+| `session_switched`       | A child-session switch boundary: `confirmed` or `unknown`, the managed MCP `sessionId`, target, and reported current underlying session id. The boundary precedes later Desktop events from the same dispatch. |
 
 Child stderr is deliberately absent: diagnostics stay on the diagnostics plane (§5).
 

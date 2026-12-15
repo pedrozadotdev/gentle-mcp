@@ -88,6 +88,28 @@ export function isDesktopProtocolErrorCode(code: string): code is DesktopProtoco
   return (DESKTOP_PROTOCOL_ERROR_CODES as readonly string[]).includes(code);
 }
 
+/** Documented remote refusals that prove the method did not run. */
+const REMOTE_PRE_EXECUTION_CODES = new Set(['not_found', 'sessions_unavailable']);
+
+/** Where capability discovery stood when a failure was raised. */
+export type DesktopCapabilityState = 'unknown' | 'discovering' | 'ready' | 'failed';
+
+/**
+ * The session's capability state and advertised contract at failure time (issue
+ * #9, D4). An external agent reads it to adapt its next call instead of guessing
+ * which method the session actually supports.
+ */
+export interface DesktopCapabilitySnapshot {
+  readonly state: DesktopCapabilityState;
+  readonly methods: readonly string[];
+  readonly events: readonly string[];
+}
+
+/** An empty capability snapshot for a session with no discovered contract. */
+export function emptyCapabilitySnapshot(state: DesktopCapabilityState): DesktopCapabilitySnapshot {
+  return { state, methods: [], events: [] };
+}
+
 /** Construction input for {@link DesktopRpcError}. */
 export interface DesktopRpcErrorOptions {
   readonly code: DesktopRpcErrorCode;
@@ -104,6 +126,8 @@ export interface DesktopRpcErrorOptions {
   readonly remoteCode?: string | undefined;
   /** The method whose call failed, when the failure belongs to a call. */
   readonly method?: string | undefined;
+  /** The session's capability snapshot at the time of failure, when known. */
+  readonly capabilities?: DesktopCapabilitySnapshot | undefined;
   readonly cause?: unknown;
 }
 
@@ -111,7 +135,8 @@ export interface DesktopRpcErrorOptions {
  * Raised for every Desktop RPC failure.
  *
  * The message carries the code so a log line is identifiable on its own; the
- * fields carry the same facts structurally.
+ * fields carry the same facts structurally. `baseMessage` keeps the message
+ * before the code suffix so wrapping the error never has to parse `message`.
  */
 export class DesktopRpcError extends Error {
   readonly code: DesktopRpcErrorCode;
@@ -119,6 +144,9 @@ export class DesktopRpcError extends Error {
   readonly requestId: string | null | undefined;
   readonly remoteCode: string | undefined;
   readonly method: string | undefined;
+  readonly capabilities: DesktopCapabilitySnapshot | undefined;
+  /** The caller-supplied message without the trailing ` [code]` suffix. */
+  readonly baseMessage: string;
 
   constructor(options: DesktopRpcErrorOptions) {
     // `cause` is the ES2022 native slot, so a wrapper keeps the original error
@@ -130,6 +158,8 @@ export class DesktopRpcError extends Error {
     this.requestId = options.requestId;
     this.remoteCode = options.remoteCode;
     this.method = options.method;
+    this.capabilities = options.capabilities;
+    this.baseMessage = options.message;
   }
 }
 
@@ -146,14 +176,21 @@ export function desktopErrorFromRemote(
   requestId: string | null,
   method: string | undefined,
   error: { readonly code: string; readonly message: string },
+  capabilities?: DesktopCapabilitySnapshot,
 ): DesktopRpcError {
   const shared = {
     message: error.message === '' ? `remote ${error.code} without a message` : error.message,
     requestId,
     method,
+    ...(capabilities === undefined ? {} : { capabilities }),
   };
   if (isDesktopProtocolErrorCode(error.code)) {
     return new DesktopRpcError({ ...shared, code: error.code });
   }
-  return new DesktopRpcError({ ...shared, code: 'remote_error', remoteCode: error.code });
+  return new DesktopRpcError({
+    ...shared,
+    code: 'remote_error',
+    remoteCode: error.code,
+    ...(REMOTE_PRE_EXECUTION_CODES.has(error.code) ? { outcome: 'not-sent' } : {}),
+  });
 }

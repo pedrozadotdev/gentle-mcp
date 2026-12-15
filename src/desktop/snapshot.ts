@@ -51,8 +51,9 @@ export interface DesktopSnapshot {
   /** True when the payload was not an object, so no section could be read. */
   readonly unparsed: boolean;
   /**
-   * A sequence baseline, only when the payload carried an integer `seq`.
-   * The protocol does not document one, so its absence is normal, not a defect.
+   * A sequence baseline from `seq`, or `sequence` when no valid `seq` is
+   * present; only a safe integer is adopted. The protocol does not document
+   * one, so its absence is normal, not a defect.
    */
   readonly seq: number | null;
 }
@@ -119,21 +120,29 @@ export function parseSnapshot(
 ): DesktopSnapshot {
   const unparsed = !isPlainObject(data);
   const payload: Record<string, unknown> = unparsed ? {} : (data as Record<string, unknown>);
+  // Current Gentle Shell snapshots wrap sections in `state.session`; legacy
+  // flat payloads keep them at the top level. A non-object `state.session` is
+  // treated as absent so the legacy shape stays readable.
+  const state = payload['state'];
+  const session = isPlainObject(state) ? state['session'] : undefined;
+  const source: Record<string, unknown> = isPlainObject(session) ? session : payload;
   const candidates: readonly DesktopSnapshotSection[] =
     requested.length === 0 ? DESKTOP_SNAPSHOT_SECTIONS : requested;
 
   const sections: Partial<Record<DesktopSnapshotSection, unknown>> = {};
   const missing: DesktopSnapshotSection[] = [];
   for (const section of candidates) {
-    if (Object.hasOwn(payload, section)) {
-      sections[section] = payload[section];
+    if (Object.hasOwn(source, section)) {
+      sections[section] = source[section];
     } else if (requested.length > 0) {
       missing.push(section);
     }
   }
 
-  const rawSeq = payload['seq'];
-  const seq = typeof rawSeq === 'number' && Number.isSafeInteger(rawSeq) ? rawSeq : null;
+  const rawSeq = [payload['seq'], payload['sequence']].find(
+    (value): value is number => typeof value === 'number' && Number.isSafeInteger(value),
+  );
+  const seq = rawSeq ?? null;
 
   return {
     requested: [...requested],

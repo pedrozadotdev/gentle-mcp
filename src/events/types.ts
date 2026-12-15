@@ -1,10 +1,23 @@
 /**
  * Vocabulary of the per-session event stream (`docs/architecture.md` §6).
  *
- * One stream instance represents one session incarnation. Sequence numbers are
- * assigned here, once, at publish time, and are never reordered, collapsed, or
- * renumbered (S3): the transport keeps no local ordering field, and the session
- * plane is a lossy hand-off queue, not a history.
+ * One stream instance belongs to one managed MCP session (one managed child
+ * process and workspace), not to a single underlying Gentle Shell session. A
+ * dispatched child-session switch publishes a `session_switch_attempt` pending
+ * marker, then either a terminal `session_switched` boundary (`confirmed` or
+ * `unknown`) or a closed attempt marker when no switch boundary exists. This
+ * distinguishes observations received while the switch remains pending, because
+ * Gentle Shell documents that a replacement-session event may precede the
+ * switch response. The Desktop client observes these events synchronously in
+ * widget processing order, so a later Desktop event cannot enter the stream
+ * before the boundary, and an event before the response stays after the pending
+ * attempt marker. Around a confirmed boundary, earlier events belong to the
+ * previous underlying session and later events to the replacement; around an
+ * unknown boundary or pending attempt, later events cannot be assumed to belong
+ * to the previous session. Sequence numbers are assigned here, once, at publish
+ * time, and are never reordered, collapsed, or renumbered (S3): the transport
+ * keeps no local ordering field, and the session plane is a lossy hand-off
+ * queue, not a history.
  *
  * Every kind below is an observation. None of them is an inference: a state that
  * the child never reported stays absent, and `unknown` is a value, not a gap to
@@ -55,6 +68,9 @@ export interface SessionEventError {
   readonly message: string;
 }
 
+/** What a child-session switch boundary in the stream represents. */
+export type SessionSwitchOutcome = 'confirmed' | 'unknown';
+
 /** What an automatic Desktop RPC resynchronization actually achieved. */
 export type DesktopResyncOutcome =
   /** A fresh snapshot was requested and its `seq` became the new baseline. */
@@ -77,7 +93,9 @@ export type SessionEventKind =
   | 'truncated'
   | 'desktop_event'
   | 'desktop_sequence_gap'
-  | 'desktop_resync';
+  | 'desktop_resync'
+  | 'session_switch_attempt'
+  | 'session_switched';
 
 /** Where a task/run stands, using only states some evidence supports (S11). */
 export type TaskRunState =
@@ -184,6 +202,25 @@ export type SessionEventPayload =
        */
       readonly snapshotSeq: number | null;
       readonly error: SessionEventError | null;
+    }
+  | {
+      readonly kind: 'session_switch_attempt';
+      /** `pending` at dispatch; `closed` when it ended without a switch boundary. */
+      readonly state: 'pending' | 'closed';
+      /** The stable managed MCP session id. */
+      readonly sessionId: string;
+      readonly targetSessionId: string | null;
+    }
+  | {
+      readonly kind: 'session_switched';
+      /** Confirmed only when the child explicitly reported `changed: true`. */
+      readonly outcome: SessionSwitchOutcome;
+      /** The stable managed MCP session id, not the underlying Gentle Shell session id. */
+      readonly sessionId: string;
+      /** Null only when the client call carried no target session id. */
+      readonly targetSessionId: string | null;
+      /** Null whenever the switch outcome is unknown or the child did not report an id. */
+      readonly currentSessionId: string | null;
     };
 
 /**

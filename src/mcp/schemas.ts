@@ -33,6 +33,8 @@ export const SESSION_EVENT_KINDS = [
   'desktop_event',
   'desktop_sequence_gap',
   'desktop_resync',
+  'session_switch_attempt',
+  'session_switched',
 ] as const satisfies readonly SessionEventKind[];
 
 /** Fails to compile if a `SessionEventKind` is missing from {@link SESSION_EVENT_KINDS}. */
@@ -45,6 +47,9 @@ export const MAX_TOOL_WAIT_MS = 600_000;
 
 /** The most events one read or wait returns. */
 export const MAX_TOOL_EVENTS = 200;
+
+/** The largest page of saved child sessions one list call may request. */
+export const MAX_CHILD_SESSION_LIMIT = 50;
 
 /** The thread version a subagent read advanced to, for a cheap follow-up read. */
 export const sinceVersionSchema = z
@@ -82,6 +87,38 @@ export const agentIdSchema = z
 
 /** An opaque child-minted background job id, valid only inside its own session. */
 export const jobIdSchema = z.string().min(1).max(256).describe('The job id from gentle_list_jobs.');
+
+/** The saved-session scope shared by child-session listing and switching. */
+export const childSessionScopeSchema = z
+  .enum(['project', 'all'])
+  .optional()
+  .describe(
+    'The saved-session scope (project or all) used when listing or resolving a switch target. Omit to use the child default.',
+  );
+
+/** The page size `gentle_list_child_sessions` may ask for. */
+export const childSessionLimitSchema = z
+  .number()
+  .int()
+  .min(1)
+  .max(MAX_CHILD_SESSION_LIMIT)
+  .optional()
+  .describe(`The maximum number of saved sessions to return, at most ${MAX_CHILD_SESSION_LIMIT}.`);
+
+/** An opaque pagination cursor from a previous `gentle_list_child_sessions` answer. */
+export const childSessionCursorSchema = z
+  .string()
+  .min(1)
+  .max(512)
+  .optional()
+  .describe('The opaque nextCursor returned by a previous gentle_list_child_sessions page.');
+
+/** An opaque child-minted saved session id, valid only inside its own child. */
+export const childSessionIdSchema = z
+  .string()
+  .min(1)
+  .max(256)
+  .describe('A saved session id from gentle_list_child_sessions.');
 
 /** A sequence cursor: the last event sequence number the caller has seen. */
 export const afterSequenceSchema = z
@@ -217,6 +254,47 @@ export const changePathSchema = z
     'a change path contains no empty, current, or parent segment',
   )
   .describe('A `path` from gentle_get_changes, relative to its root and using / separators.');
+
+/** The config stores `gentle_get_config` may read. */
+const CONFIG_STORES = [
+  'profiles',
+  'models',
+  'profile_fallbacks',
+  'subagents',
+  'pins',
+  'managed_assets',
+  'persona',
+  'banner',
+  'notifications',
+  'mcp',
+  'pi_settings',
+  'claude_bridge',
+] as const;
+
+/** A documented config store for `gentle_get_config`. */
+export const configStoreSchema = z
+  .enum(CONFIG_STORES)
+  .describe('The configuration store to read; only read-only stores are exposed.');
+
+/** The usage-stat window `gentle_get_usage_stats` may ask for. */
+export const usageRangeSchema = z
+  .enum(['7d', '30d', 'all'])
+  .optional()
+  .describe('The usage window to read. Omit to use the child default.');
+
+/** The usage-stat scope `gentle_get_usage_stats` may ask for. */
+export const usageScopeSchema = z
+  .enum(['project', 'all'])
+  .optional()
+  .describe('The usage scope to read. Omit to use the child default.');
+
+/** An optional subscription provider id for `gentle_get_subscription_usage`. */
+export const providerSchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .optional()
+  .describe('A non-empty provider id to read. Omit to read every provider.');
 
 /**
  * The dialog incarnation the caller read.
