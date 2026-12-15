@@ -519,6 +519,11 @@ export class DesktopRpcClient {
     }
   }
 
+  #resetAfterSwitch(): void {
+    this.#sequence.reset();
+    this.#setCapabilityState('unknown', null);
+  }
+
   #setCapabilityState(
     state: DesktopCapabilityState,
     capabilities: DesktopCapabilities | null,
@@ -685,7 +690,13 @@ export class DesktopRpcClient {
     this.#rememberSettled(entry.requestId);
 
     if (error !== null) {
-      entry.reject(this.#withCapabilities(error));
+      const rejection = this.#withCapabilities(error);
+      if (entry.method === 'switch_session' && rejection.outcome === 'unknown') {
+        // The child may already have switched, so the old sequence baseline and
+        // contract can no longer describe the session.
+        this.#resetAfterSwitch();
+      }
+      entry.reject(rejection);
       return;
     }
     entry.resolve(value);
@@ -823,8 +834,7 @@ export class DesktopRpcClient {
 
     if (envelope.ok) {
       if (entry.method === 'switch_session' && !reportsNoSwitch(envelope.data)) {
-        this.#sequence.reset();
-        this.#setCapabilityState('unknown', null);
+        this.#resetAfterSwitch();
       }
       this.#settle(entry, null, envelope.data);
       return;

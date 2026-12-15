@@ -21,6 +21,7 @@ import {
 } from '../src/desktop/index.js';
 import type { SessionLookup } from '../src/mcp/runtime.js';
 import { SessionRuntimeRegistry } from '../src/mcp/runtime.js';
+import { MAX_FORWARDED_JSON_BYTES, MAX_FORWARDED_PREVIEW_BYTES } from '../src/mcp/output.js';
 import { createGentleMcpServer } from '../src/mcp/server.js';
 import { SessionError } from '../src/sessions/errors.js';
 import { ManagedSession } from '../src/sessions/session.js';
@@ -314,7 +315,13 @@ interface ChildSessionSwitchPayload {
     readonly targetSessionId: string;
     readonly currentSessionId: string | null;
     readonly changed: boolean | null;
-    readonly cancelled: boolean;
+    readonly cancelled: boolean | null;
+  };
+  readonly truncation?: {
+    readonly limitBytes: number;
+    readonly originalBytes: number;
+    readonly returnedBytes: number;
+    readonly continuation: string;
   };
 }
 
@@ -628,5 +635,78 @@ describe('child-session observation and switch tools', () => {
         entry.label,
       ).not.toMatch(/Switched child session/);
     }
+  });
+
+  it('keeps a non-boolean cancelled field honest and treats only true as cancelled', async () => {
+    const transport = new FakeDesktopTransport({
+      advertised: ['capabilities', 'switch_session'],
+      answers: new Map<string, DesktopAnswer>([
+        ['switch_session', { ok: true, data: { id: 'target-1', changed: true, cancelled: 'yes' } }],
+      ]),
+    });
+    const { client } = await openHarness([buildSession('session-1', transport)]);
+
+    const result = (await client.callTool({
+      name: 'gentle_switch_child_session',
+      arguments: { sessionId: 'session-1', targetSessionId: 'target-1' },
+    })) as CallToolResult;
+    const payload = payloadOf<ChildSessionSwitchPayload>(result);
+
+    expect(payload.child).toEqual({
+      targetSessionId: 'target-1',
+      currentSessionId: 'target-1',
+      changed: true,
+      cancelled: null,
+    });
+    expect(result.content[0]?.type).toBe('text');
+    expect(result.content[0]?.type === 'text' ? result.content[0].text : '').toMatch(
+      /Switched child session to target-1\./,
+    );
+  });
+
+  it('keeps child switch facts from the raw answer when the payload is truncated', async () => {
+    const childData = {
+      id: 'child-target-2',
+      changed: true,
+      cancelled: false,
+      blob: 'x'.repeat(MAX_FORWARDED_JSON_BYTES + 10_000),
+    };
+    const transport = new FakeDesktopTransport({
+      advertised: ['capabilities', 'switch_session'],
+      answers: new Map<string, DesktopAnswer>([['switch_session', { ok: true, data: childData }]]),
+    });
+    const { client } = await openHarness([buildSession('session-1', transport)]);
+
+    const result = (await client.callTool({
+      name: 'gentle_switch_child_session',
+      arguments: { sessionId: 'session-1', targetSessionId: 'saved-2' },
+    })) as CallToolResult;
+    const payload = payloadOf<ChildSessionSwitchPayload>(result);
+
+    expect(payload.child).toEqual({
+      targetSessionId: 'saved-2',
+      currentSessionId: 'child-target-2',
+      changed: true,
+      cancelled: false,
+    });
+    expect(payload.truncated).toBe(true);
+    expect(payload.truncation).toMatchObject({ limitBytes: MAX_FORWARDED_JSON_BYTES });
+    expect(payload.data).toMatchObject({
+      truncated: true,
+      limitBytes: MAX_FORWARDED_JSON_BYTES,
+    });
+    const bounded = payload.data as {
+      readonly preview?: unknown;
+      readonly originalBytes?: unknown;
+    };
+    expect(typeof bounded.preview).toBe('string');
+    expect(Buffer.byteLength(bounded.preview as string, 'utf8')).toBeLessThanOrEqual(
+      MAX_FORWARDED_PREVIEW_BYTES,
+    );
+    expect(bounded.originalBytes as number).toBeGreaterThan(MAX_FORWARDED_JSON_BYTES);
+    expect(result.content[0]?.type).toBe('text');
+    expect(result.content[0]?.type === 'text' ? result.content[0].text : '').toMatch(
+      /Switched child session to saved-2\./,
+    );
   });
 });

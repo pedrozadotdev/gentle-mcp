@@ -13,8 +13,24 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { DesktopParams } from '../../desktop/envelope.js';
 import type { ToolContext } from '../context.js';
 import { guarded } from '../context.js';
-import { normalizeDesktopOutput } from '../output.js';
+import { normalizeDesktopOutput, type NormalizedOutput } from '../output.js';
 import { toolResultWithSummary } from '../results.js';
+
+/**
+ * Optional per-tool extension of the shared forwarding result.
+ *
+ * It receives the raw child answer before normalization so a tool can report
+ * facts honestly even when an oversized payload was replaced by a preview, and
+ * may override the summary or add payload fields merged after the standard
+ * envelope fields.
+ */
+export type ForwardDesktopExtender = (
+  rawData: unknown,
+  normalized: NormalizedOutput,
+) => {
+  readonly summary?: string;
+  readonly extra?: Record<string, unknown>;
+};
 
 /**
  * Forwards one Desktop RPC method and reports the normalized child answer.
@@ -31,17 +47,20 @@ export async function forwardDesktop(
   method: string,
   params: DesktopParams,
   summary: string,
+  extend?: ForwardDesktopExtender,
 ): Promise<CallToolResult> {
   return guarded(context, async () => {
     const runtime = context.runtimes.runtime(sessionId);
     const data = await runtime.callDesktop(method, params, context.log);
     const normalized = normalizeDesktopOutput(method, data, params);
-    return toolResultWithSummary(summary, {
+    const extension = extend?.(data, normalized);
+    return toolResultWithSummary(extension?.summary ?? summary, {
       sessionId: runtime.id,
       method,
       data: normalized.data,
       truncated: normalized.truncated,
       ...(normalized.truncation === undefined ? {} : { truncation: normalized.truncation }),
+      ...extension?.extra,
     });
   });
 }

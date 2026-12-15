@@ -13,10 +13,8 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 
 import type { DesktopParams } from '../../desktop/envelope.js';
 import type { ToolContext } from '../context.js';
-import { guarded } from '../context.js';
-import { normalizeDesktopOutput } from '../output.js';
-import { toolResultWithSummary } from '../results.js';
 import {
+  MAX_CHILD_SESSION_LIMIT,
   childSessionCursorSchema,
   childSessionIdSchema,
   childSessionLimitSchema,
@@ -29,14 +27,44 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+interface ChildSwitchFacts {
+  readonly targetSessionId: string;
+  readonly currentSessionId: string | null;
+  readonly changed: boolean | null;
+  readonly cancelled: boolean | null;
+}
+
+/** Reads the child's switch facts from the raw answer before any truncation. */
+function childSwitchFacts(rawData: unknown, targetSessionId: string): ChildSwitchFacts {
+  const childData = isPlainObject(rawData) ? rawData : {};
+  return {
+    targetSessionId,
+    currentSessionId: typeof childData['id'] === 'string' ? childData['id'] : null,
+    changed: typeof childData['changed'] === 'boolean' ? childData['changed'] : null,
+    cancelled: typeof childData['cancelled'] === 'boolean' ? childData['cancelled'] : null,
+  };
+}
+
+function switchSummary(targetSessionId: string, child: ChildSwitchFacts): string {
+  if (child.cancelled === true) {
+    return `Child session switch to ${targetSessionId} was cancelled.`;
+  }
+  if (child.changed === true) {
+    return `Switched child session to ${targetSessionId}.`;
+  }
+  if (child.changed === false) {
+    return `Child session switch to ${targetSessionId} did not change the session.`;
+  }
+  return `Requested a child session switch to ${targetSessionId}; inspect child.currentSessionId to confirm.`;
+}
+
 /** Registers `gentle_list_child_sessions` and `gentle_switch_child_session`. */
 export function registerChildSessionTools(server: McpServer, context: ToolContext): void {
   server.registerTool(
     'gentle_list_child_sessions',
     {
       title: 'List saved child sessions',
-      description:
-        "List the saved Gentle Shell sessions inside the managed child; these are not the managed MCP sessions this server owns (use gentle_list_sessions for those). Optionally pass scope (project or all), limit (1-50), and an opaque cursor. The child's bounded answer is returned under `data`, forwarding `nextCursor` unchanged so it can be passed back as `cursor` for the next page. Desktop RPC method `list_sessions`.",
+      description: `List the saved Gentle Shell sessions inside the managed child; these are not the managed MCP sessions this server owns (use gentle_list_sessions for those). Optionally pass scope (project or all), limit (1-${MAX_CHILD_SESSION_LIMIT}), and an opaque cursor. The child's bounded answer is returned under \`data\`, forwarding \`nextCursor\` unchanged so it can be passed back as \`cursor\` for the next page. Desktop RPC method \`list_sessions\`.`,
       inputSchema: {
         sessionId: sessionIdSchema,
         scope: childSessionScopeSchema,
@@ -77,39 +105,25 @@ export function registerChildSessionTools(server: McpServer, context: ToolContex
         scope: childSessionScopeSchema,
       },
     },
-    async ({ sessionId, targetSessionId, scope }) =>
-      guarded(context, async () => {
-        const runtime = context.runtimes.runtime(sessionId);
-        const params: DesktopParams = {
-          id: targetSessionId,
-          ...(scope === undefined ? {} : { scope }),
-        };
-        const data = await runtime.callDesktop('switch_session', params, context.log);
-        const normalized = normalizeDesktopOutput('switch_session', data, params);
-        const childData = isPlainObject(normalized.data) ? normalized.data : {};
-        const currentSessionId = typeof childData['id'] === 'string' ? childData['id'] : null;
-        const changed = typeof childData['changed'] === 'boolean' ? childData['changed'] : null;
-        const cancelled = childData['cancelled'] === true;
-        const summary = cancelled
-          ? `Child session switch to ${targetSessionId} was cancelled.`
-          : changed === true
-            ? `Switched child session to ${targetSessionId}.`
-            : changed === false
-              ? `Child session switch to ${targetSessionId} did not change the session.`
-              : `Requested a child session switch to ${targetSessionId}; inspect child.currentSessionId to confirm.`;
-        return toolResultWithSummary(summary, {
-          sessionId: runtime.id,
-          method: 'switch_session',
-          data: normalized.data,
-          truncated: normalized.truncated,
-          ...(normalized.truncation === undefined ? {} : { truncation: normalized.truncation }),
-          child: {
-            targetSessionId,
-            currentSessionId,
-            changed,
-            cancelled,
-          },
-        });
-      }),
+    async ({ sessionId, targetSessionId, scope }) => {
+      const params: DesktopParams = {
+        id: targetSessionId,
+        ...(scope === undefined ? {} : { scope }),
+      };
+      return forwardDesktop(
+        context,
+        sessionId,
+        'switch_session',
+        params,
+        `Requested a child session switch to ${targetSessionId}; inspect child.currentSessionId to confirm.`,
+        (rawData) => {
+          const child = childSwitchFacts(rawData, targetSessionId);
+          return {
+            summary: switchSummary(targetSessionId, child),
+            extra: { child },
+          };
+        },
+      );
+    },
   );
 }

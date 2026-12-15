@@ -46,6 +46,9 @@ export const MAX_TOOL_WAIT_MS = 600_000;
 /** The most events one read or wait returns. */
 export const MAX_TOOL_EVENTS = 200;
 
+/** The largest page of saved child sessions one list call may request. */
+export const MAX_CHILD_SESSION_LIMIT = 50;
+
 /** The thread version a subagent read advanced to, for a cheap follow-up read. */
 export const sinceVersionSchema = z
   .number()
@@ -83,20 +86,22 @@ export const agentIdSchema = z
 /** An opaque child-minted background job id, valid only inside its own session. */
 export const jobIdSchema = z.string().min(1).max(256).describe('The job id from gentle_list_jobs.');
 
-/** The saved-session scope `gentle_list_child_sessions` may ask for. */
+/** The saved-session scope shared by child-session listing and switching. */
 export const childSessionScopeSchema = z
   .enum(['project', 'all'])
   .optional()
-  .describe('The saved-session scope to list. Omit to use the child default.');
+  .describe(
+    'The saved-session scope (project or all) used when listing or resolving a switch target. Omit to use the child default.',
+  );
 
 /** The page size `gentle_list_child_sessions` may ask for. */
 export const childSessionLimitSchema = z
   .number()
   .int()
   .min(1)
-  .max(50)
+  .max(MAX_CHILD_SESSION_LIMIT)
   .optional()
-  .describe('The maximum number of saved sessions to return, at most 50.');
+  .describe(`The maximum number of saved sessions to return, at most ${MAX_CHILD_SESSION_LIMIT}.`);
 
 /** An opaque pagination cursor from a previous `gentle_list_child_sessions` answer. */
 export const childSessionCursorSchema = z
