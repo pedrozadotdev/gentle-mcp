@@ -41,8 +41,8 @@ through its own user channel, and the MCP server stays a passive transport adapt
 ## Tasks
 
 - T1 `docs/autonomous-dialog-contract.md`, `docs/architecture.md`, `docs/security.md`, `README.md` — S1–S11, S13–S16 — inline — `dddad15`
-- T2 `src/mcp/dialog-contract.ts`, `src/mcp/tools/dialogs.ts`, `src/mcp/schemas.ts`, `test/mcp-dialogs.test.ts` — S5–S12, S14–S16 — inline — code slice `87a06e7` + fix commit
-- T3 verification: cheap gates + OCR per slice — S12–S16 — verify — pending
+- T2 `src/mcp/dialog-contract.ts`, `src/mcp/tools/dialogs.ts`, `src/mcp/schemas.ts`, `test/mcp-dialogs.test.ts` — S5–S12, S14–S16 — inline — `87a06e7` + fix `a42201e`
+- T3 verification: cheap gates + OCR per slice — S12–S16 — verify — gates green, OCR pass 1 (2 findings, fixed) + pass 2 (2 low findings, accepted)
 
 ## Log
 
@@ -70,3 +70,14 @@ through its own user channel, and the MCP server stays a passive transport adapt
   wording. Analysis noted the change is advisory guidance only (no wire/validation behavior
   change) and controller compliance remains outside the server boundary. Cheap gates rerun green
   after the fix.
+- L6 (evidence, OCR pass 2 on `a42201e` without analysis): 134s, 2 low findings, both accepted
+  under the stop rule without code changes. Low (style): `The external controller decides:`
+  followed by the policy constant repeats "external controller" awkwardly. Low (maintainability):
+  `src/mcp/schemas.ts` states the exact-label rule and then appends the shared constant's
+  "pass the exact advertised option label instead", a mild redundancy. No medium/high findings.
+  Total OCR time for Issue #10: 311s (5m11s) over 2 passes; docs-only commits `dddad15` and the
+  final feature-log update skipped OCR, and no cross-slice concern required a whole-branch pass.
+- L7 (evidence, final checks): `pnpm format:check`, `pnpm lint`, `pnpm typecheck`, `pnpm test`
+  (656 tests over 37 files), `pnpm build`, and `npx fallow audit` pass on the final tree. No
+  finding left unaddressed beyond the two accepted low pass-2 comments; no check failed or was
+  skipped.
