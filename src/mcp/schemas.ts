@@ -254,7 +254,7 @@ export const changePathSchema = z
   .describe('A `path` from gentle_get_changes, relative to its root and using / separators.');
 
 /** The config stores `gentle_get_config` may read. */
-export const CONFIG_STORES = [
+const CONFIG_STORES = [
   'profiles',
   'models',
   'profile_fallbacks',
