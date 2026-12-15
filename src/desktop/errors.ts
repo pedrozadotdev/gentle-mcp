@@ -88,6 +88,9 @@ export function isDesktopProtocolErrorCode(code: string): code is DesktopProtoco
   return (DESKTOP_PROTOCOL_ERROR_CODES as readonly string[]).includes(code);
 }
 
+/** Documented remote refusals that prove the method did not run. */
+const REMOTE_PRE_EXECUTION_CODES = new Set(['not_found', 'sessions_unavailable']);
+
 /** Where capability discovery stood when a failure was raised. */
 export type DesktopCapabilityState = 'unknown' | 'discovering' | 'ready' | 'failed';
 
@@ -184,5 +187,10 @@ export function desktopErrorFromRemote(
   if (isDesktopProtocolErrorCode(error.code)) {
     return new DesktopRpcError({ ...shared, code: error.code });
   }
-  return new DesktopRpcError({ ...shared, code: 'remote_error', remoteCode: error.code });
+  return new DesktopRpcError({
+    ...shared,
+    code: 'remote_error',
+    remoteCode: error.code,
+    ...(REMOTE_PRE_EXECUTION_CODES.has(error.code) ? { outcome: 'not-sent' } : {}),
+  });
 }

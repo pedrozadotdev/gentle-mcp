@@ -18,7 +18,6 @@ import {
   DESKTOP_RPC_PROMPT_PREFIX,
   DESKTOP_RPC_SCHEMA,
   DESKTOP_RPC_WIDGET,
-  type DesktopSwitchBoundary,
 } from '../src/desktop/index.js';
 import type { SessionLookup } from '../src/mcp/runtime.js';
 import { SessionRuntimeRegistry } from '../src/mcp/runtime.js';
@@ -48,6 +47,7 @@ interface ToolError {
   readonly message: string;
   readonly outcome?: 'not-sent' | 'unknown';
   readonly method?: string;
+  readonly remoteCode?: string;
   readonly capabilities?: {
     readonly state: string;
     readonly methods: readonly string[];
@@ -64,6 +64,13 @@ interface FakeDesktopOptions {
   readonly silent?: readonly string[];
   /** Methods whose outer prompt is rejected before the domain method runs. */
   readonly rejectPrompt?: readonly string[];
+  /** A Desktop event emitted in its own widget record before one method's reply. */
+  readonly eventBeforeReply?: {
+    readonly method: string;
+    readonly event: string;
+    readonly seq: number;
+    readonly data?: Record<string, unknown>;
+  };
   /** A Desktop event appended to the same widget record as one method's reply. */
   readonly eventAfterReply?: {
     readonly method: string;
@@ -87,6 +94,7 @@ class FakeDesktopTransport {
   readonly #answers: ReadonlyMap<string, DesktopAnswer>;
   readonly #silent: Set<string>;
   readonly #rejectPrompt: Set<string>;
+  readonly #eventBeforeReply: FakeDesktopOptions['eventBeforeReply'];
   readonly #eventAfterReply: FakeDesktopOptions['eventAfterReply'];
   #processState: 'ready' | 'failed' = 'ready';
   #exitInfo: {
@@ -100,6 +108,7 @@ class FakeDesktopTransport {
     this.#answers = options.answers ?? new Map();
     this.#silent = new Set(options.silent ?? []);
     this.#rejectPrompt = new Set(options.rejectPrompt ?? []);
+    this.#eventBeforeReply = options.eventBeforeReply;
     this.#eventAfterReply = options.eventAfterReply;
   }
 
@@ -168,25 +177,44 @@ class FakeDesktopTransport {
     if (this.#silent.has(request.method)) {
       return;
     }
+    if (this.#eventBeforeReply?.method === request.method) {
+      this.emit({
+        type: 'extension_ui_request',
+        id: `ui-before-${request.requestId}`,
+        method: 'setWidget',
+        widgetKey: DESKTOP_RPC_WIDGET,
+        widgetLines: [this.#eventLine(this.#eventBeforeReply)],
+      });
+    }
     const answer = this.#answerFor(request);
     if (this.#eventAfterReply?.method === request.method) {
-      const eventLine = JSON.stringify({
-        schema: DESKTOP_RPC_SCHEMA,
-        kind: 'event',
-        seq: this.#eventAfterReply.seq,
-        event: this.#eventAfterReply.event,
-        data: this.#eventAfterReply.data ?? {},
-      });
       this.emit({
         type: 'extension_ui_request',
         id: `ui-${request.requestId}`,
         method: 'setWidget',
         widgetKey: DESKTOP_RPC_WIDGET,
-        widgetLines: [this.#responseLine(request.requestId, answer), eventLine],
+        widgetLines: [
+          this.#responseLine(request.requestId, answer),
+          this.#eventLine(this.#eventAfterReply),
+        ],
       });
       return;
     }
     this.#reply(request.requestId, answer);
+  }
+
+  #eventLine(event: {
+    readonly event: string;
+    readonly seq: number;
+    readonly data?: Record<string, unknown>;
+  }): string {
+    return JSON.stringify({
+      schema: DESKTOP_RPC_SCHEMA,
+      kind: 'event',
+      seq: event.seq,
+      event: event.event,
+      data: event.data ?? {},
+    });
   }
 
   /** The Desktop RPC methods the server wrote, in the order it wrote them. */
@@ -566,6 +594,7 @@ describe('child-session observation and switch tools', () => {
     const page = payloadOf<{
       events: {
         kind: string;
+        state?: string;
         outcome?: string;
         sessionId?: string;
         targetSessionId?: string;
@@ -581,13 +610,23 @@ describe('child-session observation and switch tools', () => {
     const beforeIndex = page.events.findIndex(
       (event) => event.kind === 'child_record' && event.record?.marker === 'before-switch',
     );
+    const attemptIndex = page.events.findIndex(
+      (event) => event.kind === 'session_switch_attempt' && event.state === 'pending',
+    );
     const markerIndex = page.events.findIndex((event) => event.kind === 'session_switched');
     const afterIndex = page.events.findIndex(
       (event) => event.kind === 'child_record' && event.record?.marker === 'after-switch',
     );
     expect(beforeIndex).toBeGreaterThanOrEqual(0);
-    expect(markerIndex).toBeGreaterThan(beforeIndex);
+    expect(attemptIndex).toBeGreaterThan(beforeIndex);
+    expect(markerIndex).toBeGreaterThan(attemptIndex);
     expect(afterIndex).toBeGreaterThan(markerIndex);
+    expect(page.events[attemptIndex]).toMatchObject({
+      kind: 'session_switch_attempt',
+      state: 'pending',
+      sessionId: 'session-1',
+      targetSessionId: 'saved-2',
+    });
     expect(page.events[markerIndex]).toMatchObject({
       kind: 'session_switched',
       outcome: 'confirmed',
@@ -611,11 +650,18 @@ describe('child-session observation and switch tools', () => {
       },
     });
     const { client, registry } = await openHarness([buildSession('session-1', transport)]);
-    const observed: DesktopSwitchBoundary[] = [];
+    const observed: string[] = [];
     const unsubscribe = registry
       .runtime('session-1')
       .desktop()
-      .subscribeSwitchBoundary((event) => observed.push(event));
+      .subscribeSync((event) => {
+        if (event.kind === 'switch_attempt') {
+          observed.push(`attempt:${event.state}`);
+        }
+        if (event.kind === 'switch_boundary') {
+          observed.push(`boundary:${event.outcome}`);
+        }
+      });
 
     payloadOf<ChildSessionSwitchPayload>(
       (await client.callTool({
@@ -626,14 +672,7 @@ describe('child-session observation and switch tools', () => {
     await new Promise<void>((resolve) => setImmediate(resolve));
     unsubscribe();
 
-    expect(observed).toEqual([
-      {
-        kind: 'switch_boundary',
-        outcome: 'confirmed',
-        targetSessionId: 'saved-2',
-        currentSessionId: 'child-target-2',
-      },
-    ]);
+    expect(observed).toEqual(['attempt:pending', 'boundary:confirmed']);
 
     const page = payloadOf<{ events: Record<string, unknown>[] }>(
       (await client.callTool({
@@ -641,9 +680,13 @@ describe('child-session observation and switch tools', () => {
         arguments: { sessionId: 'session-1' },
       })) as CallToolResult,
     );
+    const attemptIndex = page.events.findIndex(
+      (event) => event['kind'] === 'session_switch_attempt' && event['state'] === 'pending',
+    );
     const markerIndex = page.events.findIndex((event) => event['kind'] === 'session_switched');
     const eventIndex = page.events.findIndex((event) => event['kind'] === 'desktop_event');
-    expect(markerIndex).toBeGreaterThanOrEqual(0);
+    expect(attemptIndex).toBeGreaterThanOrEqual(0);
+    expect(markerIndex).toBeGreaterThan(attemptIndex);
     expect(eventIndex).toBeGreaterThan(markerIndex);
     expect(page.events[markerIndex]).toMatchObject({
       kind: 'session_switched',
@@ -657,6 +700,50 @@ describe('child-session observation and switch tools', () => {
       event: 'session_snapshot',
       data: { marker: 'replacement-session' },
     });
+  });
+
+  it('attaches an early Desktop event to the pending switch attempt before the response', async () => {
+    const transport = new FakeDesktopTransport({
+      advertised: ['capabilities', 'switch_session'],
+      answers: new Map<string, DesktopAnswer>([
+        ['switch_session', { ok: true, data: { id: 'child-target-2', changed: true } }],
+      ]),
+      eventBeforeReply: {
+        method: 'switch_session',
+        event: 'session_snapshot',
+        seq: 1,
+        data: { marker: 'early-event' },
+      },
+    });
+    const { client } = await openHarness([buildSession('session-1', transport)]);
+
+    payloadOf<ChildSessionSwitchPayload>(
+      (await client.callTool({
+        name: 'gentle_switch_child_session',
+        arguments: { sessionId: 'session-1', targetSessionId: 'saved-2' },
+      })) as CallToolResult,
+    );
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    const page = payloadOf<{ events: Record<string, unknown>[] }>(
+      (await client.callTool({
+        name: 'gentle_get_events',
+        arguments: { sessionId: 'session-1' },
+      })) as CallToolResult,
+    );
+    const attemptIndex = page.events.findIndex(
+      (event) => event['kind'] === 'session_switch_attempt' && event['state'] === 'pending',
+    );
+    const eventIndex = page.events.findIndex(
+      (event) =>
+        event['kind'] === 'desktop_event' &&
+        (event['data'] as { marker?: string } | undefined)?.marker === 'early-event',
+    );
+    const markerIndex = page.events.findIndex((event) => event['kind'] === 'session_switched');
+    expect(attemptIndex).toBeGreaterThanOrEqual(0);
+    expect(eventIndex).toBeGreaterThan(attemptIndex);
+    expect(markerIndex).toBeGreaterThan(eventIndex);
+    expect(page.events[markerIndex]).toMatchObject({ outcome: 'confirmed' });
   });
 
   it('does not mark a switch boundary for explicit no-op or cancellation answers', async () => {
@@ -680,16 +767,22 @@ describe('child-session observation and switch tools', () => {
           arguments: { sessionId: 'session-1', targetSessionId: 'target-1' },
         })) as CallToolResult,
       );
-      const page = payloadOf<{ events: { kind: string }[] }>(
+      const page = payloadOf<{ events: Record<string, unknown>[] }>(
         (await client.callTool({
           name: 'gentle_get_events',
           arguments: { sessionId: 'session-1' },
         })) as CallToolResult,
       );
       expect(
-        page.events.some((event) => event.kind === 'session_switched'),
+        page.events.some((event) => event['kind'] === 'session_switched'),
         entry.label,
       ).toBe(false);
+      expect(
+        page.events
+          .filter((event) => event['kind'] === 'session_switch_attempt')
+          .map((event) => event['state']),
+        entry.label,
+      ).toEqual(['pending', 'closed']);
     }
   });
 
@@ -851,13 +944,89 @@ describe('child-session observation and switch tools', () => {
       methods: ['capabilities', 'switch_session'],
       events: [],
     });
-    const page = payloadOf<{ events: { kind: string }[] }>(
+    const page = payloadOf<{ events: Record<string, unknown>[] }>(
       (await client.callTool({
         name: 'gentle_get_events',
         arguments: { sessionId: 'session-1' },
       })) as CallToolResult,
     );
-    expect(page.events.some((event) => event.kind === 'session_switched')).toBe(false);
+    expect(page.events.some((event) => event['kind'] === 'session_switched')).toBe(false);
+    expect(
+      page.events
+        .filter((event) => event['kind'] === 'session_switch_attempt')
+        .map((event) => event['state']),
+    ).toEqual(['pending', 'closed']);
+  });
+
+  it('closes the attempt without a boundary for known pre-execution failures', async () => {
+    const cases = [
+      { code: 'not_found', expectedCode: 'remote_error', remoteCode: 'not_found' },
+      {
+        code: 'sessions_unavailable',
+        expectedCode: 'remote_error',
+        remoteCode: 'sessions_unavailable',
+      },
+      { code: 'invalid_request', expectedCode: 'invalid_request', remoteCode: undefined },
+      { code: 'session_switching', expectedCode: 'session_switching', remoteCode: undefined },
+    ] as const;
+
+    for (const entry of cases) {
+      const transport = new FakeDesktopTransport({
+        advertised: ['capabilities', 'switch_session', 'list_sessions'],
+        answers: new Map<string, DesktopAnswer>([
+          [
+            'switch_session',
+            { ok: false, error: { code: entry.code, message: `refused: ${entry.code}` } },
+          ],
+          ['list_sessions', { ok: true, data: { sessions: [] } }],
+        ]),
+      });
+      const { client } = await openHarness([buildSession('session-1', transport)]);
+
+      const result = (await client.callTool({
+        name: 'gentle_switch_child_session',
+        arguments: { sessionId: 'session-1', targetSessionId: 'saved-2' },
+      })) as CallToolResult;
+      const error = errorOf(result);
+      expect(error.code, entry.code).toBe(entry.expectedCode);
+      expect(error.remoteCode, entry.code).toBe(entry.remoteCode);
+      expect(error.outcome, entry.code).toBe('not-sent');
+      expect(error.capabilities, entry.code).toEqual({
+        state: 'ready',
+        methods: ['capabilities', 'switch_session', 'list_sessions'],
+        events: [],
+      });
+
+      const page = payloadOf<{ events: Record<string, unknown>[] }>(
+        (await client.callTool({
+          name: 'gentle_get_events',
+          arguments: { sessionId: 'session-1' },
+        })) as CallToolResult,
+      );
+      expect(
+        page.events.some((event) => event['kind'] === 'session_switched'),
+        entry.code,
+      ).toBe(false);
+      expect(
+        page.events
+          .filter((event) => event['kind'] === 'session_switch_attempt')
+          .map((event) => event['state']),
+        entry.code,
+      ).toEqual(['pending', 'closed']);
+
+      payloadOf<ChildSessionListPayload>(
+        (await client.callTool({
+          name: 'gentle_list_child_sessions',
+          arguments: { sessionId: 'session-1' },
+        })) as CallToolResult,
+      );
+      // A pre-execution refusal did not reset capabilities, so no second probe ran.
+      expect(transport.desktopMethods(), entry.code).toEqual([
+        'capabilities',
+        'switch_session',
+        'list_sessions',
+      ]);
+    }
   });
 
   it('isolates a session switch to the addressed managed session and omits absent scope', async () => {

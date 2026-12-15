@@ -32,7 +32,11 @@
  * published as `failed` with its own code (S15, `docs/protocols.md` §5.5).
  */
 import { DesktopRpcError } from '../desktop/errors.js';
-import type { DesktopClientEvent, DesktopSwitchBoundary } from '../desktop/index.js';
+import type {
+  DesktopClientEvent,
+  DesktopSwitchAttempt,
+  DesktopSwitchBoundary,
+} from '../desktop/index.js';
 
 import { EventsError } from './errors.js';
 import type { SessionEventStream } from './stream.js';
@@ -78,8 +82,8 @@ const NOOP_DETACH = (): void => {
 export interface DesktopSyncSource {
   readonly sequence: { readonly desynced: boolean; readonly lastSeq: number | null };
   subscribe(handler: (event: DesktopClientEvent) => void): () => void;
-  /** Synchronous switch-boundary hook when the source provides one. */
-  subscribeSwitchBoundary?(handler: (event: DesktopSwitchBoundary) => void): () => void;
+  /** Synchronous ordered observation hook when the source provides one. */
+  subscribeSync?(handler: (event: DesktopClientEvent) => void): () => void;
   resync(options?: unknown): Promise<{ readonly seq: number | null }>;
 }
 
@@ -167,8 +171,6 @@ export class DesktopSequenceSync {
 
   #detach: (() => void) | null = null;
   #unsubscribe: (() => void) | null = null;
-  #unsubscribeBoundary: (() => void) | null = null;
-  #syncBoundary = false;
   /** True while one `resync()` is outstanding; this flag is the single-flight latch. */
   #running = false;
   /** True when at least one gap arrived while an attempt was in flight. */
@@ -224,13 +226,11 @@ export class DesktopSequenceSync {
     if (this.#stopped) {
       return NOOP_DETACH;
     }
-    if (this.#source.subscribeSwitchBoundary !== undefined) {
-      this.#syncBoundary = true;
-      this.#unsubscribeBoundary = this.#source.subscribeSwitchBoundary((event) => {
-        this.#publishSwitchBoundary(event);
-      });
-    }
-    this.#unsubscribe = this.#source.subscribe((event) => {
+    const subscribe =
+      this.#source.subscribeSync !== undefined
+        ? this.#source.subscribeSync.bind(this.#source)
+        : this.#source.subscribe.bind(this.#source);
+    this.#unsubscribe = subscribe((event) => {
       this.#onClientEvent(event);
     });
     const detach = (): void => {
@@ -263,9 +263,6 @@ export class DesktopSequenceSync {
     const unsubscribe = this.#unsubscribe;
     this.#unsubscribe = null;
     unsubscribe?.();
-    const unsubscribeBoundary = this.#unsubscribeBoundary;
-    this.#unsubscribeBoundary = null;
-    unsubscribeBoundary?.();
   }
 
   /**
@@ -280,6 +277,15 @@ export class DesktopSequenceSync {
    * `seq` in particular is not a gap: the protocol defines the stream as
    * monotonic, so a repeat is a defect the client reports, not missing data.
    */
+  #publishSwitchAttempt(event: DesktopSwitchAttempt): void {
+    this.#publish({
+      kind: 'session_switch_attempt',
+      state: event.state,
+      sessionId: this.#stream.sessionId,
+      targetSessionId: event.targetSessionId,
+    });
+  }
+
   #publishSwitchBoundary(event: DesktopSwitchBoundary): void {
     this.#publish({
       kind: 'session_switched',
@@ -292,10 +298,11 @@ export class DesktopSequenceSync {
 
   #onClientEvent(event: DesktopClientEvent): void {
     switch (event.kind) {
+      case 'switch_attempt':
+        this.#publishSwitchAttempt(event);
+        return;
       case 'switch_boundary':
-        if (!this.#syncBoundary) {
-          this.#publishSwitchBoundary(event);
-        }
+        this.#publishSwitchBoundary(event);
         return;
       case 'event':
         this.#publish({

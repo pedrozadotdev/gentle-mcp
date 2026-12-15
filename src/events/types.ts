@@ -3,18 +3,21 @@
  *
  * One stream instance belongs to one managed MCP session (one managed child
  * process and workspace), not to a single underlying Gentle Shell session. A
- * successful child-session switch keeps the managed MCP session id and publishes
- * a `session_switched` boundary that distinguishes a confirmed switch from an
- * unknown outcome, so consumers never have to infer the underlying session from
- * mixed history. The Desktop client publishes that boundary synchronously when
- * it observes the switch outcome, before subsequent Desktop events in the same
- * dispatch are processed. Around a confirmed boundary, earlier events belong to
- * the previous underlying session and later events to the replacement; around
- * an unknown boundary, later events cannot be assumed to belong to the previous
- * session. Sequence numbers are assigned here, once, at publish time, and are
- * never reordered, collapsed, or renumbered (S3): the transport keeps no local
- * ordering field, and the session plane is a lossy hand-off queue, not a
- * history.
+ * dispatched child-session switch publishes a `session_switch_attempt` pending
+ * marker, then either a terminal `session_switched` boundary (`confirmed` or
+ * `unknown`) or a closed attempt marker when no switch boundary exists. This
+ * distinguishes observations received while the switch remains pending, because
+ * Gentle Shell documents that a replacement-session event may precede the
+ * switch response. The Desktop client observes these events synchronously in
+ * widget processing order, so a later Desktop event cannot enter the stream
+ * before the boundary, and an event before the response stays after the pending
+ * attempt marker. Around a confirmed boundary, earlier events belong to the
+ * previous underlying session and later events to the replacement; around an
+ * unknown boundary or pending attempt, later events cannot be assumed to belong
+ * to the previous session. Sequence numbers are assigned here, once, at publish
+ * time, and are never reordered, collapsed, or renumbered (S3): the transport
+ * keeps no local ordering field, and the session plane is a lossy hand-off
+ * queue, not a history.
  *
  * Every kind below is an observation. None of them is an inference: a state that
  * the child never reported stays absent, and `unknown` is a value, not a gap to
@@ -91,6 +94,7 @@ export type SessionEventKind =
   | 'desktop_event'
   | 'desktop_sequence_gap'
   | 'desktop_resync'
+  | 'session_switch_attempt'
   | 'session_switched';
 
 /** Where a task/run stands, using only states some evidence supports (S11). */
@@ -198,6 +202,14 @@ export type SessionEventPayload =
        */
       readonly snapshotSeq: number | null;
       readonly error: SessionEventError | null;
+    }
+  | {
+      readonly kind: 'session_switch_attempt';
+      /** `pending` at dispatch; `closed` when it ended without a switch boundary. */
+      readonly state: 'pending' | 'closed';
+      /** The stable managed MCP session id. */
+      readonly sessionId: string;
+      readonly targetSessionId: string | null;
     }
   | {
       readonly kind: 'session_switched';

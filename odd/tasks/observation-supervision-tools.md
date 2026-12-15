@@ -240,3 +240,27 @@ Verbatim issue #9 requirements:
   to interpret events around confirmed versus unknown boundaries. Verification: `pnpm format:check`,
   `pnpm lint`, `pnpm typecheck`, `pnpm test` (649/649 in 37 files), `pnpm build`, and
   `npx fallow audit` (exit 0, no introduced issues in 9 changed files) all green.
+- L18 (final correctness fixes, PR #23 review): inspected upstream Gentle Shell
+  `gentle-pi@5.3.0` (`lib/desktop-sessions-service.ts`, `lib/desktop-rpc-sessions.ts`, and
+  `docs/desktop-rpc.md`). Findings:
+  - `not_found` and `sessions_unavailable` are documented pre-execution switch refusals (`Nothing was
+    switched`); `invalid_request` and `session_switching` are already pre-execution protocol refusals.
+    `desktopErrorFromRemote` now classifies `not_found` and `sessions_unavailable` as `not-sent`
+    while preserving `remote_error` + original `remoteCode` + capabilities; `internal_error` and
+    unknown remote codes stay `unknown`, so potentially partial switches are never `not-sent`.
+  - Upstream explicitly documents that a replacement-session event may precede the switch response
+    (`docs/desktop-rpc.md` switch_session: "an event of the new session may precede it"). The
+    assumption that no replacement events can arrive before the response was rejected.
+  - Added `session_switch_attempt` (`pending`/`closed`) as the minimal attempt marker and the Desktop
+    client now publishes all stream observations synchronously in processing order through
+    `subscribeSync` into the desktop bridge. An event before the response follows the pending
+    attempt marker; a later event in the same widget record follows the terminal boundary; failed,
+    cancelled, no-op, pre-execution, and prompt-rejected attempts close without leaving a pending
+    marker. Known refusals produce no `session_switched` boundary or Desktop reset.
+  - Added regression tests for pre-response event ordering, same-widget-record ordering, confirmed
+    and unknown outcomes, explicit no-op/cancellation, known pre-execution failures (`not_found`,
+    `sessions_unavailable`, `invalid_request`, `session_switching`), prompt rejection, timeout, and
+    transport failure. Updated README, architecture, and event-type documentation.
+  - Verification: `pnpm format:check`, `pnpm lint`, `pnpm typecheck`, `pnpm test` (651/651 in 37
+    files), `pnpm build`, and `npx fallow audit` (exit 0, no introduced issues in 9 changed files)
+    all green.

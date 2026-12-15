@@ -109,12 +109,23 @@ later widget line is processed; a Desktop event carried in the same widget recor
 after the boundary. A switch (including an unknown-outcome failure) resets Desktop sequence tracking
 and capability discovery so the next call re-probes the session.
 
+The stream also records the switch interval explicitly. Dispatching a switch writes a
+`session_switch_attempt` event with `state: "pending"`; it is closed by either a terminal
+`session_switched` event (`confirmed`/`unknown`) or a `session_switch_attempt` event with
+`state: "closed"` when the attempt ended without a switch boundary (explicit no-op, cancellation,
+known pre-execution failures, or a prompt rejection proven not executed). Upstream Gentle Shell
+documents that the replacement session may publish an event before the switch response, so an
+observation between `pending` and its close is never assumed to belong to the previous session.
+Known pre-execution switch refusals (`not_found`, `sessions_unavailable`, `invalid_request`,
+`session_switching`) are reported as `not-sent` with the original `remoteCode` preserved, and
+produce no `session_switched` boundary or Desktop reset.
+
 Event ordering contract: events before a `confirmed` boundary belong to the previous underlying
-session, and events after it belong to the replacement session. Around an `unknown` boundary, do not
-assume either side: events before the boundary are observations made before the outcome became
-uncertain, and events after it may belong to either underlying session because the switch may or may
-not have happened. Refresh with `gentle_get_status` and capability discovery before attributing
-new-session state.
+session, and events after it belong to the replacement session. Around an `unknown` boundary or
+between `session_switch_attempt` `pending` and its close, do not assume either side: events before
+the boundary are observations made before the outcome became uncertain, and events after it may
+belong to either underlying session because the switch may or may not have happened. Refresh with
+`gentle_get_status` and capability discovery before attributing new-session state.
 `gentle_get_config` returns child-owned configuration text: the child projects safe fields, but
 treat the answer as sensitive user data rather than forwarding it blindly.
 

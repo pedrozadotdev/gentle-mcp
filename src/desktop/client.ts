@@ -112,6 +112,13 @@ export interface DesktopSwitchBoundary {
   readonly currentSessionId: string | null;
 }
 
+/** The dispatch or non-boundary closure of a child-session switch attempt. */
+export interface DesktopSwitchAttempt {
+  readonly kind: 'switch_attempt';
+  readonly state: 'pending' | 'closed';
+  readonly targetSessionId: string | null;
+}
+
 /**
  * Everything the client tells a subscriber.
  *
@@ -126,6 +133,7 @@ export type DesktopClientEvent =
   | { readonly kind: 'duplicate_event'; readonly seq: number }
   | { readonly kind: 'malformed_payload'; readonly reason: string }
   | { readonly kind: 'unknown_response'; readonly requestId: string | null }
+  | DesktopSwitchAttempt
   | DesktopSwitchBoundary
   | {
       readonly kind: 'capabilities_changed';
@@ -221,7 +229,7 @@ export class DesktopRpcClient {
   readonly #maxPendingRequests: number;
   readonly #requestIdPrefix: string;
   readonly #log: DesktopLog;
-  readonly #switchBoundaryHandlers = new Set<(event: DesktopSwitchBoundary) => void>();
+  readonly #syncHandlers = new Set<(event: DesktopClientEvent) => void>();
   readonly #events = new Subscribers<DesktopClientEvent>({
     onError: (error: unknown) => {
       this.#log('error', `desktop subscriber threw: ${String(error)}`);
@@ -300,13 +308,13 @@ export class DesktopRpcClient {
   }
 
   /**
-   * Subscribes to switch boundaries synchronously, before later widget events
-   * in the same dispatch can be processed. Returns the unsubscribe function.
+   * Subscribes to client observations synchronously, in processing order, before
+   * a later widget line can be processed. Returns the unsubscribe function.
    */
-  subscribeSwitchBoundary(handler: (event: DesktopSwitchBoundary) => void): () => void {
-    this.#switchBoundaryHandlers.add(handler);
+  subscribeSync(handler: (event: DesktopClientEvent) => void): () => void {
+    this.#syncHandlers.add(handler);
     return () => {
-      this.#switchBoundaryHandlers.delete(handler);
+      this.#syncHandlers.delete(handler);
     };
   }
 
@@ -408,6 +416,9 @@ export class DesktopRpcClient {
         return;
       }
       pending.writeStarted = true;
+      if (pending.method === 'switch_session') {
+        this.#emitSwitchAttempt(pending, 'pending');
+      }
       try {
         await this.#transport.send({ id: piId, type: 'prompt', message: encoded.prompt });
       } catch (error) {
@@ -566,6 +577,15 @@ export class DesktopRpcClient {
     }
   }
 
+  #emitSwitchAttempt(entry: PendingEntry, state: 'pending' | 'closed'): void {
+    const event: DesktopSwitchAttempt = {
+      kind: 'switch_attempt',
+      state,
+      targetSessionId: entry.targetSessionId,
+    };
+    this.#emit(event, true);
+  }
+
   #emitSwitchBoundary(
     entry: PendingEntry,
     outcome: 'confirmed' | 'unknown',
@@ -577,16 +597,6 @@ export class DesktopRpcClient {
       targetSessionId: entry.targetSessionId,
       currentSessionId: outcome === 'confirmed' ? currentSessionId : null,
     };
-    for (const handler of [...this.#switchBoundaryHandlers]) {
-      try {
-        handler(event);
-      } catch (error) {
-        this.#log(
-          'error',
-          `a switch-boundary subscriber threw: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-    }
     this.#emit(event, true);
   }
 
@@ -764,13 +774,17 @@ export class DesktopRpcClient {
 
     if (error !== null) {
       const rejection = this.#withCapabilities(error);
-      if (entry.method === 'switch_session' && rejection.outcome === 'unknown') {
-        // The child may already have switched, so the old sequence baseline and
-        // contract can no longer describe the session. Publish the uncertainty
-        // boundary before any later widget event in the same dispatch can enter
-        // the stream.
-        this.#emitSwitchBoundary(entry, 'unknown', null);
-        this.#resetAfterSwitch();
+      if (entry.method === 'switch_session') {
+        if (rejection.outcome === 'unknown') {
+          // The child may already have switched, so the old sequence baseline and
+          // contract can no longer describe the session. Publish the uncertainty
+          // boundary before any later widget event in the same dispatch can enter
+          // the stream.
+          this.#emitSwitchBoundary(entry, 'unknown', null);
+          this.#resetAfterSwitch();
+        } else if (entry.writeStarted) {
+          this.#emitSwitchAttempt(entry, 'closed');
+        }
       }
       entry.reject(rejection);
       return;
@@ -914,6 +928,8 @@ export class DesktopRpcClient {
         if (boundary !== null) {
           this.#emitSwitchBoundary(entry, boundary.outcome, boundary.currentSessionId);
           this.#resetAfterSwitch();
+        } else {
+          this.#emitSwitchAttempt(entry, 'closed');
         }
       }
       this.#settle(entry, null, envelope.data);
@@ -1001,6 +1017,16 @@ export class DesktopRpcClient {
   }
 
   #emit(event: DesktopClientEvent, critical = false): void {
+    for (const handler of [...this.#syncHandlers]) {
+      try {
+        handler(event);
+      } catch (error) {
+        this.#log(
+          'error',
+          `a synchronous desktop subscriber threw: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
     this.#events.emit(event, { critical });
   }
 }

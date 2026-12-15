@@ -411,39 +411,51 @@ session. It is a library module: `src/index.ts` does not wire it up yet, so #8 o
 read it.
 
 One `SessionEventStream` belongs to one managed MCP session (its managed child process and
-workspace), not to a single underlying Gentle Shell session. A child-session switch publishes a
-`session_switched` boundary: `outcome: "confirmed"` only for an explicit `changed: true`,
+workspace), not to a single underlying Gentle Shell session. A dispatched child-session switch
+records `session_switch_attempt` with `state: "pending"`; it ends either at a terminal
+`session_switched` boundary or at `session_switch_attempt` with `state: "closed"` when the attempt
+produced no switch boundary. Upstream Gentle Shell explicitly documents that the replacement
+session may publish an event before the switch response, so the pending-attempt interval is part of
+the contract: observations received inside it cannot be attributed silently to the old session.
+
+A `session_switched` boundary carries `outcome: "confirmed"` only for an explicit `changed: true`,
 `outcome: "unknown"` for an ambiguous successful answer or an unknown-outcome failure (timeout,
-post-write cancellation, transport failure), and no boundary for an explicit no-op, cancellation, or
-pre-execution prompt rejection. Unknown boundaries keep `currentSessionId: null`; retained
-pre-switch history therefore remains identifiable instead of being mistaken for evidence from the
-replacement underlying session. The Desktop client publishes the boundary synchronously when it
-observes the switch reply or unknown-outcome failure, before processing subsequent Desktop events;
-a Desktop event in the same widget record therefore receives a later stream sequence than the
-boundary. With a `confirmed` boundary, earlier events belong to the previous underlying session and
-later events belong to the replacement. With an `unknown` boundary, earlier events are only those
-observed before the outcome became uncertain, and later events may belong to either session; the
-consumer must refresh status/capabilities rather than attribute them to the previous session.
-`publish` is the only write path:
+post-write cancellation, transport failure), and no boundary for an explicit no-op, cancellation,
+known pre-execution failure, or pre-execution prompt rejection. Unknown boundaries keep
+`currentSessionId: null`; retained pre-switch history therefore remains identifiable instead of
+being mistaken for evidence from the replacement underlying session. Known pre-execution switch
+refusals (`not_found`, `sessions_unavailable`, `invalid_request`, `session_switching`) are classified
+`not-sent` with their original `remoteCode` preserved; ambiguous remote errors stay `unknown`.
+
+The Desktop client observes switch attempts and boundaries synchronously, in widget processing order,
+and the bridge publishes them before any later Desktop event in the same dispatch. A Desktop event
+in the same widget record therefore receives a later stream sequence than the boundary; an event
+that arrives before the response is preceded by the pending attempt marker. With a `confirmed`
+boundary, earlier events belong to the previous underlying session and later events belong to the
+replacement. With an `unknown` boundary, earlier events are only those observed before the outcome
+became uncertain, and later events may belong to either session; the consumer must refresh
+status/capabilities rather than attribute them to the previous session. `publish` is the only write
+path:
 it assigns the next local `seq` and an ISO `at` timestamp exactly once, appends the event to the
 ring, records whatever the ring had to drop, and resolves the waits that now match. Sequence
 numbers are never reordered, collapsed, or renumbered, and a dropped range never consumes one:
 a cursor counts observations only.
 
-| Event kind             | Observation                                                                                                                                                                                                    |
-| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `session_state`        | Transport state transition (`starting`…`failed`), with the previous state.                                                                                                                                     |
-| `child_record`         | A parsed child record that is not a response or blocking dialog request; fire-and-forget UI methods remain child records.                                                                                      |
-| `dialog_requested`     | Blocking `extension_ui_request` (`select`, `confirm`, `input`, `editor`), with `dialogId`/`method` and the record.                                                                                             |
-| `dialog_retired`       | A dialog that is no longer pending (published by the answer path, #6).                                                                                                                                         |
-| `command`              | A Pi RPC command outcome: `accepted`, `rejected`, `observed`, or `unknown`.                                                                                                                                    |
-| `task`                 | A derived task/run observation (§6.2).                                                                                                                                                                         |
-| `process_exit`         | Child exit with code, signal, and timestamp.                                                                                                                                                                   |
-| `desync` / `truncated` | Protocol desync and oversized-line facts from the reader.                                                                                                                                                      |
-| `desktop_event`        | An advertised Desktop RPC event, with `known` marking unadvertised names.                                                                                                                                      |
-| `desktop_sequence_gap` | The tracker's verdict that an event `seq` was skipped.                                                                                                                                                         |
-| `desktop_resync`       | What the automatic fresh-snapshot request achieved (§6.3).                                                                                                                                                     |
-| `session_switched`     | A child-session switch boundary: `confirmed` or `unknown`, the managed MCP `sessionId`, target, and reported current underlying session id. The boundary precedes later Desktop events from the same dispatch. |
+| Event kind               | Observation                                                                                                                                                                                                    |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `session_state`          | Transport state transition (`starting`…`failed`), with the previous state.                                                                                                                                     |
+| `child_record`           | A parsed child record that is not a response or blocking dialog request; fire-and-forget UI methods remain child records.                                                                                      |
+| `dialog_requested`       | Blocking `extension_ui_request` (`select`, `confirm`, `input`, `editor`), with `dialogId`/`method` and the record.                                                                                             |
+| `dialog_retired`         | A dialog that is no longer pending (published by the answer path, #6).                                                                                                                                         |
+| `command`                | A Pi RPC command outcome: `accepted`, `rejected`, `observed`, or `unknown`.                                                                                                                                    |
+| `task`                   | A derived task/run observation (§6.2).                                                                                                                                                                         |
+| `process_exit`           | Child exit with code, signal, and timestamp.                                                                                                                                                                   |
+| `desync` / `truncated`   | Protocol desync and oversized-line facts from the reader.                                                                                                                                                      |
+| `desktop_event`          | An advertised Desktop RPC event, with `known` marking unadvertised names.                                                                                                                                      |
+| `desktop_sequence_gap`   | The tracker's verdict that an event `seq` was skipped.                                                                                                                                                         |
+| `desktop_resync`         | What the automatic fresh-snapshot request achieved (§6.3).                                                                                                                                                     |
+| `session_switch_attempt` | Dispatch (`pending`) or boundary-free closure (`closed`) of a child-session switch attempt, with managed MCP `sessionId` and target.                                                                           |
+| `session_switched`       | A child-session switch boundary: `confirmed` or `unknown`, the managed MCP `sessionId`, target, and reported current underlying session id. The boundary precedes later Desktop events from the same dispatch. |
 
 Child stderr is deliberately absent: diagnostics stay on the diagnostics plane (§5).
 
