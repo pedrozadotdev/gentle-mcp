@@ -156,6 +156,15 @@ function requirePositiveInteger(value: number, name: string): number {
   return value;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** True when a successful switch reply explicitly reports that no switch happened. */
+function reportsNoSwitch(data: unknown): boolean {
+  return isPlainObject(data) && (data['changed'] === false || data['cancelled'] === true);
+}
+
 /** Keep a transport's known refusal; an unproven write outcome is unknown. */
 function outcomeOf(error: unknown): DesktopRpcErrorOutcome {
   if (error instanceof Error && (error as { outcome?: unknown }).outcome === 'not-sent') {
@@ -813,8 +822,9 @@ export class DesktopRpcClient {
     }
 
     if (envelope.ok) {
-      if (entry.method === 'switch_session') {
+      if (entry.method === 'switch_session' && !reportsNoSwitch(envelope.data)) {
         this.#sequence.reset();
+        this.#setCapabilityState('unknown', null);
       }
       this.#settle(entry, null, envelope.data);
       return;

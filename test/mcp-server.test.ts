@@ -211,6 +211,8 @@ describe('session lifecycle through MCP', () => {
       ['gentle_cancel_agent', { sessionId: 'nope', agentId: 'agent-1' }],
       ['gentle_get_job_output', { sessionId: 'nope', jobId: 'job-1' }],
       ['gentle_cancel_job', { sessionId: 'nope', jobId: 'job-1' }],
+      ['gentle_list_child_sessions', { sessionId: 'nope' }],
+      ['gentle_switch_child_session', { sessionId: 'nope', targetSessionId: 'target-1' }],
       ['gentle_get_config', { sessionId: 'nope', store: 'profiles' }],
       ['gentle_get_permission_mode', { sessionId: 'nope' }],
       ['gentle_get_review_mode', { sessionId: 'nope' }],

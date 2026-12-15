@@ -4,8 +4,8 @@
  * One place registers every tool, grouped by capability, so the surface is
  * checkable at a glance: four session tools, three task tools, one status tool,
  * two event tools, four dialog tools, three subagent tools, three job tools,
- * two change tools, and six read-only inspection tools — the exact list the
- * issue names, and nothing beyond it.
+ * two child-session tools, six read-only inspection tools, and two change
+ * tools — the exact list the issue names, and nothing beyond it.
  *
  * `TOOL_NAMES` is the documented surface, not the registration order: it is what
  * `--help` renders and what the discovery test compares against, so it must be
@@ -16,6 +16,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { ToolContext } from '../context.js';
 import { registerAgentTools } from './agents.js';
 import { registerChangeTools } from './changes.js';
+import { registerChildSessionTools } from './child-sessions.js';
 import { registerDialogTools } from './dialogs.js';
 import { registerEventTools } from './events.js';
 import { registerInspectionTools } from './inspection.js';
@@ -46,6 +47,8 @@ export const TOOL_NAMES = [
   'gentle_list_jobs',
   'gentle_get_job_output',
   'gentle_cancel_job',
+  'gentle_list_child_sessions',
+  'gentle_switch_child_session',
   'gentle_get_config',
   'gentle_get_permission_mode',
   'gentle_get_review_mode',
@@ -65,6 +68,7 @@ export function registerTools(server: McpServer, context: ToolContext): void {
   registerDialogTools(server, context);
   registerAgentTools(server, context);
   registerJobTools(server, context);
+  registerChildSessionTools(server, context);
   registerInspectionTools(server, context);
   registerChangeTools(server, context);
 }

@@ -966,6 +966,135 @@ describe('DesktopRpcClient event stream', () => {
     expect(client.desynced).toBe(false);
   });
 
+  it('clears cached capabilities after a successful switch and probes the replacement contract', async () => {
+    const { transport, client, events } = await createHarness();
+    const promptedMethods = observeDesktopMethods(transport);
+    await control(transport, {
+      type: 'desktop_capabilities',
+      methods: ['capabilities', 'switch_session', 'list_jobs'],
+      events: ['session_snapshot'],
+    });
+    await client.probeCapabilities();
+    await control(transport, { type: 'desktop_event', seq: 200, event: 'session_snapshot' });
+    await waitFor(
+      () => events.find((event) => event.kind === 'event' && event.event.seq === 200),
+      'the pre-switch event',
+    );
+    await control(transport, {
+      type: 'desktop_plan',
+      method: 'switch_session',
+      data: { id: 'replacement', changed: true, cancelled: false },
+    });
+
+    await client.call('switch_session', { id: 'saved-2' });
+
+    expect(client.sequence.lastSeq).toBeNull();
+    expect(client.capabilities).toBeNull();
+    expect(client.capabilityState).toBe('unknown');
+    const resetEvent = await waitFor(
+      () =>
+        events.find(
+          (event) =>
+            event.kind === 'capabilities_changed' &&
+            event.state === 'unknown' &&
+            event.capabilities === null,
+        ),
+      'the capability reset event',
+    );
+    expect(resetEvent).toEqual({
+      kind: 'capabilities_changed',
+      state: 'unknown',
+      capabilities: null,
+    });
+    const gated = await outcome(client.call('list_jobs'));
+    expect((gated as DesktopRpcError).code).toBe('capabilities_unavailable');
+
+    await control(transport, {
+      type: 'desktop_capabilities',
+      methods: ['capabilities', 'switch_session', 'get_snapshot'],
+      events: ['session_snapshot'],
+    });
+    const replacement = await client.probeCapabilities();
+    expect(replacement.methods).toEqual(['capabilities', 'switch_session', 'get_snapshot']);
+    expect(client.capabilityState).toBe('ready');
+    expect(promptedMethods.filter((method) => method === 'capabilities')).toHaveLength(2);
+
+    const snapshot = await client.call('get_snapshot');
+    expect(snapshot).toMatchObject({ method: 'get_snapshot' });
+  });
+
+  it('treats a switch answer without changed or cancelled fields as a switch and re-probes next', async () => {
+    const { transport, client, events } = await createHarness();
+    const promptedMethods = observeDesktopMethods(transport);
+    await control(transport, {
+      type: 'desktop_capabilities',
+      methods: ['capabilities', 'switch_session', 'list_jobs'],
+      events: ['session_snapshot'],
+    });
+    await client.probeCapabilities();
+    await control(transport, { type: 'desktop_event', seq: 100, event: 'session_snapshot' });
+    await waitFor(
+      () => events.find((event) => event.kind === 'event' && event.event.seq === 100),
+      'the pre-switch event',
+    );
+
+    await client.call('switch_session');
+
+    expect(client.sequence.lastSeq).toBeNull();
+    expect(client.desynced).toBe(false);
+    expect(client.capabilities).toBeNull();
+    expect(client.capabilityState).toBe('unknown');
+
+    const capabilities = await client.probeCapabilities();
+    expect(capabilities.methods).toContain('list_jobs');
+    expect(client.capabilityState).toBe('ready');
+    expect(promptedMethods.filter((method) => method === 'capabilities')).toHaveLength(2);
+  });
+
+  it('does not reset sequence or capabilities when switch_session reports no switch', async () => {
+    for (const data of [{ changed: false }, { cancelled: true }] as const) {
+      const { transport, client, events } = await createHarness();
+      await control(transport, {
+        type: 'desktop_capabilities',
+        methods: ['capabilities', 'switch_session', 'list_jobs'],
+        events: ['session_snapshot'],
+      });
+      await client.probeCapabilities();
+      const cachedCapabilities = client.capabilities;
+      await control(transport, { type: 'desktop_event', seq: 100, event: 'session_snapshot' });
+      await waitFor(
+        () => events.find((event) => event.kind === 'event' && event.event.seq === 100),
+        'the pre-switch event',
+      );
+      const capabilityEvents = events.filter(
+        (event) => event.kind === 'capabilities_changed',
+      ).length;
+
+      await control(transport, { type: 'desktop_plan', method: 'switch_session', data });
+      await client.call('switch_session', { id: 'saved-2' });
+
+      expect(client.sequence.lastSeq, JSON.stringify(data)).toBe(100);
+      expect(client.desynced, JSON.stringify(data)).toBe(false);
+      expect(client.capabilities, JSON.stringify(data)).toBe(cachedCapabilities);
+      expect(client.capabilityState, JSON.stringify(data)).toBe('ready');
+      expect(
+        events.filter((event) => event.kind === 'capabilities_changed'),
+        JSON.stringify(data),
+      ).toHaveLength(capabilityEvents);
+
+      await control(transport, { type: 'desktop_event', seq: 101, event: 'session_snapshot' });
+      await waitFor(
+        () => events.find((event) => event.kind === 'event' && event.event.seq === 101),
+        'the event after the no-op switch',
+      );
+      expect(client.desynced, JSON.stringify(data)).toBe(false);
+
+      const listed = await client.call('list_jobs');
+      expect(listed, JSON.stringify(data)).toMatchObject({ method: 'list_jobs' });
+      expect(client.capabilities, JSON.stringify(data)).toBe(cachedCapabilities);
+    }
+  });
+
   it('flags an unadvertised event instead of dropping it', async () => {
     const { transport, client, events } = await createHarness();
     await client.probeCapabilities();

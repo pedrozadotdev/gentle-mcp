@@ -83,6 +83,36 @@ export const agentIdSchema = z
 /** An opaque child-minted background job id, valid only inside its own session. */
 export const jobIdSchema = z.string().min(1).max(256).describe('The job id from gentle_list_jobs.');
 
+/** The saved-session scope `gentle_list_child_sessions` may ask for. */
+export const childSessionScopeSchema = z
+  .enum(['project', 'all'])
+  .optional()
+  .describe('The saved-session scope to list. Omit to use the child default.');
+
+/** The page size `gentle_list_child_sessions` may ask for. */
+export const childSessionLimitSchema = z
+  .number()
+  .int()
+  .min(1)
+  .max(50)
+  .optional()
+  .describe('The maximum number of saved sessions to return, at most 50.');
+
+/** An opaque pagination cursor from a previous `gentle_list_child_sessions` answer. */
+export const childSessionCursorSchema = z
+  .string()
+  .min(1)
+  .max(512)
+  .optional()
+  .describe('The opaque nextCursor returned by a previous gentle_list_child_sessions page.');
+
+/** An opaque child-minted saved session id, valid only inside its own child. */
+export const childSessionIdSchema = z
+  .string()
+  .min(1)
+  .max(256)
+  .describe('A saved session id from gentle_list_child_sessions.');
+
 /** A sequence cursor: the last event sequence number the caller has seen. */
 export const afterSequenceSchema = z
   .number()
