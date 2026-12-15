@@ -57,7 +57,7 @@ Wave 1 session/process manager; Wave 4 MCP server.
 | ID | Specs | Route | Commit | Status |
 | --- | --- | --- | --- | --- |
 | T1 | S2, S3, S4, S6 | inline | 02ad3f8, aea6077 | done |
-| T2 | S2, S3, S4 | inline | pending | in progress |
+| T2 | S2, S3, S4 | inline | af3752c | in progress |
 | T3 | S2, S3, S4 | inline | pending | pending |
 | T4 | S2, S3, S4 | inline | pending | pending |
 | T5 | S1, S2, S3, S4 | inline | pending | pending |
@@ -126,3 +126,14 @@ Branch `issue-11` at `6fc13f4` (merge of issue #9). Baseline gates green: `pnpm 
 - Tests: config limit defaults/bounds/errors; env allow/deny incl. secrets, NODE_OPTIONS, LD_PRELOAD, GENTLE_MCP_*, flag forcing/probe omission/case-insensitive Windows; transport spawn harness proves host secret/locale/interactive; version-probe sanitization. `pnpm test` 37 files / 659 tests pass; format:check, lint, typecheck, build, fallow audit exit 0.
 - OCR T1 pass 1 (02ad3f8, analysis, 990s): 2 findings. MEDIUM security: `buildChildEnvironment` defaulted `interactiveHost` to true, so a future non-RPC caller could receive the capability flag accidentally. Verified and fixed by defaulting to false and having only `ProcessTransport` opt in with `{ interactiveHost: true }`; tests now pin the default omission and RPC opt-in. LOW maintainability: `src/cli.ts` manually enumerated the limit variables; verified and fixed by deriving the help list from `CONFIG_VARIABLES` minus the three non-limit keys, with a test that every limit variable appears. Fix commit `aea6077`.
 - OCR T1 pass 2 (aea6077, no analysis, 173s): 1 LOW maintainability accepted, not fixed per the stop rule: the knowledge of which `CONFIG_VARIABLES` keys are non-limits still lives in `src/cli.ts`; a dedicated exported limit list would move it to `src/config.ts`. No medium/high findings. OCR total for T1: 2 passes, 1163s.
+
+### L4 — T2 shipped (af3752c)
+
+`af3752c feat(security): add structured diagnostics and redaction policy`
+
+- The delegated T2 worker failed with a provider error before writing any file; the parent implemented the slice inline with the same spec.
+- `src/diagnostics.ts`: pure `createRedactor` (credential JSON members including prompt/answer keys, Authorization/Cookie headers, Bearer tokens, URL userinfo, credential key=value and key:value forms, known provider token shapes, exact values of sensitive host env vars, bounded scalar fields), `formatDiagnostic` one-JSON-object-per-line formatter with timestamp/level/message/component/sessionId/correlationId and bounded redacted message, `createStructuredLogger` with per-call level gating (`configuredLevel: () => LogLevel | null` so pre-config errors still emit), and `withLogFields`.
+- Wiring: `src/index.ts` emits structured JSON lines to stderr with a server component and env-aware redactor; `src/sessions/manager.ts` mints the session id before constructing the transport and injects `sessionId` into transport/session log sinks; transport logs carry `sessionId` and request correlationId on unmatched-response diagnostics; Desktop client logs carry requestId correlationId where available and its default fallback uses the structured formatter; MCP context/server pass an env-aware redactor into `toToolErrorBody`/`toolErrorResult`.
+- Exposure redaction: `ProcessTransport` redacts child stderr before the stderr event, retained tail, and exit snapshot; `jsonl.ts` reuses the shared `redactRawRecord`/`truncateText`; `src/mcp/errors.ts` redacts/truncates tool error messages and structured bodies while preserving codes/outcomes.
+- Tests: new `test/diagnostics.test.ts` (redaction patterns/env values/fields/record truncation, structured formatter correlation and bounds, level gating including silent/pre-config, withLogFields, tool error redaction); transport stderr tests now prove credential/prompt and exact host env secret redaction in events/tail with size accounting. `pnpm test` 38 files / 674 tests; format:check, lint, typecheck, build, fallow audit exit 0.
+- OCR T2 pass 1 started on af3752c.
