@@ -1072,6 +1072,23 @@ describe('ProcessTransport purity', () => {
     expect(transport.stderrTail().text).not.toContain('split-secret-value-123');
     expect(transport.stderrTail().text).toContain('✓');
 
+    const multilineText = 'password:\nhunter2\n';
+    await transport.request({
+      id: 'split-multiline-stderr',
+      type: 'stderr',
+      text: multilineText,
+      split: true,
+      splitAt: Buffer.byteLength('password:\n', 'utf8'),
+    });
+    await expect
+      .poll(() => events.flatMap((event) => (event.kind === 'stderr' ? [event.text] : [])).join(''))
+      .toContain('password:');
+    const exposedMultiline = events
+      .flatMap((event) => (event.kind === 'stderr' ? [event.text] : []))
+      .join('');
+    expect(exposedMultiline).not.toContain('hunter2');
+    expect(transport.stderrTail().text).not.toContain('hunter2');
+
     await transport.shutdown();
   });
 });

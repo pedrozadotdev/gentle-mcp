@@ -18,6 +18,8 @@ const ENVIRONMENT = {
   OPENAI_API_KEY: 'sk-env-secret-value',
   DATABASE_URL: 'postgres://operator:dbpass@localhost/app',
   SECRET_TOKEN: 'host-sentinel-token',
+  PGPASSWORD: 'pg-env-secret-value',
+  AWS_SECRETS: 'aws-secrets-env-value',
   SSH_AUTH_SOCK: '/tmp/ssh-agent-nonsecret-path',
   XAUTHORITY: '/tmp/xauthority-nonsecret-path',
   DBUS_SESSION_BUS_ADDRESS: 'unix:path=/tmp/dbus-nonsecret',
@@ -71,16 +73,34 @@ describe('createRedactor', () => {
     const redactor = createRedactor(ENVIRONMENT);
 
     const redacted = redactor.redactText(
-      'failed with host-sentinel-token and sk-env-secret-value while LANG is en_US.UTF-8; paths /tmp/ssh-agent-nonsecret-path /tmp/xauthority-nonsecret-path unix:path=/tmp/dbus-nonsecret',
+      'failed with host-sentinel-token and sk-env-secret-value plus pg-env-secret-value and aws-secrets-env-value while LANG is en_US.UTF-8; paths /tmp/ssh-agent-nonsecret-path /tmp/xauthority-nonsecret-path unix:path=/tmp/dbus-nonsecret',
     );
 
     expect(redacted).not.toContain('host-sentinel-token');
     expect(redacted).not.toContain('sk-env-secret-value');
+    expect(redacted).not.toContain('pg-env-secret-value');
+    expect(redacted).not.toContain('aws-secrets-env-value');
     expect(redacted).toContain('[redacted]');
     expect(redacted).toContain('en_US.UTF-8');
     expect(redacted).toContain('/tmp/ssh-agent-nonsecret-path');
     expect(redacted).toContain('/tmp/xauthority-nonsecret-path');
     expect(redacted).toContain('unix:path=/tmp/dbus-nonsecret');
+  });
+
+  it('redacts cross-line credential patterns while preserving line structure', () => {
+    const redactor = createRedactor();
+
+    const redacted = redactor.redactText(
+      'password:\nhunter2\nBearer\nbearer-line-token\n{\n"password":\n"json-line-secret"\n}',
+    );
+
+    expect(redacted).not.toContain('hunter2');
+    expect(redacted).not.toContain('bearer-line-token');
+    expect(redacted).not.toContain('json-line-secret');
+    expect(redacted).toContain('password:');
+    expect(redacted).toContain('Bearer');
+    expect(redacted).toContain('\n');
+    expect(redacted).toContain('[redacted]');
   });
 
   it('leaves ordinary diagnostic text readable', () => {

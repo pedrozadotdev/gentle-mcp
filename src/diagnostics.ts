@@ -55,25 +55,25 @@ const MIN_ENVIRONMENT_VALUE_LENGTH = 4;
  * into global substitution secrets.
  */
 const SENSITIVE_ENV_NAME =
-  /(?:^|_)(?:API_?KEY|ACCESS_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|CREDENTIALS?|AUTH_?TOKEN|SESSION_?TOKEN|COOKIE|PRIVATE_?KEY|BEARER|DSN|DATABASE_URL|CONNECTION_STRING)(?:_|$)/i;
+  /(?:(?:^|_)(?:API_?KEY|ACCESS_?KEY|SECRETS?|TOKEN|PASSWORD|PASSWD|PASSPHRASE|CREDENTIALS?|AUTH_?TOKEN|SESSION_?TOKEN|COOKIE|PRIVATE_?KEY|BEARER|DSN|DATABASE_URL|CONNECTION_STRING)(?:_|$)|(?:PASSWORD|PASSWD|PASSPHRASE|SECRETS?|API_?KEY|PRIVATE_?KEY))/i;
 
 /** Member names whose JSON values are redacted in raw text. */
 const CREDENTIAL_JSON_MEMBER =
-  /("(?:api[_-]?key|apiKey|token|access[_-]?token|accessToken|refresh[_-]?token|refreshToken|session[_-]?token|sessionToken|secret|client[_-]?secret|clientSecret|password|passwd|passphrase|authorization|credential|credentials|cookie|private[_-]?key|privateKey|prompt|steer|dialog[_-]?answer)"\s*:\s*)"(?:[^"\\]|\\.)*"/gi;
+  /("(?:api[_-]?key|apiKey|token|access[_-]?token|accessToken|refresh[_-]?token|refreshToken|session[_-]?token|sessionToken|secret|client[_-]?secret|clientSecret|password|passwd|passphrase|authorization|credential|credentials|cookie|private[_-]?key|privateKey|prompt|steer|dialog[_-]?answer)"[ \t\r\n]*:[ \t\r\n]*)"(?:[^"\\]|\\.)*"/gi;
 
 /** Authorization- and cookie-style header values up to the end of the line/semicolon. */
 const HEADER_VALUE =
   /(?<![A-Za-z0-9])(authorization|cookie|set-cookie|x-api-key|api-key)\s*([:=])\s*[^\r\n;]+/gi;
 
 /** Standalone bearer tokens. */
-const BEARER_TOKEN = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
+const BEARER_TOKEN = /(?<![A-Za-z0-9])(Bearer)(\s+)([A-Za-z0-9._~+/=-]+)/gi;
 
 /** Credentials embedded in a URL (`scheme://user:pass@host`). */
 const URL_USERINFO = /(?<![A-Za-z0-9])([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+)(?::([^/\s@]+))?@/gi;
 
 /** `name=value` and `name: value` forms for credential-like names (quoted or not). */
 const CREDENTIAL_KEY_VALUE =
-  /(?<![A-Za-z0-9])(api[_-]?key|access[_-]?key|token|secret|password|passwd|passphrase|authorization|cookie|private[_-]?key|client[_-]?secret|prompt|steer|dialog[_-]?answer)\s*([:=])\s*("[^"]*"|'[^']*'|[^\s&;,]+)/gi;
+  /(?<![A-Za-z0-9])(api[_-]?key|access[_-]?key|token|secret|password|passwd|passphrase|authorization|cookie|private[_-]?key|client[_-]?secret|prompt|steer|dialog[_-]?answer)([ \t]*[:=][ \t\r\n]*)("[^"]*"|'[^']*'|[^\s&;,]+)/gi;
 
 /** Known provider token shapes, even when no key name accompanies them. */
 const KNOWN_TOKEN_SHAPE =
@@ -148,7 +148,7 @@ function redactPatterns(text: string): string {
   return text
     .replace(CREDENTIAL_JSON_MEMBER, `$1"${REDACTED}"`)
     .replace(HEADER_VALUE, `$1$2${REDACTED}`)
-    .replace(BEARER_TOKEN, `Bearer ${REDACTED}`)
+    .replace(BEARER_TOKEN, `$1$2${REDACTED}`)
     .replace(URL_USERINFO, `$1${REDACTED}@`)
     .replace(CREDENTIAL_KEY_VALUE, `$1$2${REDACTED}`)
     .replace(KNOWN_TOKEN_SHAPE, REDACTED);

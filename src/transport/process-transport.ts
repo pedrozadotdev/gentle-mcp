@@ -673,10 +673,10 @@ export class ProcessTransport {
       this.#onStderr(chunk);
     });
     child.stderr?.on('end', () => {
-      this.#flushStderrPending(true);
+      this.#finishStderr();
     });
     child.stderr?.on('close', () => {
-      this.#flushStderrPending(true);
+      this.#finishStderr();
     });
 
     // A stream error is reported, never thrown: an escaping 'error' event would
@@ -907,50 +907,75 @@ export class ProcessTransport {
 
   #onStderr(chunk: Buffer): void {
     this.#stderrPending += this.#stderrDecoder.write(chunk);
-    this.#flushStderrPending(false);
+    this.#flushStderrAvailable();
     this.#log('debug', `child stderr: ${chunk.length} bytes`);
   }
 
   /**
-   * Redacts and emits complete stderr lines, keeping a bounded carry for an
-   * unterminated line so a secret or multi-byte code point split across chunks
-   * is still redacted and decoded intact. The final call flushes the decoder
-   * and any remaining text before the exit snapshot is built.
+   * Redacts and emits stderr when a bounded buffer is ready: either text ending
+   * in a complete line, or an oversized unterminated window. A trailing line
+   * that could continue a cross-line credential pattern is held back, and a
+   * chunk without a newline is kept whole so a secret split across chunks is
+   * redacted once complete.
    */
-  #flushStderrPending(final: boolean): void {
-    while (true) {
-      const newline = this.#stderrPending.indexOf('\n');
-      if (newline === -1) {
-        break;
-      }
-      const line = this.#stderrPending.slice(0, newline + 1);
-      this.#stderrPending = this.#stderrPending.slice(newline + 1);
-      this.#emitStderrText(line);
+  #flushStderrAvailable(): void {
+    if (this.#stderrPending.length > MAX_PENDING_STDERR_CHARS) {
+      // Redact the whole window before cutting so a token straddling the cut is
+      // matched once; the retained carry is already redacted and safe to extend.
+      const redacted = this.#redactor.redactText(this.#stderrPending);
+      const cut = Math.max(0, redacted.length - STDERR_REDACTION_CARRY_CHARS);
+      const piece = redacted.slice(0, cut);
+      this.#stderrPending = redacted.slice(cut);
+      this.#appendStderrEvent(piece);
+      return;
     }
 
-    if (final) {
-      if (!this.#stderrEnded) {
-        this.#stderrEnded = true;
-        this.#stderrPending += this.#stderrDecoder.end();
-      }
-      if (this.#stderrPending !== '') {
-        const tail = this.#stderrPending;
-        this.#stderrPending = '';
-        this.#emitStderrText(tail);
+    if (!this.#stderrPending.endsWith('\n')) {
+      return;
+    }
+
+    const lineStart = this.#stderrPending.lastIndexOf('\n', this.#stderrPending.length - 2) + 1;
+    const lastLine = this.#stderrPending.slice(lineStart);
+    const content = lastLine.replace(/\r?\n$/, '');
+    if (/(?:[:=]|\bBearer|["']\s*:)\s*$/.test(content)) {
+      if (lineStart > 0) {
+        this.#emitStderrText(this.#stderrPending.slice(0, lineStart));
+        this.#stderrPending = lastLine;
       }
       return;
     }
 
-    while (this.#stderrPending.length > MAX_PENDING_STDERR_CHARS) {
-      const cut = this.#stderrPending.length - STDERR_REDACTION_CARRY_CHARS;
-      const piece = this.#stderrPending.slice(0, cut);
-      this.#stderrPending = this.#stderrPending.slice(cut);
-      this.#emitStderrText(piece);
+    const batch = this.#stderrPending;
+    this.#stderrPending = '';
+    this.#emitStderrText(batch);
+  }
+
+  /** Ends the decoder and flushes all remaining stderr once the pipe closes. */
+  #finishStderr(): void {
+    if (this.#stderrEnded) {
+      return;
+    }
+    this.#stderrEnded = true;
+    this.#stderrPending += this.#stderrDecoder.end();
+    const remaining = this.#stderrPending;
+    this.#stderrPending = '';
+    this.#emitStderrText(remaining);
+  }
+
+  /** Flushes the buffered text on process exit without ending the pipe decoder. */
+  #flushStderrAtExit(): void {
+    const pending = this.#stderrPending;
+    this.#stderrPending = '';
+    if (pending !== '') {
+      this.#emitStderrText(pending);
     }
   }
 
   #emitStderrText(text: string): void {
-    const redacted = this.#redactor.redactText(text);
+    this.#appendStderrEvent(this.#redactor.redactText(text));
+  }
+
+  #appendStderrEvent(redacted: string): void {
     if (redacted === '') {
       return;
     }
@@ -987,7 +1012,7 @@ export class ProcessTransport {
     }
 
     this.#settleStart?.(outcome);
-    this.#flushStderrPending(true);
+    this.#flushStderrAtExit();
     this.#emit({ kind: 'exit', exit, stderr: this.#stderr.snapshot(), state: this.#state });
 
     for (const watcher of [...this.#exitWatchers]) {
