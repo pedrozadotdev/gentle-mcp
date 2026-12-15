@@ -156,7 +156,8 @@ describe('probeShellVersion', () => {
     expect(seen).not.toHaveProperty('NODE_OPTIONS');
     expect(seen).not.toHaveProperty('GENTLE_SHELL_INTERACTIVE_HOST');
     expect(seenOptions?.shell).toBe(false);
-    expect(seenOptions?.detached).toBe(process.platform !== 'win32');
+    // The test injects a spawn seam, so the probe must not claim a process group.
+    expect(seenOptions?.detached).toBe(false);
   });
 
   it('bounds the payload instead of truncating it into a verdict', async () => {

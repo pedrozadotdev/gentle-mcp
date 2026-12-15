@@ -11,8 +11,12 @@ import { spawn } from 'node:child_process';
 
 import { checkCompatibility, type CompatibilityResult } from '../compat.js';
 import { buildChildEnvironment } from '../config.js';
-import { planTermination, sendTerminationSignal } from '../transport/process-tree.js';
-import type { SpawnFunction, SpawnOptionsShape } from '../transport/index.js';
+import {
+  planTermination,
+  sendTerminationSignal,
+  type SpawnFunction,
+  type SpawnOptionsShape,
+} from '../transport/index.js';
 
 /** The only accepted probe (`docs/architecture.md:547`). */
 const PROBE_ARGS = ['--version', '--json'] as const;
@@ -71,9 +75,11 @@ const defaultSpawn: SpawnFunction = (executable, args, options) =>
   });
 
 /** Kills the probe tree on timeout or output overflow, POSIX group or Windows tree. */
-function killProbe(child: ReturnType<SpawnFunction>): void {
-  const detached = process.platform !== 'win32';
-  const plan = planTermination(process.platform, detached, child.pid);
+function killProbe(child: ReturnType<SpawnFunction>, processGroup: boolean): void {
+  const plan = planTermination(process.platform, processGroup, child.pid, {
+    environment: process.env,
+    treeAllowed: processGroup || process.platform === 'win32',
+  });
   sendTerminationSignal(child, 'SIGKILL', plan);
 }
 
@@ -101,11 +107,14 @@ export async function probeShellVersion(options: VersionProbeOptions): Promise<V
   const timeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
   const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_PROBE_MAX_OUTPUT_BYTES;
   const spawnChild = options.spawn ?? defaultSpawn;
+  // An injected spawn seam is unattributable: it cannot be proven to lead the
+  // process group, so never target a group for it (matching ProcessTransport).
+  const useProcessGroup = options.spawn === undefined && process.platform !== 'win32';
   const spawnOptions: SpawnOptionsShape = {
     cwd: options.cwd ?? process.cwd(),
     env: buildChildEnvironment({ ...process.env, ...options.env }, { interactiveHost: false }),
     stdio: ['pipe', 'pipe', 'pipe'],
-    detached: process.platform !== 'win32',
+    detached: useProcessGroup,
     shell: false,
   };
 
@@ -134,7 +143,7 @@ export async function probeShellVersion(options: VersionProbeOptions): Promise<V
     }
 
     const timer = setTimeout(() => {
-      killProbe(child);
+      killProbe(child, useProcessGroup);
       finish({
         kind: 'failed',
         code: 'probe_timeout',
@@ -146,7 +155,7 @@ export async function probeShellVersion(options: VersionProbeOptions): Promise<V
       if (settled) return;
       bytes += chunk.length;
       if (bytes > maxOutputBytes) {
-        killProbe(child);
+        killProbe(child, useProcessGroup);
         finish({
           kind: 'failed',
           code: 'probe_output_too_large',

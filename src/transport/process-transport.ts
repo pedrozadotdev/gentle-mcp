@@ -35,10 +35,10 @@ import { createRedactor } from '../diagnostics.js';
 import type { DiagnosticFields, Redactor } from '../diagnostics.js';
 import { TransportError } from './errors.js';
 import { JsonlReader, encodeRecord } from './jsonl.js';
+import { planTermination, sendTerminationSignal } from './process-tree.js';
 import { RequestCorrelator } from './request-correlator.js';
 import { StderrTail } from './stderr-tail.js';
 import { Subscribers } from './subscribers.js';
-import { planTermination, sendTerminationSignal } from './process-tree.js';
 import { WriteQueue } from './write-queue.js';
 import type { ChildProcess } from 'node:child_process';
 import type { JsonlReaderEvent } from './jsonl.js';
@@ -283,6 +283,7 @@ export class ProcessTransport {
   readonly #log: TransportLog;
   readonly #redactor: Redactor;
   readonly #spawnImpl: SpawnFunction;
+  readonly #treeAttributable: boolean;
   readonly #correlator: RequestCorrelator;
   readonly #reader: JsonlReader;
   readonly #stderr: StderrTail;
@@ -344,6 +345,7 @@ export class ProcessTransport {
     this.#log = options.log ?? SILENT_LOG;
     this.#redactor = createRedactor(this.#environment);
     this.#spawnImpl = options.spawn ?? defaultSpawn;
+    this.#treeAttributable = options.spawn === undefined;
 
     const requestTimeoutMs = optionalPositiveInteger(options.requestTimeoutMs, 'requestTimeoutMs');
     const maxPendingRequests = optionalPositiveInteger(
@@ -1218,7 +1220,10 @@ export class ProcessTransport {
     // record is dropped again when no delivery attempt succeeded.
     this.#signals.push(signal);
 
-    const plan = planTermination(process.platform, this.#processGroup, this.#child.pid);
+    const plan = planTermination(process.platform, this.#processGroup, this.#child.pid, {
+      environment: this.#environment,
+      treeAllowed: this.#treeAttributable,
+    });
     if (
       sendTerminationSignal(this.#child, signal, plan, (message) => {
         this.#log('debug', message);

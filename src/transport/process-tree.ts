@@ -2,12 +2,13 @@
  * Platform-safe child tree termination (issue #11).
  *
  * POSIX signals a detached child's process group with a negative pid; Windows
- * has no process groups, so a process tree is terminated with `taskkill /T /F`
- * spawned directly (never through a shell). Both paths fell back to the direct
- * child handle when the tree mechanism is unavailable, because reporting no
- * delivery attempt would hide a live child.
+ * has no process groups, so a process tree is terminated with the system
+ * `taskkill.exe` spawned directly (never through a shell). Both paths fall back
+ * to the direct child handle when the tree mechanism is unavailable, because
+ * reporting no delivery attempt would hide a live child.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
+import { win32 } from 'node:path';
 
 /** What a termination request should target for one child. */
 export type TerminationPlan =
@@ -15,7 +16,7 @@ export type TerminationPlan =
   | {
       readonly kind: 'windows_tree';
       readonly pid: number;
-      readonly executable: 'taskkill';
+      readonly executable: string;
       readonly args: readonly string[];
     }
   | { readonly kind: 'direct' };
@@ -37,27 +38,51 @@ export type SpawnProcess = (
   },
 ) => ChildProcess;
 
+/** Options that affect whether tree-level termination is attributable. */
+export interface TerminationPlanOptions {
+  /** Host environment, used to resolve the Windows system taskkill path. */
+  readonly environment?: Readonly<Record<string, string | undefined>>;
+  /**
+   * False when the child came from an injected spawn seam or otherwise cannot
+   * be proven to lead a tree; tree-level signalling is then never attempted.
+   */
+  readonly treeAllowed?: boolean;
+}
+
+/** Resolves `%SystemRoot%\System32\taskkill.exe` without relying on PATH. */
+function windowsTaskkill(environment: Readonly<Record<string, string | undefined>>): string {
+  for (const [name, value] of Object.entries(environment)) {
+    if (name.toUpperCase() === 'SYSTEMROOT' && typeof value === 'string' && value !== '') {
+      return win32.join(value, 'System32', 'taskkill.exe');
+    }
+  }
+  return 'taskkill';
+}
+
 /**
  * Decides which mechanism terminates a child tree on a platform.
  *
- * Windows always uses the tree-aware taskkill; POSIX uses the process group
- * only when the transport detached the child into its own group, and every
- * other case uses the direct child handle.
+ * Windows uses the tree-aware system taskkill only when the child is
+ * attributable (`treeAllowed` defaults true); POSIX uses the process group only
+ * when the transport detached the child into its own group; every other case
+ * uses the direct child handle.
  */
 export function planTermination(
   platform: NodeJS.Platform,
   processGroup: boolean,
   pid: number | undefined,
+  options: TerminationPlanOptions = {},
 ): TerminationPlan {
-  if (platform === 'win32' && pid !== undefined && pid > 0) {
+  const treeAllowed = options.treeAllowed ?? true;
+  if (platform === 'win32' && treeAllowed && pid !== undefined && pid > 0) {
     return {
       kind: 'windows_tree',
       pid,
-      executable: 'taskkill',
+      executable: windowsTaskkill(options.environment ?? {}),
       args: ['/PID', String(pid), '/T', '/F'],
     };
   }
-  if (platform !== 'win32' && processGroup && pid !== undefined && pid > 0) {
+  if (platform !== 'win32' && treeAllowed && processGroup && pid !== undefined && pid > 0) {
     return { kind: 'posix_group', pid };
   }
   return { kind: 'direct' };
@@ -65,6 +90,23 @@ export function planTermination(
 
 function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** Falls back to the direct child handle, reporting both refusal shapes. */
+function fallbackToChild(
+  child: SignalableChild,
+  signal: NodeJS.Signals,
+  onError: (message: string) => void,
+): boolean {
+  try {
+    if (child.kill(signal)) {
+      return true;
+    }
+    onError(`the child did not accept ${signal} on its direct handle`);
+  } catch (error) {
+    onError(`could not send ${signal} to the child: ${describeError(error)}`);
+  }
+  return false;
 }
 
 /**
@@ -90,7 +132,17 @@ export function sendTerminationSignal(
     } catch (error) {
       onError(`could not signal the child's group: ${describeError(error)}`);
     }
-  } else if (plan.kind === 'windows_tree') {
+    return fallbackToChild(child, signal, onError);
+  }
+
+  if (plan.kind === 'windows_tree') {
+    let fellBack = false;
+    const fallback = (reason: string): void => {
+      if (fellBack) return;
+      fellBack = true;
+      onError(reason);
+      fallbackToChild(child, signal, onError);
+    };
     try {
       const killer = spawnProcess(plan.executable, [...plan.args], {
         shell: false,
@@ -98,11 +150,12 @@ export function sendTerminationSignal(
         windowsHide: true,
       });
       killer.on('error', (error: Error) => {
-        onError(`could not run taskkill for the child tree: ${error.message}`);
-        try {
-          child.kill(signal);
-        } catch (fallbackError) {
-          onError(`could not send ${signal} to the child: ${describeError(fallbackError)}`);
+        fallback(`could not run taskkill for the child tree: ${error.message}`);
+      });
+      killer.on('close', (code: number | null, closeSignal: NodeJS.Signals | null) => {
+        if (code !== 0) {
+          const detail = closeSignal === null ? `code ${String(code)}` : `signal ${closeSignal}`;
+          fallback(`taskkill for the child tree failed with ${detail}`);
         }
       });
       killer.unref();
@@ -110,12 +163,8 @@ export function sendTerminationSignal(
     } catch (error) {
       onError(`could not start taskkill for the child tree: ${describeError(error)}`);
     }
+    return fallbackToChild(child, signal, onError);
   }
 
-  try {
-    return child.kill(signal);
-  } catch (error) {
-    onError(`could not send ${signal} to the child: ${describeError(error)}`);
-    return false;
-  }
+  return fallbackToChild(child, signal, onError);
 }

@@ -19,14 +19,28 @@ describe('planTermination', () => {
     expect(planTermination('linux', true, undefined)).toEqual({ kind: 'direct' });
   });
 
-  it('uses a shell-free taskkill tree on Windows', () => {
-    expect(planTermination('win32', false, 4321)).toEqual({
+  it('uses the system shell-free taskkill tree on Windows', () => {
+    expect(planTermination('win32', false, 4321, { environment: {} })).toEqual({
       kind: 'windows_tree',
       pid: 4321,
       executable: 'taskkill',
       args: ['/PID', '4321', '/T', '/F'],
     });
+    expect(
+      planTermination('win32', false, 4321, {
+        environment: { SystemRoot: 'C:\\Windows' },
+      }),
+    ).toMatchObject({ executable: 'C:\\Windows\\System32\\taskkill.exe' });
     expect(planTermination('win32', true, undefined)).toEqual({ kind: 'direct' });
+  });
+
+  it('never targets a tree for an unattributable child', () => {
+    expect(planTermination('win32', false, 4321, { treeAllowed: false })).toEqual({
+      kind: 'direct',
+    });
+    expect(planTermination('linux', true, 4321, { treeAllowed: false })).toEqual({
+      kind: 'direct',
+    });
   });
 });
 
@@ -38,6 +52,25 @@ describe('sendTerminationSignal', () => {
     expect(sendTerminationSignal(child, 'SIGTERM', { kind: 'posix_group', pid: 1234 })).toBe(true);
     expect(killSpy).toHaveBeenCalledWith(-1234, 'SIGTERM');
     expect(child.kill).not.toHaveBeenCalled();
+  });
+
+  it('falls back to the direct handle when taskkill exits non-zero', () => {
+    const killer = Object.assign(new EventEmitter(), { unref: vi.fn() });
+    const child: SignalableChild = { pid: 4321, kill: vi.fn(() => true) };
+    const errors: string[] = [];
+    const spawnProcess = () => killer as never;
+
+    sendTerminationSignal(
+      child,
+      'SIGKILL',
+      { kind: 'windows_tree', pid: 4321, executable: 'taskkill', args: ['/PID', '4321'] },
+      (message) => errors.push(message),
+      spawnProcess as never,
+    );
+    killer.emit('close', 1, null);
+
+    expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+    expect(errors.join(' ')).toContain('taskkill for the child tree failed');
   });
 
   it('spawns taskkill as an argument vector with shell disabled on Windows', () => {

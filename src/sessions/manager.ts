@@ -221,6 +221,8 @@ export class SessionManager {
           message: `the workspace changed while preparing the session: ${describeValue(workspaceRoot)} -> ${describeValue(revalidatedWorkspace)}`,
         });
       }
+      // The revalidation awaited filesystem I/O, so shutdown may have won during it.
+      this.#assertOpen();
       const session = await this.#spawn(workspaceRoot, compat, transferSlotToSession);
       if (this.#closing) {
         await this.#shutdown;
