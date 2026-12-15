@@ -434,7 +434,11 @@ function isAllowedChildEnvName(name: string): boolean {
 
 /** Options for {@link buildChildEnvironment}. */
 export interface ChildEnvironmentOptions {
-  /** Set `GENTLE_SHELL_INTERACTIVE_HOST=1`; `false` omits it (non-RPC probes). */
+  /**
+   * Set `GENTLE_SHELL_INTERACTIVE_HOST=1`. Defaults to `false`, so only a
+   * managed RPC transport opts in explicitly and any other child (including the
+   * version probe) never receives the capability flag by accident.
+   */
   readonly interactiveHost?: boolean;
 }
 
@@ -442,9 +446,9 @@ export interface ChildEnvironmentOptions {
  * Builds the environment of a child process from the server's environment.
  *
  * Every entry is filtered through the allow/deny policy, never mutated in place,
- * and the capability flag is forced to exactly `"1"` for RPC children regardless
- * of any host value. A probe that is not a managed RPC child passes
- * `interactiveHost: false` and receives no flag at all.
+ * and the capability flag is forced to exactly `"1"` only when the caller opts
+ * in with `interactiveHost: true` (managed RPC children), regardless of any
+ * host value. Every other caller receives no flag at all.
  */
 export function buildChildEnvironment(
   env: Readonly<Record<string, string | undefined>>,
@@ -457,7 +461,7 @@ export function buildChildEnvironment(
     }
     result[name] = value;
   }
-  if (options.interactiveHost !== false) {
+  if (options.interactiveHost === true) {
     result[INTERACTIVE_HOST_ENV] = INTERACTIVE_HOST_ENV_VALUE;
   }
   return result;

@@ -62,20 +62,10 @@ export function renderToolNames(toolNames: readonly string[] = TOOL_NAMES): stri
 /** The usage text `--help` prints. */
 export function renderHelpText(version: string): string {
   const levels = LOG_LEVELS.join(' | ');
-  const limitVariables = [
-    CONFIG_VARIABLES.maxSessions,
-    CONFIG_VARIABLES.maxBufferedEvents,
-    CONFIG_VARIABLES.eventCapacity,
-    CONFIG_VARIABLES.maxRecordBytes,
-    CONFIG_VARIABLES.stderrTailBytes,
-    CONFIG_VARIABLES.maxPendingRequests,
-    CONFIG_VARIABLES.requestTimeoutMs,
-    CONFIG_VARIABLES.dialogTimeoutMs,
-    CONFIG_VARIABLES.maxPendingDialogs,
-    CONFIG_VARIABLES.maxSettledDialogs,
-    CONFIG_VARIABLES.maxDialogEvents,
-    CONFIG_VARIABLES.maxRetainedRuntimes,
-  ];
+  const nonLimitKeys = new Set(['gentleShellBin', 'logLevel', 'workspaceRoots']);
+  const limitVariables = Object.entries(CONFIG_VARIABLES)
+    .filter(([key]) => !nonLimitKeys.has(key))
+    .map(([, variable]) => variable);
   return `${SERVER_NAME} ${version}
 
 An MCP server that lets an MCP client drive Gentle Shell sessions over stdio.

@@ -306,7 +306,7 @@ describe('buildChildEnvironment', () => {
     };
     const snapshot = { ...host };
 
-    const env = buildChildEnvironment(host);
+    const env = buildChildEnvironment(host, { interactiveHost: true });
 
     expect(env).toMatchObject({
       PATH: '/usr/bin',
@@ -345,30 +345,39 @@ describe('buildChildEnvironment', () => {
   it('forces the capability flag to exactly 1 regardless of any host value', () => {
     for (const provided of ['0', '', 'true', 'yes']) {
       expect(
-        buildChildEnvironment({ [INTERACTIVE_HOST_ENV]: provided })[INTERACTIVE_HOST_ENV],
+        buildChildEnvironment({ [INTERACTIVE_HOST_ENV]: provided }, { interactiveHost: true })[
+          INTERACTIVE_HOST_ENV
+        ],
       ).toBe('1');
     }
   });
 
-  it('omits the capability flag for a non-RPC probe', () => {
-    const env = buildChildEnvironment(
-      { PATH: '/usr/bin', OPENAI_API_KEY: 'sk-test', GENTLE_SHELL_INTERACTIVE_HOST: '1' },
-      { interactiveHost: false },
-    );
+  it('omits the capability flag by default and for a non-RPC probe', () => {
+    const input = {
+      PATH: '/usr/bin',
+      OPENAI_API_KEY: 'sk-test',
+      GENTLE_SHELL_INTERACTIVE_HOST: '1',
+    };
 
-    expect(env).toEqual({ PATH: '/usr/bin', OPENAI_API_KEY: 'sk-test' });
-    expect(env).not.toHaveProperty(INTERACTIVE_HOST_ENV);
+    expect(buildChildEnvironment(input)).toEqual({ PATH: '/usr/bin', OPENAI_API_KEY: 'sk-test' });
+    expect(buildChildEnvironment(input, { interactiveHost: false })).toEqual({
+      PATH: '/usr/bin',
+      OPENAI_API_KEY: 'sk-test',
+    });
   });
 
   it('matches allow and deny names case-insensitively and honors Windows essentials', () => {
-    const env = buildChildEnvironment({
-      SystemRoot: 'C:\\Windows',
-      Path: 'C:\\Windows\\System32',
-      lc_ctype: 'UTF-8',
-      Gemini_API_Key: 'gemini-test',
-      node_options: '--inspect',
-      Gentle_MCP_Log_Level: 'debug',
-    });
+    const env = buildChildEnvironment(
+      {
+        SystemRoot: 'C:\\Windows',
+        Path: 'C:\\Windows\\System32',
+        lc_ctype: 'UTF-8',
+        Gemini_API_Key: 'gemini-test',
+        node_options: '--inspect',
+        Gentle_MCP_Log_Level: 'debug',
+      },
+      { interactiveHost: true },
+    );
 
     expect(env).toMatchObject({
       SystemRoot: 'C:\\Windows',

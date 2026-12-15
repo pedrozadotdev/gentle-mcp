@@ -14,6 +14,7 @@ import {
   renderHelpText,
   renderToolNames,
 } from '../src/cli.js';
+import { CONFIG_VARIABLES } from '../src/config.js';
 import { TOOL_NAMES } from '../src/mcp/tools/index.js';
 
 describe('classifyCliArgs', () => {
@@ -103,6 +104,10 @@ describe('renderHelpText', () => {
     expect(text).toContain('GENTLE_MCP_WORKSPACE_ROOTS');
     expect(text).toContain('GENTLE_MCP_MAX_SESSIONS');
     expect(text).toContain('GENTLE_MCP_MAX_PENDING_DIALOGS');
+    const nonLimits = new Set(['gentleShellBin', 'logLevel', 'workspaceRoots']);
+    for (const [key, variable] of Object.entries(CONFIG_VARIABLES)) {
+      if (!nonLimits.has(key)) expect(text).toContain(variable);
+    }
     expect(text).toContain('path list separator');
     expect(text).toContain('silent');
     expect(text).toContain('gentle_create_session');

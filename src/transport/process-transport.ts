@@ -624,7 +624,7 @@ export class ProcessTransport {
 
   /** `docs/security.md` §5.4: allow-listed host variables plus the forced flag. */
   #childEnvironment(): NodeJS.ProcessEnv {
-    return buildChildEnvironment(this.#environment);
+    return buildChildEnvironment(this.#environment, { interactiveHost: true });
   }
 
   #wire(child: ChildProcess): void {
