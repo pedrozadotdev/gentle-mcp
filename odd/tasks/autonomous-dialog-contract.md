@@ -41,7 +41,7 @@ through its own user channel, and the MCP server stays a passive transport adapt
 ## Tasks
 
 - T1 `docs/autonomous-dialog-contract.md`, `docs/architecture.md`, `docs/security.md`, `README.md` — S1–S11, S13–S16 — inline — `dddad15`
-- T2 `src/mcp/tools/dialogs.ts`, `src/mcp/schemas.ts`, `test/mcp-dialogs.test.ts` — S5–S12, S14–S16 — inline — code slice
+- T2 `src/mcp/dialog-contract.ts`, `src/mcp/tools/dialogs.ts`, `src/mcp/schemas.ts`, `test/mcp-dialogs.test.ts` — S5–S12, S14–S16 — inline — code slice `87a06e7` + fix commit
 - T3 verification: cheap gates + OCR per slice — S12–S16 — verify — pending
 
 ## Log
@@ -60,3 +60,13 @@ through its own user channel, and the MCP server stays a passive transport adapt
 - L4 (evidence, checks): `pnpm format:check`, `pnpm lint`, `pnpm typecheck`, `pnpm test` (656 tests
   over 37 files), `pnpm build`, and `npx fallow audit` pass after T2 tests. The docs-only commit
   `dddad15` skipped OCR per the instruction for docs/feature-document commits.
+- L5 (evidence, OCR pass 1 on `87a06e7`): 177s, 2 findings, both verified and fixed in the fix
+  commit. Low: the answer description's "an exact opaque token" wording implied an exact token
+  might be acceptable; reworded to "Never substitute a closed provider consent/authorization option
+  or invent an opaque option token; pass the exact advertised option label instead." Medium: the
+  escalation/consent policy prose was duplicated across four tool descriptions and the answer
+  schema with drifting wording; extracted shared constants into `src/mcp/dialog-contract.ts` and
+  reused them from the tool descriptions and schema, updating the description test to the shared
+  wording. Analysis noted the change is advisory guidance only (no wire/validation behavior
+  change) and controller compliance remains outside the server boundary. Cheap gates rerun green
+  after the fix.

@@ -18,6 +18,12 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 
 import type { DialogAnswer } from '../../events/dialog-frame.js';
+import {
+  DIALOG_AUTONOMOUS_POLICY,
+  DIALOG_EXACT_OPTION_POLICY,
+  DIALOG_GENERIC_PROMPT_POLICY,
+  DIALOG_PASSIVE_BOUNDARY,
+} from '../dialog-contract.js';
 import type { DialogAnswerResult, DialogView } from '../../events/dialog-registry.js';
 import { DialogError } from '../../events/errors.js';
 import type { ToolContext } from '../context.js';
@@ -178,8 +184,7 @@ export function registerDialogTools(server: McpServer, context: ToolContext): vo
     'gentle_get_pending_dialogs',
     {
       title: 'List pending session dialogs',
-      description:
-        "List the dialogs this session is waiting on, in arrival order, with their options, context, metadata, incarnation, deadline, and lifecycle state. This server is a passive transport adapter: it never answers, classifies, or auto-approves a dialog. Routine in-scope technical/implementation/testing/low-risk reversible questions are for the external controller to answer itself; user preferences, missing requirements, secrets, provider consent, maintenance or deployment approval, destructive actions, and out-of-scope decisions must be escalated by the controller through its own channel. An empty list means no question reached this session's pending table; a question the session refused (an unsupported method, a full table) is reported only on its own dialog event queue, which no tool exposes, so an empty list is not proof the child is running freely.",
+      description: `List the dialogs this session is waiting on, in arrival order, with their options, context, metadata, incarnation, deadline, and lifecycle state. ${DIALOG_PASSIVE_BOUNDARY} ${DIALOG_AUTONOMOUS_POLICY} An empty list means no question reached this session's pending table; a question the session refused (an unsupported method, a full table) is reported only on its own dialog event queue, which no tool exposes, so an empty list is not proof the child is running freely.`,
       inputSchema: { sessionId: sessionIdSchema },
     },
     async ({ sessionId }) =>
@@ -200,8 +205,7 @@ export function registerDialogTools(server: McpServer, context: ToolContext): vo
     'gentle_get_dialog',
     {
       title: 'Read one session dialog',
-      description:
-        'Read one dialog by id, whether it is still pending or already settled, including its exact title, message, options, context, metadata, incarnation, deadline, and delivered answer. Options are the exact labels the child advertised: never fabricate an opaque choice token or substitute a label. The server preserves this provenance but never decides the answer. An id this session does not hold is refused.',
+      description: `Read one dialog by id, whether it is still pending or already settled, including its exact title, message, options, context, metadata, incarnation, deadline, and delivered answer. Options are the exact labels the child advertised. ${DIALOG_EXACT_OPTION_POLICY} The server preserves this provenance but never decides the answer. An id this session does not hold is refused.`,
       inputSchema: { sessionId: sessionIdSchema, dialogId: dialogIdSchema },
     },
     async ({ sessionId, dialogId }) =>
@@ -215,8 +219,7 @@ export function registerDialogTools(server: McpServer, context: ToolContext): vo
     'gentle_answer_dialog',
     {
       title: 'Answer a session dialog',
-      description:
-        'Deliver one answer to a pending dialog: kind "value" for a selection or typed text, kind "confirm" for a confirmation, kind "cancel" to dismiss it. The external controller decides: route routine in-scope technical/implementation/testing/low-risk reversible questions autonomously without involving a human, and escalate preferences, missing requirements, secrets/credentials, provider consent, maintenance authorization, production deploys, destructive/irreversible actions, or out-of-scope choices through the controller\'s own channel. Classify generic select/confirm prompts before answering; never fabricate a closed provider consent/authorization option or an exact opaque token, and pass the exact advertised option label instead. For a select, the value must match one advertised label; answer kinds must match the method and are never reinterpreted. This server only transports the answer, never decides, defaults, or auto-approves one. Pass the `incarnation` you read with the dialog: it is redeemed once, and an answer carrying a stale one is refused instead of being applied to a dialog the child reused. Exactly one answer is accepted per dialog and the resulting dialog state is reported. The top-level `outcome` is the delivery verdict: "sent" the answer was written, "unknown" it may never have reached the child and must not be replayed blindly.',
+      description: `Deliver one answer to a pending dialog: kind "value" for a selection or typed text, kind "confirm" for a confirmation, kind "cancel" to dismiss it. The external controller decides: ${DIALOG_AUTONOMOUS_POLICY} ${DIALOG_GENERIC_PROMPT_POLICY} ${DIALOG_EXACT_OPTION_POLICY} For a select, the value must match one advertised label; answer kinds must match the method and are never reinterpreted. This server only transports the answer, never decides, defaults, or auto-approves one. Pass the \`incarnation\` you read with the dialog: it is redeemed once, and an answer carrying a stale one is refused instead of being applied to a dialog the child reused. Exactly one answer is accepted per dialog and the resulting dialog state is reported. The top-level \`outcome\` is the delivery verdict: "sent" the answer was written, "unknown" it may never have reached the child and must not be replayed blindly.`,
       inputSchema: {
         sessionId: sessionIdSchema,
         dialogId: dialogIdSchema,

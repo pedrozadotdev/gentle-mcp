@@ -725,7 +725,7 @@ describe('autonomous dialog contract and consent boundaries', () => {
     expect(pending).toContain('passive transport adapter');
     expect(pending).toContain('external controller');
     expect(read).toContain('exact labels');
-    expect(read).toContain('fabricate');
+    expect(read).toContain('invent an opaque option token');
     expect(answer).toContain('without involving a human');
     expect(answer).toContain('provider consent');
     expect(answer).toContain('never decides');
