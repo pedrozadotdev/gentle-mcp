@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import { DesktopRpcError } from '../src/desktop/errors.js';
 import {
   MAX_DIAGNOSTIC_MESSAGE_CHARS,
   REDACTED,
@@ -17,6 +18,9 @@ const ENVIRONMENT = {
   OPENAI_API_KEY: 'sk-env-secret-value',
   DATABASE_URL: 'postgres://operator:dbpass@localhost/app',
   SECRET_TOKEN: 'host-sentinel-token',
+  SSH_AUTH_SOCK: '/tmp/ssh-agent-nonsecret-path',
+  XAUTHORITY: '/tmp/xauthority-nonsecret-path',
+  DBUS_SESSION_BUS_ADDRESS: 'unix:path=/tmp/dbus-nonsecret',
   LANG: 'en_US.UTF-8',
 };
 
@@ -42,7 +46,10 @@ describe('createRedactor', () => {
         'Bearer bearer-token-456',
         'https://user:password@example.test/path',
         'api_key=key-value-789',
-        'token: inline-secret-000',
+        'OPENAI_API_KEY=opaque-env-secret',
+        'MY_SECRET_TOKEN=my-secret-value',
+        'x_auth_token: inline-secret-000',
+        'token: inline-token-111',
         'leak ghp_abcdefghijklmnopqrstuvwxyz and sk-abcdefghijklmnop',
       ].join('\n'),
     );
@@ -51,7 +58,10 @@ describe('createRedactor', () => {
     expect(redacted).not.toContain('bearer-token-456');
     expect(redacted).not.toContain('password@');
     expect(redacted).not.toContain('key-value-789');
+    expect(redacted).not.toContain('opaque-env-secret');
+    expect(redacted).not.toContain('my-secret-value');
     expect(redacted).not.toContain('inline-secret-000');
+    expect(redacted).not.toContain('inline-token-111');
     expect(redacted).not.toContain('ghp_abcdefghijklmnopqrstuvwxyz');
     expect(redacted).not.toContain('sk-abcdefghijklmnop');
     expect(redacted).toContain('[redacted]');
@@ -61,13 +71,16 @@ describe('createRedactor', () => {
     const redactor = createRedactor(ENVIRONMENT);
 
     const redacted = redactor.redactText(
-      'failed with host-sentinel-token and sk-env-secret-value while LANG is en_US.UTF-8',
+      'failed with host-sentinel-token and sk-env-secret-value while LANG is en_US.UTF-8; paths /tmp/ssh-agent-nonsecret-path /tmp/xauthority-nonsecret-path unix:path=/tmp/dbus-nonsecret',
     );
 
     expect(redacted).not.toContain('host-sentinel-token');
     expect(redacted).not.toContain('sk-env-secret-value');
     expect(redacted).toContain('[redacted]');
     expect(redacted).toContain('en_US.UTF-8');
+    expect(redacted).toContain('/tmp/ssh-agent-nonsecret-path');
+    expect(redacted).toContain('/tmp/xauthority-nonsecret-path');
+    expect(redacted).toContain('unix:path=/tmp/dbus-nonsecret');
   });
 
   it('leaves ordinary diagnostic text readable', () => {
@@ -96,10 +109,13 @@ describe('createRedactor', () => {
     expect(fields['count']).toBe(3);
     expect(fields['nested']).toBe('[omitted]');
     expect(String(fields['long'])).not.toContain('x'.repeat(600));
+
+    const shorter = redactor.redactFields({ long: 'x'.repeat(50) }, 10);
+    expect(String(shorter['long'])).toBe('xxxxxxxxxx… (50 chars)');
   });
 
   it('truncates describeRecord with the full character count', () => {
-    const redactor = createRedactor();
+    const redactor = createRedactor(ENVIRONMENT);
 
     const described = redactor.describeRecord(
       `{"token":"raw-secret","pad":"${'y'.repeat(100)}"}`,
@@ -109,6 +125,18 @@ describe('createRedactor', () => {
     expect(described).not.toContain('raw-secret');
     expect(described).toContain('chars)');
     expect(described.length).toBeLessThan(80);
+  });
+
+  it('applies textual patterns and env secrets to raw record previews', () => {
+    const redactor = createRedactor(ENVIRONMENT);
+    const raw =
+      'Authorization: Bearer raw-header-token; postgres://u:raw-password@host/db OPENAI_API_KEY=raw-key-value host-sentinel-token';
+
+    expect(redactor.describeRecord(raw, 2048)).not.toMatch(
+      /raw-header-token|raw-password|raw-key-value|host-sentinel-token/,
+    );
+    const line = redactor.redactText(raw);
+    expect(line).not.toMatch(/raw-header-token|raw-password|raw-key-value|host-sentinel-token/);
   });
 });
 
@@ -158,6 +186,23 @@ describe('formatDiagnostic', () => {
     expect(record['level']).toBe('info');
     expect(record['sessionId']).toBe('sess-real');
     expect(record['correlationId']).toBe('corr-real');
+  });
+
+  it('redacts child-supplied correlation identifiers and threads maxFieldChars to extras', () => {
+    const record = formatDiagnosticRecord(
+      'warn',
+      'message',
+      {
+        sessionId: 'sess-1',
+        correlationId: 'Bearer child-token-123',
+        detail: 'a'.repeat(50),
+      },
+      { redactor: createRedactor(), maxFieldChars: 24 },
+    );
+
+    expect(String(record['correlationId'])).not.toContain('child-token-123');
+    expect(String(record['correlationId'])).toContain('[redacted]');
+    expect(record['detail']).toBe(`${'a'.repeat(24)}… (50 chars)`);
   });
 });
 
@@ -241,5 +286,29 @@ describe('tool error redaction', () => {
     expect(parsed.error.message).toContain('[redacted]');
     expect(text).not.toContain('secret-token-123');
     expect(text).not.toContain('sk-inline-999');
+  });
+
+  it('redacts child-derived remoteCode and capability entries', () => {
+    const result = toolErrorResult(
+      new DesktopRpcError({
+        code: 'remote_error',
+        message: 'failed',
+        remoteCode: 'OPENAI_API_KEY=remote-secret-value',
+        method: 'capabilities',
+        capabilities: {
+          state: 'ready',
+          methods: ['Bearer method-token-123'],
+          events: ['token=event-secret-456', 'normal_event'],
+        },
+      }),
+    );
+    const parsed = result.structuredContent as {
+      error: { remoteCode: string; capabilities: { methods: string[]; events: string[] } };
+    };
+
+    expect(parsed.error.remoteCode).not.toContain('remote-secret-value');
+    expect(parsed.error.capabilities.methods.join(' ')).not.toContain('method-token-123');
+    expect(parsed.error.capabilities.events.join(' ')).not.toContain('event-secret-456');
+    expect(parsed.error.capabilities.events).toContain('normal_event');
   });
 });

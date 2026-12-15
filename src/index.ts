@@ -44,6 +44,9 @@ const SERVER_VERSION = '0.0.0';
  */
 let configuredLevel: LogLevel | null = null;
 
+/** One redactor instance shared by log lines and MCP error envelopes. */
+const redactor = createRedactor(process.env);
+
 /** Structured JSON-lines diagnostic sink on stderr, redacted and level-gated. */
 const log = createStructuredLogger({
   write: (line) => {
@@ -51,7 +54,7 @@ const log = createStructuredLogger({
   },
   configuredLevel: () => configuredLevel,
   component: SERVER_NAME,
-  environment: process.env,
+  redactor,
 });
 
 /** One sentence describing one failure, safe to write to stderr. */
@@ -171,7 +174,7 @@ async function main(): Promise<void> {
     runtimes,
     log,
     version: SERVER_VERSION,
-    redactor: createRedactor(process.env),
+    redactor,
   });
   const transport = new StdioServerTransport();
 

@@ -17,7 +17,7 @@ export interface ToolContext {
   /** The stderr diagnostic sink. Never stdout: it belongs to the MCP protocol. */
   readonly log: RuntimeLog;
   /** Redactor for error messages that may carry child-provided text. */
-  readonly redactor?: Redactor;
+  readonly redactor: Redactor;
 }
 
 /** One sentence for a failure that reached the server instead of a client. */

@@ -61,11 +61,11 @@ import {
 /** Default per-request deadline, matching the transport's own default. */
 export const DEFAULT_DESKTOP_REQUEST_TIMEOUT_MS = 60_000;
 /** Default bound on calls in flight; the transport's correlator uses the same one. */
-const DEFAULT_DESKTOP_MAX_PENDING_REQUESTS = 64;
+export const DEFAULT_DESKTOP_MAX_PENDING_REQUESTS = 64;
 /** How many settled request ids are remembered to recognise a late reply. */
-const DESKTOP_SETTLED_ID_MEMORY = 1024;
+export const DESKTOP_SETTLED_ID_MEMORY = 1024;
 /** Prefix of the ids this client mints. */
-const DEFAULT_DESKTOP_REQUEST_ID_PREFIX = 'desktop';
+export const DEFAULT_DESKTOP_REQUEST_ID_PREFIX = 'desktop';
 
 /** Log levels, matching the transport's. */
 export type DesktopLogLevel = 'debug' | 'info' | 'warn' | 'error';

@@ -47,41 +47,61 @@ const MAX_ENVIRONMENT_VALUES = 512;
 /** Longest value substituted from the environment; longer values are still matched in full. */
 const MIN_ENVIRONMENT_VALUE_LENGTH = 4;
 
-/** Names whose environment values are treated as secrets. */
+/**
+ * Names whose environment values are treated as secrets.
+ *
+ * Matched on underscore-delimited segments so non-secret variables such as
+ * `SSH_AUTH_SOCK`, `XAUTHORITY`, or `DBUS_SESSION_BUS_ADDRESS` are not turned
+ * into global substitution secrets.
+ */
 const SENSITIVE_ENV_NAME =
-  /(?:API_?KEY|ACCESS_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|AUTH|COOKIE|SESSION|PRIVATE|BEARER|DSN|DATABASE_URL|CONNECTION_STRING)/i;
+  /(?:^|_)(?:API_?KEY|ACCESS_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|CREDENTIALS?|AUTH_?TOKEN|SESSION_?TOKEN|COOKIE|PRIVATE_?KEY|BEARER|DSN|DATABASE_URL|CONNECTION_STRING)(?:_|$)/i;
 
 /** Member names whose JSON values are redacted in raw text. */
 const CREDENTIAL_JSON_MEMBER =
   /("(?:api[_-]?key|apiKey|token|access[_-]?token|accessToken|refresh[_-]?token|refreshToken|session[_-]?token|sessionToken|secret|client[_-]?secret|clientSecret|password|passwd|passphrase|authorization|credential|credentials|cookie|private[_-]?key|privateKey|prompt|steer|dialog[_-]?answer)"\s*:\s*)"(?:[^"\\]|\\.)*"/gi;
 
 /** Authorization- and cookie-style header values up to the end of the line/semicolon. */
-const HEADER_VALUE = /\b(authorization|cookie|set-cookie|x-api-key|api-key)\s*([:=])\s*[^\r\n;]+/gi;
+const HEADER_VALUE =
+  /(?<![A-Za-z0-9])(authorization|cookie|set-cookie|x-api-key|api-key)\s*([:=])\s*[^\r\n;]+/gi;
 
 /** Standalone bearer tokens. */
 const BEARER_TOKEN = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
 
 /** Credentials embedded in a URL (`scheme://user:pass@host`). */
-const URL_USERINFO = /\b([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+)(?::([^/\s@]+))?@/gi;
+const URL_USERINFO = /(?<![A-Za-z0-9])([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+)(?::([^/\s@]+))?@/gi;
 
 /** `name=value` and `name: value` forms for credential-like names (quoted or not). */
 const CREDENTIAL_KEY_VALUE =
-  /\b(api[_-]?key|access[_-]?key|token|secret|password|passwd|passphrase|authorization|cookie|private[_-]?key|client[_-]?secret|prompt|steer|dialog[_-]?answer)\s*([:=])\s*("[^"]*"|'[^']*'|[^\s&;,]+)/gi;
+  /(?<![A-Za-z0-9])(api[_-]?key|access[_-]?key|token|secret|password|passwd|passphrase|authorization|cookie|private[_-]?key|client[_-]?secret|prompt|steer|dialog[_-]?answer)\s*([:=])\s*("[^"]*"|'[^']*'|[^\s&;,]+)/gi;
 
 /** Known provider token shapes, even when no key name accompanies them. */
 const KNOWN_TOKEN_SHAPE =
-  /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|AKIA[0-9A-Z]{12,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{8,})\b/g;
+  /(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|AKIA[0-9A-Z]{12,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{8,})(?![A-Za-z0-9])/g;
 
 /** Field names that must never carry a value into structured output. */
 const SENSITIVE_FIELD_NAME =
   /(?:api[_-]?key|token|secret|password|passwd|passphrase|authorization|cookie|credential|private[_-]?key|prompt|steer|dialog[_-]?answer)/i;
 
 /** Reserved top-level keys the formatter writes itself. */
-const RESERVED_KEYS = new Set(['timestamp', 'level', 'message', 'component', 'sessionId']);
+const RESERVED_KEYS = new Set([
+  'timestamp',
+  'level',
+  'message',
+  'component',
+  'sessionId',
+  'correlationId',
+]);
 
-/** Replaces the value of every credential-looking JSON member with `[redacted]`. */
+/**
+ * Applies all textual redaction patterns to a raw child record.
+ *
+ * The JSON-member pattern is only one case: malformed stdout can also carry
+ * headers, bearer tokens, URL userinfo, credential assignments, or provider
+ * token shapes, and every one of them must be redacted before a preview.
+ */
 export function redactRawRecord(raw: string): string {
-  return raw.replace(CREDENTIAL_JSON_MEMBER, `$1"${REDACTED}"`);
+  return redactPatterns(raw);
 }
 
 /** Truncates text to `maxChars` Unicode code points, preserving the full length as a suffix. */
@@ -106,12 +126,13 @@ function redactFieldValue(
   name: string,
   value: unknown,
   secretValues: readonly string[],
+  maxChars: number,
 ): DiagnosticValue | undefined {
   if (SENSITIVE_FIELD_NAME.test(name)) {
     return REDACTED;
   }
   if (typeof value === 'string') {
-    return truncateText(redactWithSecrets(value, secretValues), MAX_DIAGNOSTIC_FIELD_CHARS);
+    return truncateText(redactWithSecrets(value, secretValues), maxChars);
   }
   if (typeof value === 'number' || typeof value === 'boolean' || value === null) {
     return value;
@@ -173,7 +194,10 @@ export interface Redactor {
   /** Redacts patterns and exact sensitive environment values from free text. */
   redactText(text: string): string;
   /** Sanitizes structured fields, dropping non-scalar values. */
-  redactFields(fields: DiagnosticFields | undefined): Record<string, unknown>;
+  redactFields(
+    fields: DiagnosticFields | undefined,
+    maxFieldChars?: number,
+  ): Record<string, unknown>;
   /** Redacts a raw JSON-ish record and truncates it for a diagnostic preview. */
   describeRecord(raw: string, maxChars?: number): string;
 }
@@ -190,7 +214,10 @@ export function createRedactor(
     redactText(text: string): string {
       return redactWithSecrets(text, secrets);
     },
-    redactFields(fields: DiagnosticFields | undefined): Record<string, unknown> {
+    redactFields(
+      fields: DiagnosticFields | undefined,
+      maxFieldChars: number = MAX_DIAGNOSTIC_FIELD_CHARS,
+    ): Record<string, unknown> {
       const result: Record<string, unknown> = {};
       if (fields === undefined) {
         return result;
@@ -199,7 +226,7 @@ export function createRedactor(
         if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(name)) {
           continue;
         }
-        const redacted = redactFieldValue(name, value, secrets);
+        const redacted = redactFieldValue(name, value, secrets, maxFieldChars);
         if (redacted !== undefined) {
           result[name] = redacted;
         }
@@ -207,7 +234,7 @@ export function createRedactor(
       return result;
     },
     describeRecord(raw: string, maxChars: number = MAX_DIAGNOSTIC_FIELD_CHARS): string {
-      return truncateText(redactRawRecord(raw), maxChars);
+      return truncateText(redactWithSecrets(raw, secrets), maxChars);
     },
   };
 }
@@ -240,19 +267,17 @@ export function formatDiagnosticRecord(
     record['component'] = truncateText(redactor.redactText(fields.component), maxFieldChars);
   }
   if (typeof fields.sessionId === 'string') {
-    record['sessionId'] = truncateText(fields.sessionId, maxFieldChars);
+    record['sessionId'] = truncateText(redactor.redactText(fields.sessionId), maxFieldChars);
   }
   if (typeof fields.correlationId === 'string') {
-    record['correlationId'] = truncateText(fields.correlationId, maxFieldChars);
+    record['correlationId'] = truncateText(
+      redactor.redactText(fields.correlationId),
+      maxFieldChars,
+    );
   }
-  const extras = redactor.redactFields(fields);
+  const extras = redactor.redactFields(fields, maxFieldChars);
   for (const [name, value] of Object.entries(extras)) {
-    if (
-      RESERVED_KEYS.has(name) ||
-      name === 'sessionId' ||
-      name === 'correlationId' ||
-      name === 'component'
-    ) {
+    if (RESERVED_KEYS.has(name)) {
       continue;
     }
     record[name] = value;

@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
+  DEFAULT_DESKTOP_MAX_PENDING_REQUESTS,
+  DEFAULT_DESKTOP_REQUEST_ID_PREFIX,
   DEFAULT_DESKTOP_REQUEST_TIMEOUT_MS,
   DESKTOP_RPC_SCHEMA,
+  DESKTOP_SETTLED_ID_MEMORY,
   DESKTOP_SNAPSHOT_SECTIONS,
   DesktopRpcClient,
   DesktopRpcError,
@@ -243,6 +246,14 @@ function createTrackedSignal(script?: (readIndex: number) => boolean): TrackedSi
 afterEach(async () => {
   await Promise.all(createdClient.splice(0).map(async (client) => client.close()));
   await Promise.all(createdTransport.splice(0).map(async (transport) => transport.shutdown()));
+});
+
+describe('DesktopRpcClient documented defaults', () => {
+  it('keeps the public pending, settled-id and request-id defaults stable', () => {
+    expect(DEFAULT_DESKTOP_MAX_PENDING_REQUESTS).toBe(64);
+    expect(DESKTOP_SETTLED_ID_MEMORY).toBe(1024);
+    expect(DEFAULT_DESKTOP_REQUEST_ID_PREFIX).toBe('desktop');
+  });
 });
 
 describe('DesktopRpcClient capability discovery', () => {

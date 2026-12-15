@@ -32,6 +32,8 @@
  * Diagnostics go to stderr only; stdout carries protocol records only.
  */
 
+import { Buffer } from 'node:buffer';
+
 const argv = process.argv.slice(2);
 const ignoreSignals = argv.includes('--ignore-signals');
 const rejectCommands = argv.includes('--reject');
@@ -238,10 +240,19 @@ function handle(command) {
       respond(command, { count: uiAnswers.length, answers: [...uiAnswers] });
       return;
 
-    case 'stderr':
-      process.stderr.write(command.text ?? 'diagnostic line\n');
+    case 'stderr': {
+      const text = command.text ?? 'diagnostic line\n';
+      if (command.split === true) {
+        const bytes = Buffer.from(text, 'utf8');
+        const at = Math.min(Number(command.splitAt ?? Math.floor(bytes.length / 2)), bytes.length);
+        process.stderr.write(bytes.subarray(0, at));
+        setTimeout(() => process.stderr.write(bytes.subarray(at)), 10);
+      } else {
+        process.stderr.write(text);
+      }
       respond(command, null);
       return;
+    }
 
     case 'silent':
       return;

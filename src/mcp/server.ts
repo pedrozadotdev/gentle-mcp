@@ -26,7 +26,7 @@ export interface GentleMcpServerOptions {
   /** The version reported in the MCP handshake. */
   readonly version: string;
   /** Redactor for error messages that may carry child-provided text. */
-  readonly redactor?: Redactor;
+  readonly redactor: Redactor;
 }
 
 /**
@@ -40,7 +40,7 @@ export function createGentleMcpServer(options: GentleMcpServerOptions): McpServe
   registerTools(server, {
     runtimes: options.runtimes,
     log: options.log,
-    ...(options.redactor === undefined ? {} : { redactor: options.redactor }),
+    redactor: options.redactor,
   });
   return server;
 }

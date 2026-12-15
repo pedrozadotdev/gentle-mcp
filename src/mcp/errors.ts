@@ -64,11 +64,26 @@ function errorResult(body: ToolErrorBody): CallToolResult {
   };
 }
 
-/** Redacts a tool error message before it reaches MCP content or logs. */
+/** Redacts child-derived text fields before an error body reaches MCP content or logs. */
 function redactBody(body: ToolErrorBody, redactor: Redactor): ToolErrorBody {
+  const bounded = (text: string, limit: number = MAX_DIAGNOSTIC_MESSAGE_CHARS): string =>
+    truncateText(redactor.redactText(text), limit);
   return {
     ...body,
-    message: truncateText(redactor.redactText(body.message), MAX_DIAGNOSTIC_MESSAGE_CHARS),
+    message: bounded(body.message),
+    ...(body.sessionId === undefined ? {} : { sessionId: bounded(body.sessionId, 512) }),
+    ...(body.dialogId === undefined ? {} : { dialogId: bounded(body.dialogId, 512) }),
+    ...(body.method === undefined ? {} : { method: bounded(body.method, 512) }),
+    ...(body.remoteCode === undefined ? {} : { remoteCode: bounded(body.remoteCode, 512) }),
+    ...(body.capabilities === undefined
+      ? {}
+      : {
+          capabilities: {
+            state: body.capabilities.state,
+            methods: body.capabilities.methods.map((method) => bounded(method, 512)),
+            events: body.capabilities.events.map((event) => bounded(event, 512)),
+          },
+        }),
   };
 }
 

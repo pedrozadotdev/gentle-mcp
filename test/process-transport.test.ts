@@ -1030,6 +1030,50 @@ describe('ProcessTransport purity', () => {
 
     await transport.shutdown();
   });
+
+  it('redacts a secret split across stderr chunks and preserves split UTF-8', async () => {
+    const { transport, events } = createHarness({
+      environment: { PATH: process.env.PATH, SECRET_TOKEN: 'split-secret-value-123' },
+    });
+    await transport.start();
+
+    const secretText = 'value split-secret-value-123 says hello\n';
+    const secretSplitAt = Buffer.byteLength('value split-sec', 'utf8');
+    await transport.request({
+      id: 'split-secret-stderr',
+      type: 'stderr',
+      text: secretText,
+      split: true,
+      splitAt: secretSplitAt,
+    });
+    await expect
+      .poll(() => events.flatMap((event) => (event.kind === 'stderr' ? [event.text] : [])).join(''))
+      .toContain('hello');
+
+    const emojiText = 'emoji ✓ done\n';
+    const emojiSplitAt = Buffer.byteLength('emoji ', 'utf8') + 1;
+    await transport.request({
+      id: 'split-emoji-stderr',
+      type: 'stderr',
+      text: emojiText,
+      split: true,
+      splitAt: emojiSplitAt,
+    });
+    await expect
+      .poll(() => events.flatMap((event) => (event.kind === 'stderr' ? [event.text] : [])).join(''))
+      .toContain('done');
+
+    const exposed = events
+      .flatMap((event) => (event.kind === 'stderr' ? [event.text] : []))
+      .join('');
+    expect(exposed).toContain('[redacted]');
+    expect(exposed).not.toContain('split-secret-value-123');
+    expect(exposed).toContain('✓');
+    expect(transport.stderrTail().text).not.toContain('split-secret-value-123');
+    expect(transport.stderrTail().text).toContain('✓');
+
+    await transport.shutdown();
+  });
 });
 
 describe('ProcessTransport defaults', () => {

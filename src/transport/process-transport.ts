@@ -28,12 +28,13 @@
  * (`docs/protocols.md:451`, `:452`).
  */
 import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 
 import { buildChildEnvironment, INTERACTIVE_HOST_ENV } from '../config.js';
 import { createRedactor } from '../diagnostics.js';
 import type { DiagnosticFields, Redactor } from '../diagnostics.js';
 import { TransportError } from './errors.js';
-import { JsonlReader, describeRawRecord, encodeRecord } from './jsonl.js';
+import { JsonlReader, encodeRecord } from './jsonl.js';
 import { RequestCorrelator } from './request-correlator.js';
 import { StderrTail } from './stderr-tail.js';
 import { Subscribers } from './subscribers.js';
@@ -66,6 +67,12 @@ export const DEFAULT_SHUTDOWN_GRACE_MS = 5_000;
 
 /** How long each signal escalation waits for the child to die (`docs/architecture.md:396`). */
 export const DEFAULT_KILL_GRACE_MS = 5_000;
+
+/** Maximum pending stderr text before a newline is seen, in characters. */
+const MAX_PENDING_STDERR_CHARS = 16_384;
+
+/** Carry kept when flushing an oversized unterminated stderr chunk. */
+const STDERR_REDACTION_CARRY_CHARS = 1_024;
 
 /**
  * Where the child is in its transport lifecycle (`docs/architecture.md:153`).
@@ -276,7 +283,10 @@ export class ProcessTransport {
   readonly #correlator: RequestCorrelator;
   readonly #reader: JsonlReader;
   readonly #stderr: StderrTail;
+  readonly #stderrDecoder = new StringDecoder('utf8');
   readonly #subscribers: Subscribers<TransportEvent>;
+  #stderrPending = '';
+  #stderrEnded = false;
   /** Signals sent over the transport's whole lifetime, in order. */
   readonly #signals: NodeJS.Signals[] = [];
   /** Callbacks waiting for an exit observation, used by shutdown only. */
@@ -662,6 +672,12 @@ export class ProcessTransport {
     child.stderr?.on('data', (chunk: Buffer) => {
       this.#onStderr(chunk);
     });
+    child.stderr?.on('end', () => {
+      this.#flushStderrPending(true);
+    });
+    child.stderr?.on('close', () => {
+      this.#flushStderrPending(true);
+    });
 
     // A stream error is reported, never thrown: an escaping 'error' event would
     // take the whole server down on a child that merely died first.
@@ -799,7 +815,7 @@ export class ProcessTransport {
           this.#log(
             'debug',
             `late or unknown response ${JSON.stringify(correlation.id)} discarded`,
-            typeof correlation.id === 'string' ? { correlationId: correlation.id } : {},
+            { correlationId: correlation.id },
           );
         }
         if (correlation.kind === 'matched') {
@@ -812,7 +828,10 @@ export class ProcessTransport {
       }
 
       case 'invalid':
-        this.#log('error', `protocol desync: ${event.reason} in ${describeRawRecord(event.raw)}`);
+        this.#log(
+          'error',
+          `protocol desync: ${event.reason} in ${this.#redactor.describeRecord(event.raw)}`,
+        );
         this.#desync('protocol_desync', event.reason, event.raw);
         return;
 
@@ -887,13 +906,56 @@ export class ProcessTransport {
   }
 
   #onStderr(chunk: Buffer): void {
-    // Redact credential-looking values and exact sensitive host environment
-    // values before exposing child stderr through the event, bounded tail, or
-    // exit snapshot. The size diagnostic keeps reporting the original bytes.
-    const text = this.#redactor.redactText(chunk.toString('utf8'));
-    this.#stderr.append(text);
+    this.#stderrPending += this.#stderrDecoder.write(chunk);
+    this.#flushStderrPending(false);
     this.#log('debug', `child stderr: ${chunk.length} bytes`);
-    this.#emit({ kind: 'stderr', text });
+  }
+
+  /**
+   * Redacts and emits complete stderr lines, keeping a bounded carry for an
+   * unterminated line so a secret or multi-byte code point split across chunks
+   * is still redacted and decoded intact. The final call flushes the decoder
+   * and any remaining text before the exit snapshot is built.
+   */
+  #flushStderrPending(final: boolean): void {
+    while (true) {
+      const newline = this.#stderrPending.indexOf('\n');
+      if (newline === -1) {
+        break;
+      }
+      const line = this.#stderrPending.slice(0, newline + 1);
+      this.#stderrPending = this.#stderrPending.slice(newline + 1);
+      this.#emitStderrText(line);
+    }
+
+    if (final) {
+      if (!this.#stderrEnded) {
+        this.#stderrEnded = true;
+        this.#stderrPending += this.#stderrDecoder.end();
+      }
+      if (this.#stderrPending !== '') {
+        const tail = this.#stderrPending;
+        this.#stderrPending = '';
+        this.#emitStderrText(tail);
+      }
+      return;
+    }
+
+    while (this.#stderrPending.length > MAX_PENDING_STDERR_CHARS) {
+      const cut = this.#stderrPending.length - STDERR_REDACTION_CARRY_CHARS;
+      const piece = this.#stderrPending.slice(0, cut);
+      this.#stderrPending = this.#stderrPending.slice(cut);
+      this.#emitStderrText(piece);
+    }
+  }
+
+  #emitStderrText(text: string): void {
+    const redacted = this.#redactor.redactText(text);
+    if (redacted === '') {
+      return;
+    }
+    this.#stderr.append(redacted);
+    this.#emit({ kind: 'stderr', text: redacted });
   }
 
   #handleExit(code: number | null, signal: NodeJS.Signals | null): void {
@@ -925,6 +987,7 @@ export class ProcessTransport {
     }
 
     this.#settleStart?.(outcome);
+    this.#flushStderrPending(true);
     this.#emit({ kind: 'exit', exit, stderr: this.#stderr.snapshot(), state: this.#state });
 
     for (const watcher of [...this.#exitWatchers]) {
