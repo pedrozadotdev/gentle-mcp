@@ -1,10 +1,12 @@
 /**
  * Background job tools (issue #8, S1, S4, S15).
  *
- * Jobs are the child's, so these tools forward the read-only Desktop RPC methods
- * and report the child's answer under `data`. No job is started, stopped, or
- * polled by this server, and no empty list is invented when the child has no jobs
- * owner — that case reaches the caller as `jobs_unavailable`.
+ * Jobs are the child's, so these tools forward the documented Desktop RPC methods
+ * and report the child's answer under `data`: reading the list and output, plus
+ * the single explicit state-changing action `cancel_job`. No job is started by
+ * this server, no job is polled internally, and no empty list is invented when
+ * the child has no jobs owner — that case reaches the caller as
+ * `jobs_unavailable`.
  *
  * `cancel_job` asks the child to cancel one job and reports the post-action state
  * the child returned; it never fabricates a cancellation the child did not

@@ -31,7 +31,7 @@ export function registerInspectionTools(server: McpServer, context: ToolContext)
     {
       title: 'Read one configuration store',
       description:
-        'Read one named configuration store from the child, such as profiles, models, subagents, mcp, or pin settings. Only the documented read-only stores are accepted; an unknown store is refused before anything is sent. Desktop RPC method `get_config`.',
+        "Read one named configuration store from the child. `store` must be one of: profiles, models, profile_fallbacks, subagents, pins, managed_assets, persona, banner, notifications, mcp, pi_settings, claude_bridge. Returns the child's bounded answer under `data`; the child projects safe fields (for example mcp omits env, headers, URLs, and auth values), but configuration text is still the user's own data, so treat it as sensitive and do not forward it blindly. An unknown store is refused before anything is sent. Desktop RPC method `get_config`.",
       inputSchema: { sessionId: sessionIdSchema, store: configStoreSchema },
     },
     async ({ sessionId, store }) =>
