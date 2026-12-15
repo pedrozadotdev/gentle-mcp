@@ -21,8 +21,8 @@ import { toolResultWithSummary } from '../results.js';
  *
  * It receives the raw child answer before normalization so a tool can report
  * facts honestly even when an oversized payload was replaced by a preview, and
- * may override the summary or add payload fields merged after the standard
- * envelope fields.
+ * may override the summary or add payload fields merged before the standard
+ * envelope fields (so the standard envelope always wins on collisions).
  */
 export type ForwardDesktopExtender = (
   rawData: unknown,
@@ -55,12 +55,12 @@ export async function forwardDesktop(
     const normalized = normalizeDesktopOutput(method, data, params);
     const extension = extend?.(data, normalized);
     return toolResultWithSummary(extension?.summary ?? summary, {
+      ...extension?.extra,
       sessionId: runtime.id,
       method,
       data: normalized.data,
       truncated: normalized.truncated,
       ...(normalized.truncation === undefined ? {} : { truncation: normalized.truncation }),
-      ...extension?.extra,
     });
   });
 }
