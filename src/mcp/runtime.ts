@@ -125,13 +125,20 @@ export class SessionRuntime {
       .waitForTerminal()
       .catch(() => undefined)
       .then(() => {
-        this.close();
-      })
-      .catch((error: unknown) => {
-        // A cleanup failure must not escape as an unhandled rejection during a
-        // normal child exit: the stream closes either way, the failure is reported.
-        const cause = error instanceof Error ? error.message : 'an unknown failure';
-        this.#log?.('error', `could not close session ${this.id} after its child ended: ${cause}`);
+        // Give failure observers one event-loop turn to publish an uncertainty
+        // boundary into the stream before a terminal close makes it unwritable.
+        setImmediate(() => {
+          try {
+            this.close();
+          } catch (error: unknown) {
+            // A cleanup failure must not escape during a normal child exit.
+            const cause = error instanceof Error ? error.message : 'an unknown failure';
+            this.#log?.(
+              'error',
+              `could not close session ${this.id} after its child ended: ${cause}`,
+            );
+          }
+        });
       });
   }
 

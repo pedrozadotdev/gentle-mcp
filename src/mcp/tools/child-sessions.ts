@@ -12,6 +12,8 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 
 import type { DesktopParams } from '../../desktop/envelope.js';
+import { DesktopRpcError } from '../../desktop/errors.js';
+import type { SessionSwitchOutcome } from '../../events/types.js';
 import type { ToolContext } from '../context.js';
 import { publishSafely } from '../context.js';
 import {
@@ -44,6 +46,25 @@ function childSwitchFacts(rawData: unknown, targetSessionId: string): ChildSwitc
     changed: typeof childData['changed'] === 'boolean' ? childData['changed'] : null,
     cancelled: typeof childData['cancelled'] === 'boolean' ? childData['cancelled'] : null,
   };
+}
+
+function publishSwitchBoundary(
+  context: ToolContext,
+  sessionId: string,
+  targetSessionId: string,
+  outcome: SessionSwitchOutcome,
+  currentSessionId: string | null,
+): void {
+  publishSafely(context.log, 'the child session switch boundary', () => {
+    const runtime = context.runtimes.runtime(sessionId);
+    runtime.stream.publish({
+      kind: 'session_switched',
+      outcome,
+      sessionId: runtime.id,
+      targetSessionId,
+      currentSessionId: outcome === 'confirmed' ? currentSessionId : null,
+    });
+  });
 }
 
 function switchSummary(targetSessionId: string, child: ChildSwitchFacts): string {
@@ -119,19 +140,30 @@ export function registerChildSessionTools(server: McpServer, context: ToolContex
         `Switch child session to ${targetSessionId}.`,
         (rawData) => {
           const child = childSwitchFacts(rawData, targetSessionId);
-          if (child.changed === true) {
-            publishSafely(context.log, 'the child session switch boundary', () => {
-              context.runtimes.runtime(sessionId).stream.publish({
-                kind: 'session_switched',
-                targetSessionId: child.targetSessionId,
-                currentSessionId: child.currentSessionId,
-              });
-            });
+          if (child.cancelled !== true && child.changed === true) {
+            publishSwitchBoundary(
+              context,
+              sessionId,
+              targetSessionId,
+              'confirmed',
+              child.currentSessionId,
+            );
+          } else if (child.cancelled !== true && child.changed === null) {
+            publishSwitchBoundary(context, sessionId, targetSessionId, 'unknown', null);
           }
           return {
             summary: switchSummary(targetSessionId, child),
             extra: { child },
           };
+        },
+        (error) => {
+          if (
+            error instanceof DesktopRpcError &&
+            error.method === 'switch_session' &&
+            error.outcome === 'unknown'
+          ) {
+            publishSwitchBoundary(context, sessionId, targetSessionId, 'unknown', null);
+          }
         },
       );
     },

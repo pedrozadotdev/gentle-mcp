@@ -1,10 +1,15 @@
 /**
  * Vocabulary of the per-session event stream (`docs/architecture.md` §6).
  *
- * One stream instance represents one session incarnation. Sequence numbers are
- * assigned here, once, at publish time, and are never reordered, collapsed, or
- * renumbered (S3): the transport keeps no local ordering field, and the session
- * plane is a lossy hand-off queue, not a history.
+ * One stream instance belongs to one managed MCP session (one managed child
+ * process and workspace), not to a single underlying Gentle Shell session. A
+ * successful child-session switch keeps the managed MCP session id and publishes
+ * a `session_switched` boundary that distinguishes a confirmed switch from an
+ * unknown outcome, so consumers never have to infer the underlying session from
+ * mixed history. Sequence numbers are assigned here, once, at publish time, and
+ * are never reordered, collapsed, or renumbered (S3): the transport keeps no
+ * local ordering field, and the session plane is a lossy hand-off queue, not a
+ * history.
  *
  * Every kind below is an observation. None of them is an inference: a state that
  * the child never reported stays absent, and `unknown` is a value, not a gap to
@@ -54,6 +59,9 @@ export interface SessionEventError {
   readonly code: string;
   readonly message: string;
 }
+
+/** What a child-session switch boundary in the stream represents. */
+export type SessionSwitchOutcome = 'confirmed' | 'unknown';
 
 /** What an automatic Desktop RPC resynchronization actually achieved. */
 export type DesktopResyncOutcome =
@@ -188,7 +196,12 @@ export type SessionEventPayload =
     }
   | {
       readonly kind: 'session_switched';
+      /** Confirmed only when the child explicitly reported `changed: true`. */
+      readonly outcome: SessionSwitchOutcome;
+      /** The stable managed MCP session id, not the underlying Gentle Shell session id. */
+      readonly sessionId: string;
       readonly targetSessionId: string;
+      /** Null whenever the switch outcome is unknown or the child did not report an id. */
       readonly currentSessionId: string | null;
     };
 

@@ -32,6 +32,27 @@ export type ForwardDesktopExtender = (
   readonly extra?: Record<string, unknown>;
 };
 
+/** Observes a Desktop RPC failure before the shared error envelope is built. */
+export type ForwardDesktopErrorObserver = (error: unknown) => void;
+
+function notifyFailure(
+  context: ToolContext,
+  observeError: ForwardDesktopErrorObserver | undefined,
+  error: unknown,
+): void {
+  if (observeError === undefined) {
+    return;
+  }
+  try {
+    observeError(error);
+  } catch (observerError) {
+    context.log(
+      'warn',
+      `a failure observer did not complete: ${observerError instanceof Error ? observerError.message : 'unknown'}`,
+    );
+  }
+}
+
 /**
  * Forwards one Desktop RPC method and reports the normalized child answer.
  *
@@ -48,10 +69,17 @@ export async function forwardDesktop(
   params: DesktopParams,
   summary: string,
   extend?: ForwardDesktopExtender,
+  observeError?: ForwardDesktopErrorObserver,
 ): Promise<CallToolResult> {
   return guarded(context, async () => {
     const runtime = context.runtimes.runtime(sessionId);
-    const data = await runtime.callDesktop(method, params, context.log);
+    let data: unknown;
+    try {
+      data = await runtime.callDesktop(method, params, context.log);
+    } catch (error) {
+      notifyFailure(context, observeError, error);
+      throw error;
+    }
     const normalized = normalizeDesktopOutput(method, data, params);
     const extension = extend?.(data, normalized);
     return toolResultWithSummary(extension?.summary ?? summary, {

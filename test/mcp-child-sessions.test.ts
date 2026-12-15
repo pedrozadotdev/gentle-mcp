@@ -45,6 +45,7 @@ type DesktopAnswer =
 interface ToolError {
   readonly code: string;
   readonly message: string;
+  readonly outcome?: 'not-sent' | 'unknown';
   readonly method?: string;
   readonly capabilities?: {
     readonly state: string;
@@ -58,6 +59,10 @@ interface FakeDesktopOptions {
   readonly advertised: readonly string[];
   /** One scripted answer per advertised method, keyed by Desktop RPC method name. */
   readonly answers?: ReadonlyMap<string, DesktopAnswer>;
+  /** Methods whose request is recorded but never answered (timeout/cancel cases). */
+  readonly silent?: readonly string[];
+  /** Methods whose outer prompt is rejected before the domain method runs. */
+  readonly rejectPrompt?: readonly string[];
 }
 
 /**
@@ -72,22 +77,36 @@ class FakeDesktopTransport {
   readonly #handlers = new Set<(event: TransportEvent) => void>();
   #advertised: string[];
   readonly #answers: ReadonlyMap<string, DesktopAnswer>;
+  readonly #silent: Set<string>;
+  readonly #rejectPrompt: Set<string>;
+  #processState: 'ready' | 'failed' = 'ready';
+  #exitInfo: {
+    readonly code: number | null;
+    readonly signal: 'SIGKILL' | null;
+    readonly at: string;
+  } | null = null;
 
   constructor(options: FakeDesktopOptions) {
     this.#advertised = [...options.advertised];
     this.#answers = options.answers ?? new Map();
+    this.#silent = new Set(options.silent ?? []);
+    this.#rejectPrompt = new Set(options.rejectPrompt ?? []);
   }
 
-  get state(): 'ready' {
-    return 'ready';
+  get state(): 'ready' | 'failed' {
+    return this.#processState;
   }
 
   get pid(): number {
     return 4_242;
   }
 
-  get exitInfo(): null {
-    return null;
+  get exitInfo(): {
+    readonly code: number | null;
+    readonly signal: 'SIGKILL' | null;
+    readonly at: string;
+  } | null {
+    return this.#exitInfo;
   }
 
   get pendingRequests(): number {
@@ -126,6 +145,19 @@ class FakeDesktopTransport {
       method: string;
       params: unknown;
     };
+    if (this.#rejectPrompt.has(request.method)) {
+      this.emit({
+        type: 'response',
+        id: frame['id'],
+        command: 'prompt',
+        success: false,
+        error: 'rejected before execution',
+      });
+      return;
+    }
+    if (this.#silent.has(request.method)) {
+      return;
+    }
     this.#reply(request.requestId, this.#answerFor(request));
   }
 
@@ -144,6 +176,22 @@ class FakeDesktopTransport {
   emit(record: Record<string, unknown>): void {
     for (const handler of this.#handlers) {
       handler({ kind: 'record', record });
+    }
+  }
+
+  /** Simulates a child exit while requests are in flight. */
+  fail(): void {
+    this.#processState = 'failed';
+    const at = '2026-01-01T00:00:00.000Z';
+    this.#exitInfo = { code: null, signal: 'SIGKILL', at };
+    for (const handler of this.#handlers) {
+      handler({ kind: 'state', state: 'failed', previous: 'ready' });
+      handler({
+        kind: 'exit',
+        exit: this.#exitInfo,
+        stderr: { text: '', bytes: 0, droppedBytes: 0, totalBytes: 0 },
+        state: 'failed',
+      });
     }
   }
 
@@ -262,10 +310,13 @@ interface Harness {
 
 const harnesses: Harness[] = [];
 
-async function openHarness(sessions: readonly SessionUnderTest[]): Promise<Harness> {
+async function openHarness(
+  sessions: readonly SessionUnderTest[],
+  options: { readonly desktopRequestTimeoutMs?: number } = {},
+): Promise<Harness> {
   const registry = new SessionRuntimeRegistry({
     sessions: lookupOf(sessions.map((entry) => entry.session)),
-    bounds: { desktopRequestTimeoutMs: 1_000 },
+    bounds: { desktopRequestTimeoutMs: options.desktopRequestTimeoutMs ?? 1_000 },
     log: () => {},
   });
   const server = createGentleMcpServer({ runtimes: registry, log: () => {}, version: '0.0.0' });
@@ -478,41 +529,235 @@ describe('child-session observation and switch tools', () => {
       })) as CallToolResult,
     );
 
+    transport.emit({ type: 'custom_event', marker: 'after-switch' });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
     const page = payloadOf<{
-      events: { kind: string; targetSessionId?: string; currentSessionId?: string }[];
+      events: {
+        kind: string;
+        outcome?: string;
+        sessionId?: string;
+        targetSessionId?: string;
+        currentSessionId?: string | null;
+        record?: { marker?: string };
+      }[];
     }>(
       (await client.callTool({
         name: 'gentle_get_events',
         arguments: { sessionId: 'session-1' },
       })) as CallToolResult,
     );
-    const markerIndex = page.events.findIndex((event) => event.kind === 'session_switched');
-    expect(markerIndex).toBeGreaterThan(0);
-    expect(page.events.slice(0, markerIndex).some((event) => event.kind === 'child_record')).toBe(
-      true,
+    const beforeIndex = page.events.findIndex(
+      (event) => event.kind === 'child_record' && event.record?.marker === 'before-switch',
     );
+    const markerIndex = page.events.findIndex((event) => event.kind === 'session_switched');
+    const afterIndex = page.events.findIndex(
+      (event) => event.kind === 'child_record' && event.record?.marker === 'after-switch',
+    );
+    expect(beforeIndex).toBeGreaterThanOrEqual(0);
+    expect(markerIndex).toBeGreaterThan(beforeIndex);
+    expect(afterIndex).toBeGreaterThan(markerIndex);
     expect(page.events[markerIndex]).toMatchObject({
       kind: 'session_switched',
+      outcome: 'confirmed',
+      sessionId: 'session-1',
       targetSessionId: 'saved-2',
       currentSessionId: 'child-target-2',
     });
   });
 
-  it('does not mark a switch boundary when the child reports no change or cancellation', async () => {
+  it('does not mark a switch boundary for explicit no-op or cancellation answers', async () => {
+    const cases = [
+      { label: 'no-op', childData: { id: 'target-1', changed: false, cancelled: false } },
+      { label: 'cancelled', childData: { changed: true, cancelled: true } },
+    ] as const;
+
+    for (const entry of cases) {
+      const transport = new FakeDesktopTransport({
+        advertised: ['capabilities', 'switch_session'],
+        answers: new Map<string, DesktopAnswer>([
+          ['switch_session', { ok: true, data: entry.childData }],
+        ]),
+      });
+      const { client } = await openHarness([buildSession('session-1', transport)]);
+
+      payloadOf<ChildSessionSwitchPayload>(
+        (await client.callTool({
+          name: 'gentle_switch_child_session',
+          arguments: { sessionId: 'session-1', targetSessionId: 'target-1' },
+        })) as CallToolResult,
+      );
+      const page = payloadOf<{ events: { kind: string }[] }>(
+        (await client.callTool({
+          name: 'gentle_get_events',
+          arguments: { sessionId: 'session-1' },
+        })) as CallToolResult,
+      );
+      expect(
+        page.events.some((event) => event.kind === 'session_switched'),
+        entry.label,
+      ).toBe(false);
+    }
+  });
+
+  it('marks an ambiguous boundary when a successful answer lacks switch facts', async () => {
     const transport = new FakeDesktopTransport({
       advertised: ['capabilities', 'switch_session'],
       answers: new Map<string, DesktopAnswer>([
-        ['switch_session', { ok: true, data: { id: 'target-1', changed: false } }],
+        ['switch_session', { ok: true, data: { id: 'child-target-2', cancelled: false } }],
       ]),
     });
     const { client } = await openHarness([buildSession('session-1', transport)]);
 
-    payloadOf<ChildSessionSwitchPayload>(
+    const payload = payloadOf<ChildSessionSwitchPayload>(
       (await client.callTool({
         name: 'gentle_switch_child_session',
-        arguments: { sessionId: 'session-1', targetSessionId: 'target-1' },
+        arguments: { sessionId: 'session-1', targetSessionId: 'saved-2' },
       })) as CallToolResult,
     );
+    expect(payload.child).toEqual({
+      targetSessionId: 'saved-2',
+      currentSessionId: 'child-target-2',
+      changed: null,
+      cancelled: false,
+    });
+
+    const page = payloadOf<{ events: Record<string, unknown>[] }>(
+      (await client.callTool({
+        name: 'gentle_get_events',
+        arguments: { sessionId: 'session-1' },
+      })) as CallToolResult,
+    );
+    expect(page.events.find((event) => event['kind'] === 'session_switched')).toMatchObject({
+      kind: 'session_switched',
+      outcome: 'unknown',
+      sessionId: 'session-1',
+      targetSessionId: 'saved-2',
+      currentSessionId: null,
+    });
+  });
+
+  it('marks an ambiguous boundary after a switch request times out post-write', async () => {
+    const transport = new FakeDesktopTransport({
+      advertised: ['capabilities', 'switch_session'],
+      silent: ['switch_session'],
+    });
+    const { client } = await openHarness([buildSession('session-1', transport)], {
+      desktopRequestTimeoutMs: 40,
+    });
+
+    const result = (await client.callTool({
+      name: 'gentle_switch_child_session',
+      arguments: { sessionId: 'session-1', targetSessionId: 'saved-2' },
+    })) as CallToolResult;
+    const error = errorOf(result);
+    expect(error.code).toBe('request_timeout');
+    expect(error.outcome).toBe('unknown');
+    expect(error.capabilities).toEqual({
+      state: 'ready',
+      methods: ['capabilities', 'switch_session'],
+      events: [],
+    });
+    expect(transport.desktopMethods()).toEqual(['capabilities', 'switch_session']);
+
+    const page = payloadOf<{ events: Record<string, unknown>[] }>(
+      (await client.callTool({
+        name: 'gentle_get_events',
+        arguments: { sessionId: 'session-1' },
+      })) as CallToolResult,
+    );
+    expect(page.events.find((event) => event['kind'] === 'session_switched')).toMatchObject({
+      kind: 'session_switched',
+      outcome: 'unknown',
+      sessionId: 'session-1',
+      targetSessionId: 'saved-2',
+      currentSessionId: null,
+    });
+  });
+
+  it('marks an ambiguous boundary when a written switch request is cancelled', async () => {
+    const transport = new FakeDesktopTransport({
+      advertised: ['capabilities', 'switch_session'],
+      silent: ['switch_session'],
+    });
+    const { client, registry } = await openHarness([buildSession('session-1', transport)]);
+
+    const pending = client.callTool({
+      name: 'gentle_switch_child_session',
+      arguments: { sessionId: 'session-1', targetSessionId: 'saved-2' },
+    }) as Promise<CallToolResult>;
+    await expect.poll(() => transport.desktopMethods().includes('switch_session')).toBe(true);
+    await registry.runtime('session-1').desktop().close();
+
+    const error = errorOf(await pending);
+    expect(error.code).toBe('cancelled');
+    expect(error.outcome).toBe('unknown');
+    const page = payloadOf<{ events: Record<string, unknown>[] }>(
+      (await client.callTool({
+        name: 'gentle_get_events',
+        arguments: { sessionId: 'session-1' },
+      })) as CallToolResult,
+    );
+    expect(page.events.find((event) => event['kind'] === 'session_switched')).toMatchObject({
+      kind: 'session_switched',
+      outcome: 'unknown',
+      sessionId: 'session-1',
+      targetSessionId: 'saved-2',
+      currentSessionId: null,
+    });
+  });
+
+  it('marks an ambiguous boundary on a transport failure with unknown outcome', async () => {
+    const transport = new FakeDesktopTransport({
+      advertised: ['capabilities', 'switch_session'],
+      silent: ['switch_session'],
+    });
+    const { client } = await openHarness([buildSession('session-1', transport)]);
+
+    const pending = client.callTool({
+      name: 'gentle_switch_child_session',
+      arguments: { sessionId: 'session-1', targetSessionId: 'saved-2' },
+    }) as Promise<CallToolResult>;
+    await expect.poll(() => transport.desktopMethods().includes('switch_session')).toBe(true);
+    transport.fail();
+
+    const error = errorOf(await pending);
+    expect(error.code).toBe('transport_failure');
+    expect(error.outcome).toBe('unknown');
+    const page = payloadOf<{ events: Record<string, unknown>[] }>(
+      (await client.callTool({
+        name: 'gentle_get_events',
+        arguments: { sessionId: 'session-1' },
+      })) as CallToolResult,
+    );
+    expect(page.events.find((event) => event['kind'] === 'session_switched')).toMatchObject({
+      kind: 'session_switched',
+      outcome: 'unknown',
+      sessionId: 'session-1',
+      targetSessionId: 'saved-2',
+      currentSessionId: null,
+    });
+  });
+
+  it('does not mark a boundary when the prompt is rejected before execution', async () => {
+    const transport = new FakeDesktopTransport({
+      advertised: ['capabilities', 'switch_session'],
+      rejectPrompt: ['switch_session'],
+    });
+    const { client } = await openHarness([buildSession('session-1', transport)]);
+
+    const result = (await client.callTool({
+      name: 'gentle_switch_child_session',
+      arguments: { sessionId: 'session-1', targetSessionId: 'saved-2' },
+    })) as CallToolResult;
+    const error = errorOf(result);
+    expect(error.code).toBe('prompt_rejected');
+    expect(error.outcome).toBe('not-sent');
+    expect(error.capabilities).toEqual({
+      state: 'ready',
+      methods: ['capabilities', 'switch_session'],
+      events: [],
+    });
     const page = payloadOf<{ events: { kind: string }[] }>(
       (await client.callTool({
         name: 'gentle_get_events',

@@ -410,28 +410,33 @@ Routing rules:
 session. It is a library module: `src/index.ts` does not wire it up yet, so #8 owns the tools that
 read it.
 
-One `SessionEventStream` represents one managed session's ordered history; a successful child-session switch publishes
-`session_switched` as the boundary, so retained pre-switch history remains identifiable instead of being
-mistaken for evidence from the replacement underlying session. `publish` is the only write path:
+One `SessionEventStream` belongs to one managed MCP session (its managed child process and
+workspace), not to a single underlying Gentle Shell session. A child-session switch publishes a
+`session_switched` boundary: `outcome: "confirmed"` only for an explicit `changed: true`,
+`outcome: "unknown"` for an ambiguous successful answer or an unknown-outcome failure (timeout,
+post-write cancellation, transport failure), and no boundary for an explicit no-op, cancellation, or
+pre-execution prompt rejection. Unknown boundaries keep `currentSessionId: null`; retained
+pre-switch history therefore remains identifiable instead of being mistaken for evidence from the
+replacement underlying session. `publish` is the only write path:
 it assigns the next local `seq` and an ISO `at` timestamp exactly once, appends the event to the
 ring, records whatever the ring had to drop, and resolves the waits that now match. Sequence
 numbers are never reordered, collapsed, or renumbered, and a dropped range never consumes one:
 a cursor counts observations only.
 
-| Event kind             | Observation                                                                                                               |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `session_state`        | Transport state transition (`starting`…`failed`), with the previous state.                                                |
-| `child_record`         | A parsed child record that is not a response or blocking dialog request; fire-and-forget UI methods remain child records. |
-| `dialog_requested`     | Blocking `extension_ui_request` (`select`, `confirm`, `input`, `editor`), with `dialogId`/`method` and the record.        |
-| `dialog_retired`       | A dialog that is no longer pending (published by the answer path, #6).                                                    |
-| `command`              | A Pi RPC command outcome: `accepted`, `rejected`, `observed`, or `unknown`.                                               |
-| `task`                 | A derived task/run observation (§6.2).                                                                                    |
-| `process_exit`         | Child exit with code, signal, and timestamp.                                                                              |
-| `desync` / `truncated` | Protocol desync and oversized-line facts from the reader.                                                                 |
-| `desktop_event`        | An advertised Desktop RPC event, with `known` marking unadvertised names.                                                 |
-| `desktop_sequence_gap` | The tracker's verdict that an event `seq` was skipped.                                                                    |
-| `desktop_resync`       | What the automatic fresh-snapshot request achieved (§6.3).                                                                |
-| `session_switched`     | The boundary of a successful child-session switch, naming the target and current underlying session ids.                  |
+| Event kind             | Observation                                                                                                                                 |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `session_state`        | Transport state transition (`starting`…`failed`), with the previous state.                                                                  |
+| `child_record`         | A parsed child record that is not a response or blocking dialog request; fire-and-forget UI methods remain child records.                   |
+| `dialog_requested`     | Blocking `extension_ui_request` (`select`, `confirm`, `input`, `editor`), with `dialogId`/`method` and the record.                          |
+| `dialog_retired`       | A dialog that is no longer pending (published by the answer path, #6).                                                                      |
+| `command`              | A Pi RPC command outcome: `accepted`, `rejected`, `observed`, or `unknown`.                                                                 |
+| `task`                 | A derived task/run observation (§6.2).                                                                                                      |
+| `process_exit`         | Child exit with code, signal, and timestamp.                                                                                                |
+| `desync` / `truncated` | Protocol desync and oversized-line facts from the reader.                                                                                   |
+| `desktop_event`        | An advertised Desktop RPC event, with `known` marking unadvertised names.                                                                   |
+| `desktop_sequence_gap` | The tracker's verdict that an event `seq` was skipped.                                                                                      |
+| `desktop_resync`       | What the automatic fresh-snapshot request achieved (§6.3).                                                                                  |
+| `session_switched`     | A child-session switch boundary: `confirmed` or `unknown`, the managed MCP `sessionId`, target, and reported current underlying session id. |
 
 Child stderr is deliberately absent: diagnostics stay on the diagnostics plane (§5).
 

@@ -98,8 +98,12 @@ usage-refresh mutation is exposed. `gentle_list_child_sessions` lists saved Gent
 inside one managed child (not the managed MCP sessions). `gentle_switch_child_session` changes only
 the underlying Gentle Shell session: the managed MCP `sessionId`, child process, workspace, and
 session-manager mapping stay stable, the result reports the child's `currentSessionId`/`changed`/
-`cancelled` facts honestly, and a successful switch publishes a `session_switched` event marking the
-history boundary. A switch (including an unknown-outcome failure) resets Desktop sequence tracking and
+`cancelled` facts honestly. The retained event stream belongs to the managed MCP session; a switch
+publishes a `session_switched` boundary with `outcome: "confirmed"` only when the child explicitly
+reports `changed: true`. An ambiguous successful answer or a switch request with an unknown outcome
+(timeout, post-write cancellation, or transport failure) publishes `outcome: "unknown"` with
+`currentSessionId: null`; explicit no-op, cancellation, and pre-execution prompt rejection publish no
+boundary. A switch (including an unknown-outcome failure) resets Desktop sequence tracking and
 capability discovery so the next call re-probes the replacement session.
 `gentle_get_config` returns child-owned configuration text: the child projects safe fields, but
 treat the answer as sensitive user data rather than forwarding it blindly.

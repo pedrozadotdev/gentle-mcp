@@ -216,3 +216,15 @@ Verbatim issue #9 requirements:
   could be read as if it described the replacement underlying session. Fixed in this commit by adding
   the `session_switched` event kind, publishing it on a successful changed switch, documenting it,
   and adding RED/GREEN tests (including no marker for no-op/cancelled answers).
+- L16 (ambiguous switch-boundary fix, PR #23 review): extended `session_switched` with `outcome:
+  'confirmed' | 'unknown'`, managed `sessionId`, and `currentSessionId: null` for every unknown
+  outcome. Added an error observer hook to `forwardDesktop` so unknown-outcome Desktop failures
+  (`request_timeout`, post-write `cancelled`, `transport_failure`, etc.) publish an ambiguous boundary
+  without masking the original error envelope or capability metadata; `not-sent` failures publish
+  none. Successful answers without switch facts publish `unknown`; explicit `changed: false`,
+  `cancelled: true`, and pre-write prompt rejection publish no boundary; only `changed: true` confirms.
+  Delayed runtime auto-close by one event-loop turn so a terminal transport failure can still publish
+  its boundary before the stream closes. Added regression tests for all eight required cases plus
+  transport failure and event ordering, and updated types/README/architecture documentation.
+  Verification: `pnpm format:check`, `pnpm lint`, `pnpm typecheck`, `pnpm test` (648/648 in 37
+  files), `pnpm build`, and `npx fallow audit` (exit 0, no issues in 8 changed files) all green.
