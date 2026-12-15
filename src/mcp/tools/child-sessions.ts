@@ -115,7 +115,7 @@ export function registerChildSessionTools(server: McpServer, context: ToolContex
         sessionId,
         'switch_session',
         params,
-        `Requested a child session switch to ${targetSessionId}; inspect child.currentSessionId to confirm.`,
+        `Switch child session to ${targetSessionId}.`,
         (rawData) => {
           const child = childSwitchFacts(rawData, targetSessionId);
           return {

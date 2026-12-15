@@ -909,7 +909,6 @@ export class DesktopRpcClient {
           message: error.message,
           requestId: entry.requestId,
           method: entry.method,
-          capabilities: error.capabilities ?? this.#capabilitySnapshot(),
           cause: error,
         }),
       );

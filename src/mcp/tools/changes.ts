@@ -4,7 +4,7 @@
  * `gentle_get_changes` lists the session's changed files across its Git roots and
  * `gentle_get_diff` reads one file's diff. Both forward the documented Desktop RPC
  * methods — `get_changes` and `get_change_diff` — and return the child's answer
- * under `data`. `get_diff` normalizes `root`, `path`, `diff`, boolean `truncated`,
+ * under `data`. `get_change_diff` normalizes `root`, `path`, `diff`, boolean `truncated`,
  * and UTF-8 `bytes`, cutting oversized diffs on a character boundary; both replies
  * pass through the shared MCP output bound with explicit truncation metadata.
  *
