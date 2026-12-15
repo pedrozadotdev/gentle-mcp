@@ -152,7 +152,15 @@ describe('ProcessTransport spawn', () => {
     expect(RPC_MODE_ARGS).toEqual(['--mode', 'rpc']);
     expect(INTERACTIVE_HOST_ENV).toBe('GENTLE_SHELL_INTERACTIVE_HOST');
 
-    const plain = createHarness({ env: { [INTERACTIVE_HOST_ENV]: '0', FAKE_CHILD_EXTRA: 'yes' } });
+    const plain = createHarness({
+      environment: {
+        PATH: process.env.PATH,
+        LANG: 'test-locale',
+        SECRET_TOKEN: 'host-secret',
+        NODE_OPTIONS: '--require ./evil.cjs',
+        [INTERACTIVE_HOST_ENV]: '0',
+      },
+    });
     const started = plain.transport.start();
     expect(plain.transport.start()).toBe(started);
     await started;
@@ -167,7 +175,9 @@ describe('ProcessTransport spawn', () => {
         argv: ['--mode', 'rpc'],
         cwd: process.cwd(),
         interactive: '1',
-        extra: 'yes',
+        locale: 'test-locale',
+        secret: null,
+        nodeOptions: null,
       },
     });
 

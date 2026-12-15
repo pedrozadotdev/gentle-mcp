@@ -4,8 +4,8 @@
  *
  * The session plane gates every spawn on that probe (`docs/architecture.md:566`),
  * so the probe's own failure matrix is exercised here instead of against a real
- * launcher: one mode per branch, selected by `FAKE_PROBE_MODE`, plus
- * `FAKE_PROBE_ARGV_FILE` so a test can prove the exact argument vector the probe
+ * launcher: one mode per branch, selected by `ANTHROPIC_PROBE_MODE`, plus
+ * `ANTHROPIC_PROBE_ARGV_FILE` so a test can prove the exact argument vector the probe
  * used. Diagnostics go to stderr only; stdout carries the probe payload only.
  */
 
@@ -18,8 +18,8 @@ const REFERENCE = {
   home: { mode: 'isolated', dir: '/tmp/gentle-shell-home' },
 };
 
-const mode = process.env.FAKE_PROBE_MODE ?? 'ok';
-const argvFile = process.env.FAKE_PROBE_ARGV_FILE;
+const mode = process.env.ANTHROPIC_PROBE_MODE ?? 'ok';
+const argvFile = process.env.ANTHROPIC_PROBE_ARGV_FILE;
 if (argvFile) {
   writeFileSync(argvFile, JSON.stringify(process.argv.slice(2)), 'utf8');
 }
@@ -48,7 +48,7 @@ switch (mode) {
     process.exitCode = 3;
     break;
   case 'flood':
-    emit('x'.repeat(Number.parseInt(process.env.FAKE_PROBE_FLOOD_BYTES ?? '262144', 10)));
+    emit('x'.repeat(Number.parseInt(process.env.ANTHROPIC_PROBE_FLOOD_BYTES ?? '262144', 10)));
     break;
   case 'hang': {
     // Holds the event loop open so only the probe's killing makes it exit.
@@ -59,6 +59,6 @@ switch (mode) {
     break;
   }
   default:
-    process.stderr.write(`unknown FAKE_PROBE_MODE: ${mode}\n`);
+    process.stderr.write(`unknown ANTHROPIC_PROBE_MODE: ${mode}\n`);
     process.exitCode = 64;
 }

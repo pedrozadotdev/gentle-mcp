@@ -51,11 +51,14 @@ export interface SessionManagerOptions {
   /**
    * Transport bounds for every session child.
    *
-   * `executable`, `workspaceRoot`, and `env` are excluded on purpose: the first
-   * two are per session, and the environment allow-list is #11's deliverable
-   * (`docs/security.md` §5.4), so this layer never assembles one.
+   * `executable`, `workspaceRoot`, and `environment` are excluded on purpose:
+   * the first two are per session, and the child environment allow-list is
+   * applied by `src/config.ts` inside the transport (`docs/security.md` §5.4),
+   * so no caller-supplied environment reaches a child.
    */
-  readonly transport?: Partial<Omit<TransportOptions, 'executable' | 'workspaceRoot' | 'env'>>;
+  readonly transport?: Partial<
+    Omit<TransportOptions, 'executable' | 'workspaceRoot' | 'environment'>
+  >;
   /** The compat gate; the real `gentle-shell --version --json` probe by default. */
   readonly probe?: VersionProbe;
   /** How many session events may wait for a subscriber before the oldest drops. */

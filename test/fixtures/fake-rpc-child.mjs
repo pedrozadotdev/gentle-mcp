@@ -111,7 +111,9 @@ function handle(command) {
         argv,
         cwd: process.cwd(),
         interactive: process.env.GENTLE_SHELL_INTERACTIVE_HOST ?? null,
-        extra: process.env.FAKE_CHILD_EXTRA ?? null,
+        locale: process.env.LANG ?? null,
+        secret: process.env.SECRET_TOKEN ?? null,
+        nodeOptions: process.env.NODE_OPTIONS ?? null,
       });
       return;
 

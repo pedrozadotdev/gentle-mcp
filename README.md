@@ -151,21 +151,38 @@ unknown, never assumed compatible.
 The server reads these environment variables at startup. Invalid values stop startup with an
 error naming the variable and the accepted values; there are no silent fallbacks.
 
-The Wave 1 transport adds no variable to this list: it takes every timing and bound as constructor
-input, and it forces `GENTLE_SHELL_INTERACTIVE_HOST=1` onto the child it spawns rather than
-reading a configured value (see the security note below). `src/sessions/` consumes
-`GENTLE_SHELL_BIN` and `GENTLE_MCP_WORKSPACE_ROOTS` through its constructor and fails closed: an
-empty root list opens no workspace at all, and a root that does not resolve stops the manager from
-opening. `src/events/` likewise reads no environment variable: the dialog timeout (300 000 ms,
-shortened by any `timeout` a request advertises), the pending-dialog capacity (16), and the retained
-dialog events (256) are constructor options, a dialog wait takes its bound per call (30 000 ms by
-default), and wiring any of them to configuration is #11.
+Managed children receive a filtered environment assembled by `src/config.ts` from the host
+variables: shell basics (`PATH`, `HOME`, temp directories, locale, terminal and XDG settings,
+Windows process essentials), explicitly named provider/auth variables, and
+`GENTLE_SHELL_INTERACTIVE_HOST=1` forced onto RPC children (never inherited from the host, and
+omitted from the non-RPC version probe). Everything else is dropped, including arbitrary host
+secrets, `NODE_OPTIONS`, loader variables (`LD_PRELOAD`, `DYLD_*`), shell startup hooks, and any
+`GENTLE_MCP_*` setting. The operator decides which provider credentials the children may use by
+deciding which variables exist in the server's own environment.
 
-| Variable                     | Default        | Accepted values                                                   |
-| ---------------------------- | -------------- | ----------------------------------------------------------------- |
-| `GENTLE_SHELL_BIN`           | `gentle-shell` | a non-empty executable name or path                               |
-| `GENTLE_MCP_LOG_LEVEL`       | `info`         | `silent`, `error`, `warn`, `info`, `debug`                        |
-| `GENTLE_MCP_WORKSPACE_ROOTS` | none           | absolute directory paths, separated by the OS path list separator |
+`src/sessions/` consumes `GENTLE_SHELL_BIN` and `GENTLE_MCP_WORKSPACE_ROOTS` through its
+constructor and fails closed: an empty root list opens no workspace at all, and a root that does
+not resolve stops the manager from opening. `src/events/` and the transport bounds are wired to
+the `GENTLE_MCP_*` limits below; every value is an integer in its documented range, and an invalid
+value stops startup with an error naming the variable.
+
+| Variable                           | Default        | Accepted values                                                   |
+| ---------------------------------- | -------------- | ----------------------------------------------------------------- |
+| `GENTLE_SHELL_BIN`                 | `gentle-shell` | a non-empty executable name or path                               |
+| `GENTLE_MCP_LOG_LEVEL`             | `info`         | `silent`, `error`, `warn`, `info`, `debug`                        |
+| `GENTLE_MCP_WORKSPACE_ROOTS`       | none           | absolute directory paths, separated by the OS path list separator |
+| `GENTLE_MCP_MAX_SESSIONS`          | `8`            | integer 1–64: live managed sessions                               |
+| `GENTLE_MCP_MAX_BUFFERED_EVENTS`   | `1024`         | integer 1–16384: transport and session handoff event buffers      |
+| `GENTLE_MCP_EVENT_CAPACITY`        | `512`          | integer 4–8192: retained events per session stream                |
+| `GENTLE_MCP_MAX_RECORD_BYTES`      | `1048576`      | integer 64–16777216: JSONL child stdout record ceiling            |
+| `GENTLE_MCP_STDERR_TAIL_BYTES`     | `8192`         | integer 1–1048576: retained child stderr tail                     |
+| `GENTLE_MCP_MAX_PENDING_REQUESTS`  | `64`           | integer 1–1024: outstanding commands per session                  |
+| `GENTLE_MCP_REQUEST_TIMEOUT_MS`    | `60000`        | integer 1–3600000: command round-trip deadline                    |
+| `GENTLE_MCP_DIALOG_TIMEOUT_MS`     | `300000`       | integer 1–3600000: pending dialog answer deadline                 |
+| `GENTLE_MCP_MAX_PENDING_DIALOGS`   | `16`           | integer 1–256: pending dialogs per session                        |
+| `GENTLE_MCP_MAX_SETTLED_DIALOGS`   | `64`           | integer 1–1024: settled dialog history per session                |
+| `GENTLE_MCP_MAX_DIALOG_EVENTS`     | `256`          | integer 1–4096: dialog event queue per session                    |
+| `GENTLE_MCP_MAX_RETAINED_RUNTIMES` | `32`           | integer 1–256: finished runtimes whose history is retained        |
 
 ## Development
 
@@ -194,7 +211,7 @@ diagnostic goes to stderr.
 
 ```text
 src/
-  config.ts   pure parser for GENTLE_SHELL_BIN, GENTLE_MCP_LOG_LEVEL, GENTLE_MCP_WORKSPACE_ROOTS
+  config.ts   environment parser, bounded limits, and child environment allow/deny policy
   compat.ts   pure parser and gate for the `gentle-shell --version --json` contract
   index.ts    bin entry: McpServer over StdioServerTransport, diagnostics on stderr only
   transport/  the child-process plane: owns one child's stdin, stdout, and stderr, nothing else

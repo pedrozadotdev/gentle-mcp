@@ -463,7 +463,7 @@ describe('compat gate', () => {
       probe: () =>
         probeShellVersion({
           executable: VERSION_PROBE_FIXTURE,
-          env: { FAKE_PROBE_MODE: 'unparseable' },
+          env: { ANTHROPIC_PROBE_MODE: 'unparseable' },
         }),
       transport: { spawn: spawnSpy },
     });

@@ -25,7 +25,7 @@ async function probe(
   const argvFile = join(directory, 'argv.json');
   const result = await probeShellVersion({
     executable: FIXTURE,
-    env: { ...process.env, FAKE_PROBE_MODE: mode, FAKE_PROBE_ARGV_FILE: argvFile },
+    env: { ANTHROPIC_PROBE_MODE: mode, ANTHROPIC_PROBE_ARGV_FILE: argvFile },
     timeoutMs: 5_000,
     ...overrides,
   });
@@ -129,10 +129,36 @@ describe('probeShellVersion', () => {
     await expect(closed[0]).resolves.toBeDefined();
   });
 
+  it('sanitizes the probe environment and omits the interactive-host flag', async () => {
+    let seen: Readonly<Record<string, string | undefined>> = {};
+    const spawnSeam: SpawnFunction = (executable, args, options) => {
+      seen = options.env;
+      return nodeSpawn(executable, [...args], { ...options, stdio: [...options.stdio] });
+    };
+
+    const { result } = await probe('ok', {
+      env: {
+        PATH: process.env.PATH,
+        SECRET_TOKEN: 'host-secret',
+        NODE_OPTIONS: '--require ./evil.cjs',
+        GENTLE_SHELL_INTERACTIVE_HOST: '1',
+        ANTHROPIC_PROBE_MODE: 'ok',
+      },
+      spawn: spawnSeam,
+    });
+
+    expect(verdictOf(result).kind).toBe('compatible');
+    expect(seen['ANTHROPIC_PROBE_MODE']).toBe('ok');
+    expect(seen['PATH']).toBe(process.env.PATH);
+    expect(seen).not.toHaveProperty('SECRET_TOKEN');
+    expect(seen).not.toHaveProperty('NODE_OPTIONS');
+    expect(seen).not.toHaveProperty('GENTLE_SHELL_INTERACTIVE_HOST');
+  });
+
   it('bounds the payload instead of truncating it into a verdict', async () => {
     const { result } = await probe('flood', {
       maxOutputBytes: 1_024,
-      env: { ...process.env, FAKE_PROBE_MODE: 'flood', FAKE_PROBE_FLOOD_BYTES: '65536' },
+      env: { ANTHROPIC_PROBE_MODE: 'flood', ANTHROPIC_PROBE_FLOOD_BYTES: '65536' },
     });
 
     expect(failureOf(result)).toEqual({

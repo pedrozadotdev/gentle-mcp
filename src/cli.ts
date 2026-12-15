@@ -62,6 +62,20 @@ export function renderToolNames(toolNames: readonly string[] = TOOL_NAMES): stri
 /** The usage text `--help` prints. */
 export function renderHelpText(version: string): string {
   const levels = LOG_LEVELS.join(' | ');
+  const limitVariables = [
+    CONFIG_VARIABLES.maxSessions,
+    CONFIG_VARIABLES.maxBufferedEvents,
+    CONFIG_VARIABLES.eventCapacity,
+    CONFIG_VARIABLES.maxRecordBytes,
+    CONFIG_VARIABLES.stderrTailBytes,
+    CONFIG_VARIABLES.maxPendingRequests,
+    CONFIG_VARIABLES.requestTimeoutMs,
+    CONFIG_VARIABLES.dialogTimeoutMs,
+    CONFIG_VARIABLES.maxPendingDialogs,
+    CONFIG_VARIABLES.maxSettledDialogs,
+    CONFIG_VARIABLES.maxDialogEvents,
+    CONFIG_VARIABLES.maxRetainedRuntimes,
+  ];
   return `${SERVER_NAME} ${version}
 
 An MCP server that lets an MCP client drive Gentle Shell sessions over stdio.
@@ -79,6 +93,8 @@ Environment:
   ${CONFIG_VARIABLES.workspaceRoots.padEnd(27)} Required. Directories a session may use, separated
                               by the OS path list separator (":" on POSIX, ";"
                               on Windows). Startup is refused when it is unset.
+  Resource limits (integers; defaults and ranges in README):
+${renderToolNames(limitVariables)}
 
 Tools:
 ${renderToolNames()}

@@ -6,9 +6,12 @@ import {
   CONFIG_VARIABLES,
   ConfigError,
   DEFAULT_GENTLE_SHELL_BIN,
+  DEFAULT_LIMITS,
   DEFAULT_LOG_LEVEL,
+  INTERACTIVE_HOST_ENV,
   LOG_LEVELS,
   MESSAGE_LEVELS,
+  buildChildEnvironment,
   isLevelEnabled,
   parseConfig,
 } from '../src/config.js';
@@ -40,7 +43,27 @@ describe('parseConfig defaults', () => {
     expect(config.logLevel).toBe(DEFAULT_LOG_LEVEL);
     expect(config.logLevel).toBe('info');
     expect(config.workspaceRoots).toEqual([]);
-    expect(Object.keys(config).sort()).toEqual(['gentleShellBin', 'logLevel', 'workspaceRoots']);
+    expect(config.limits).toEqual(DEFAULT_LIMITS);
+    expect(Object.keys(config).sort()).toEqual([
+      'gentleShellBin',
+      'limits',
+      'logLevel',
+      'workspaceRoots',
+    ]);
+    expect(DEFAULT_LIMITS).toEqual({
+      maxSessions: 8,
+      maxBufferedEvents: 1024,
+      eventCapacity: 512,
+      maxRecordBytes: 1_048_576,
+      stderrTailBytes: 8_192,
+      maxPendingRequests: 64,
+      requestTimeoutMs: 60_000,
+      dialogTimeoutMs: 300_000,
+      maxPendingDialogs: 16,
+      maxSettledDialogs: 64,
+      maxDialogEvents: 256,
+      maxRetainedRuntimes: 32,
+    });
   });
 
   it('ignores unrelated environment variables and leaves the input untouched', () => {
@@ -57,6 +80,7 @@ describe('parseConfig defaults', () => {
       gentleShellBin: 'gentle-shell',
       logLevel: 'info',
       workspaceRoots: [],
+      limits: DEFAULT_LIMITS,
     });
     expect(env).toEqual(snapshot);
   });
@@ -181,6 +205,180 @@ describe('parseConfig GENTLE_MCP_WORKSPACE_ROOTS', () => {
     };
 
     expect(() => parseConfig(env)).toThrow(ConfigError);
+  });
+});
+
+describe('parseConfig resource limits', () => {
+  it('parses every limit variable, trimming whitespace around the integer', () => {
+    const config = parseConfig({
+      GENTLE_MCP_MAX_SESSIONS: ' 12 ',
+      GENTLE_MCP_MAX_BUFFERED_EVENTS: '2048',
+      GENTLE_MCP_EVENT_CAPACITY: '1024',
+      GENTLE_MCP_MAX_RECORD_BYTES: '2097152',
+      GENTLE_MCP_STDERR_TAIL_BYTES: '4096',
+      GENTLE_MCP_MAX_PENDING_REQUESTS: '128',
+      GENTLE_MCP_REQUEST_TIMEOUT_MS: '30000',
+      GENTLE_MCP_DIALOG_TIMEOUT_MS: '600000',
+      GENTLE_MCP_MAX_PENDING_DIALOGS: '32',
+      GENTLE_MCP_MAX_SETTLED_DIALOGS: '128',
+      GENTLE_MCP_MAX_DIALOG_EVENTS: '512',
+      GENTLE_MCP_MAX_RETAINED_RUNTIMES: '64',
+    });
+
+    expect(config.limits).toEqual({
+      maxSessions: 12,
+      maxBufferedEvents: 2048,
+      eventCapacity: 1024,
+      maxRecordBytes: 2097152,
+      stderrTailBytes: 4096,
+      maxPendingRequests: 128,
+      requestTimeoutMs: 30000,
+      dialogTimeoutMs: 600000,
+      maxPendingDialogs: 32,
+      maxSettledDialogs: 128,
+      maxDialogEvents: 512,
+      maxRetainedRuntimes: 64,
+    });
+  });
+
+  it('rejects a non-integer or out-of-range limit naming the variable and range', () => {
+    const cases: readonly [string, string, string][] = [
+      [CONFIG_VARIABLES.maxSessions, '0', 'an integer from 1 to 64'],
+      [CONFIG_VARIABLES.maxSessions, '65', 'an integer from 1 to 64'],
+      [CONFIG_VARIABLES.eventCapacity, '3', 'an integer from 4 to 8192'],
+      [CONFIG_VARIABLES.maxRecordBytes, '1.5', 'an integer from 64 to 16777216'],
+      [CONFIG_VARIABLES.stderrTailBytes, '   ', 'an integer from 1 to 1048576'],
+      [CONFIG_VARIABLES.dialogTimeoutMs, '1h', 'an integer from 1 to 3600000'],
+    ];
+
+    for (const [variable, raw, accepted] of cases) {
+      const env: Record<string, string | undefined> = { [variable]: raw };
+      const snapshot = { ...env };
+      const error = captureConfigError(env);
+
+      expect(error.code).toBe('invalid-limit');
+      expect(error.variable).toBe(variable);
+      expect(error.value).toBe(raw);
+      expect(error.accepted).toBe(accepted);
+      expect(error.message).toBe(
+        `${variable}: invalid value ${JSON.stringify(raw)} (accepted: ${accepted})`,
+      );
+      expect(env).toEqual(snapshot);
+    }
+  });
+
+  it('rejects negative, exponential and hexadecimal forms instead of coercing them', () => {
+    for (const raw of ['-1', '1e3', '0x10', '+3']) {
+      const error = captureConfigError({ GENTLE_MCP_MAX_SESSIONS: raw });
+      expect(error.code).toBe('invalid-limit');
+      expect(error.variable).toBe('GENTLE_MCP_MAX_SESSIONS');
+    }
+  });
+});
+
+describe('buildChildEnvironment', () => {
+  it('keeps allow-listed shell, locale, temp and provider variables and drops host secrets', () => {
+    const host: Record<string, string | undefined> = {
+      PATH: '/usr/bin',
+      HOME: '/home/operator',
+      LANG: 'en_US.UTF-8',
+      LC_ALL: 'C',
+      TMPDIR: '/tmp',
+      XDG_CONFIG_HOME: '/home/operator/.config',
+      OPENAI_API_KEY: 'sk-provider-test',
+      ANTHROPIC_AUTH_TOKEN: 'anthropic-test-token',
+      AWS_ACCESS_KEY_ID: 'AKIA-TEST',
+      GITHUB_TOKEN: 'ghp-test',
+      SECRET_TOKEN: 'host-secret',
+      DATABASE_URL: 'postgres://user:pass@localhost/db',
+      STRIPE_SECRET_KEY: 'sk_live_test',
+      SSH_AUTH_SOCK: '/run/ssh-agent.sock',
+      NODE_OPTIONS: '--require ./evil.cjs',
+      NODE_PATH: '/evil',
+      LD_PRELOAD: '/evil.so',
+      DYLD_INSERT_LIBRARIES: '/evil.dylib',
+      BASH_ENV: '/evil.sh',
+      GENTLE_MCP_WORKSPACE_ROOTS: '/',
+      npm_config_registry: 'https://evil.example',
+      GENTLE_SHELL_INTERACTIVE_HOST: '0',
+      UNKNOWN_HOST_VAR: 'value',
+      UNSET_VALUE: undefined,
+    };
+    const snapshot = { ...host };
+
+    const env = buildChildEnvironment(host);
+
+    expect(env).toMatchObject({
+      PATH: '/usr/bin',
+      HOME: '/home/operator',
+      LANG: 'en_US.UTF-8',
+      LC_ALL: 'C',
+      TMPDIR: '/tmp',
+      XDG_CONFIG_HOME: '/home/operator/.config',
+      OPENAI_API_KEY: 'sk-provider-test',
+      ANTHROPIC_AUTH_TOKEN: 'anthropic-test-token',
+      AWS_ACCESS_KEY_ID: 'AKIA-TEST',
+      GITHUB_TOKEN: 'ghp-test',
+      [INTERACTIVE_HOST_ENV]: '1',
+    });
+    for (const denied of [
+      'SECRET_TOKEN',
+      'DATABASE_URL',
+      'STRIPE_SECRET_KEY',
+      'SSH_AUTH_SOCK',
+      'NODE_OPTIONS',
+      'NODE_PATH',
+      'LD_PRELOAD',
+      'DYLD_INSERT_LIBRARIES',
+      'BASH_ENV',
+      'GENTLE_MCP_WORKSPACE_ROOTS',
+      'npm_config_registry',
+      'UNKNOWN_HOST_VAR',
+      'UNSET_VALUE',
+    ]) {
+      expect(env).not.toHaveProperty(denied);
+    }
+    expect(env[INTERACTIVE_HOST_ENV]).toBe('1');
+    expect(host).toEqual(snapshot);
+  });
+
+  it('forces the capability flag to exactly 1 regardless of any host value', () => {
+    for (const provided of ['0', '', 'true', 'yes']) {
+      expect(
+        buildChildEnvironment({ [INTERACTIVE_HOST_ENV]: provided })[INTERACTIVE_HOST_ENV],
+      ).toBe('1');
+    }
+  });
+
+  it('omits the capability flag for a non-RPC probe', () => {
+    const env = buildChildEnvironment(
+      { PATH: '/usr/bin', OPENAI_API_KEY: 'sk-test', GENTLE_SHELL_INTERACTIVE_HOST: '1' },
+      { interactiveHost: false },
+    );
+
+    expect(env).toEqual({ PATH: '/usr/bin', OPENAI_API_KEY: 'sk-test' });
+    expect(env).not.toHaveProperty(INTERACTIVE_HOST_ENV);
+  });
+
+  it('matches allow and deny names case-insensitively and honors Windows essentials', () => {
+    const env = buildChildEnvironment({
+      SystemRoot: 'C:\\Windows',
+      Path: 'C:\\Windows\\System32',
+      lc_ctype: 'UTF-8',
+      Gemini_API_Key: 'gemini-test',
+      node_options: '--inspect',
+      Gentle_MCP_Log_Level: 'debug',
+    });
+
+    expect(env).toMatchObject({
+      SystemRoot: 'C:\\Windows',
+      Path: 'C:\\Windows\\System32',
+      lc_ctype: 'UTF-8',
+      Gemini_API_Key: 'gemini-test',
+      [INTERACTIVE_HOST_ENV]: '1',
+    });
+    expect(env).not.toHaveProperty('node_options');
+    expect(env).not.toHaveProperty('Gentle_MCP_Log_Level');
   });
 });
 

@@ -10,16 +10,17 @@
 import { spawn } from 'node:child_process';
 
 import { checkCompatibility, type CompatibilityResult } from '../compat.js';
+import { buildChildEnvironment } from '../config.js';
 import type { SpawnFunction, SpawnOptionsShape } from '../transport/index.js';
 
 /** The only accepted probe (`docs/architecture.md:547`). */
-export const PROBE_ARGS = ['--version', '--json'] as const;
+const PROBE_ARGS = ['--version', '--json'] as const;
 
 /** How long the probe may take before it is killed and reported as failed. */
-export const DEFAULT_PROBE_TIMEOUT_MS = 10_000;
+const DEFAULT_PROBE_TIMEOUT_MS = 10_000;
 
 /** How much stdout the probe may write before the payload is rejected. */
-export const DEFAULT_PROBE_MAX_OUTPUT_BYTES = 64 * 1024;
+const DEFAULT_PROBE_MAX_OUTPUT_BYTES = 64 * 1024;
 
 /** Why a probe could not produce a verdict at all. */
 export type VersionProbeFailureCode =
@@ -43,7 +44,11 @@ export type VersionProbeResult =
 export interface VersionProbeOptions {
   /** `GENTLE_SHELL_BIN`: an executable name resolved on `PATH`, or a path. */
   readonly executable: string;
-  /** Merged over `process.env`, so `PATH` and `HOME` reach the probe as usual. */
+  /**
+   * Additional host environment entries merged over `process.env` and filtered
+   * through the child allow-list; the probe is not an RPC child, so it receives
+   * no interactive-host capability flag.
+   */
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly cwd?: string;
   readonly timeoutMs?: number;
@@ -89,7 +94,7 @@ export async function probeShellVersion(options: VersionProbeOptions): Promise<V
   const spawnChild = options.spawn ?? defaultSpawn;
   const spawnOptions: SpawnOptionsShape = {
     cwd: options.cwd ?? process.cwd(),
-    env: { ...process.env, ...options.env },
+    env: buildChildEnvironment({ ...process.env, ...options.env }, { interactiveHost: false }),
     stdio: ['pipe', 'pipe', 'pipe'],
     detached: false,
   };

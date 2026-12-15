@@ -29,6 +29,7 @@
  */
 import { spawn } from 'node:child_process';
 
+import { buildChildEnvironment, INTERACTIVE_HOST_ENV } from '../config.js';
 import { TransportError } from './errors.js';
 import { JsonlReader, describeRawRecord, encodeRecord } from './jsonl.js';
 import { RequestCorrelator } from './request-correlator.js';
@@ -47,10 +48,10 @@ import type { StderrTailSnapshot } from './stderr-tail.js';
 /**
  * Capability flag forced onto every managed child (`docs/security.md:102`).
  *
- * It is set **after** the caller's overrides, because `docs/security.md:106`
- * forbids accepting a client-supplied value for it.
+ * The policy lives in `src/config.ts`, which forces the exact value `"1"` and
+ * never accepts a host- or client-supplied value for it.
  */
-export const INTERACTIVE_HOST_ENV = 'GENTLE_SHELL_INTERACTIVE_HOST';
+export { INTERACTIVE_HOST_ENV };
 
 /** The fixed RPC prefix, before any caller-supplied argument (`docs/architecture.md:145`). */
 export const RPC_MODE_ARGS = ['--mode', 'rpc'] as const;
@@ -136,8 +137,12 @@ export interface TransportOptions {
   readonly workspaceRoot: string;
   /** Appended after {@link RPC_MODE_ARGS}, so the RPC mode can never be displaced. */
   readonly args?: readonly string[];
-  /** Overrides merged over `process.env`; `GENTLE_SHELL_INTERACTIVE_HOST` is forced last. */
-  readonly env?: Readonly<Record<string, string>>;
+  /**
+   * Host environment snapshot filtered through the child allow/deny policy;
+   * defaults to `process.env` captured at construction. Arbitrary overrides are
+   * refused, so no caller can inject a denied variable or secret.
+   */
+  readonly environment?: Readonly<Record<string, string | undefined>>;
   readonly startupTimeoutMs?: number;
   readonly shutdownGraceMs?: number;
   readonly killGraceMs?: number;
@@ -253,7 +258,7 @@ export class ProcessTransport {
   readonly #executable: string;
   readonly #workspaceRoot: string;
   readonly #args: readonly string[];
-  readonly #env: Readonly<Record<string, string>>;
+  readonly #environment: Readonly<Record<string, string | undefined>>;
   readonly #startupTimeoutMs: number;
   readonly #shutdownGraceMs: number;
   readonly #killGraceMs: number;
@@ -287,7 +292,7 @@ export class ProcessTransport {
     this.#executable = options.executable;
     this.#workspaceRoot = options.workspaceRoot;
     this.#args = options.args ?? [];
-    this.#env = options.env ?? {};
+    this.#environment = { ...(options.environment ?? process.env) };
 
     // Validated eagerly: a bound that cannot bound anything is a caller bug, and
     // finding it at spawn time would hide it behind a process that already ran.
@@ -617,9 +622,9 @@ export class ProcessTransport {
     this.#wire(child);
   }
 
-  /** `docs/security.md:106`: the caller's environment can never win this flag. */
+  /** `docs/security.md` §5.4: allow-listed host variables plus the forced flag. */
   #childEnvironment(): NodeJS.ProcessEnv {
-    return { ...process.env, ...this.#env, [INTERACTIVE_HOST_ENV]: '1' };
+    return buildChildEnvironment(this.#environment);
   }
 
   #wire(child: ChildProcess): void {

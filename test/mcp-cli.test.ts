@@ -101,6 +101,8 @@ describe('renderHelpText', () => {
     expect(text).toContain('--help');
     expect(text).toContain('--version');
     expect(text).toContain('GENTLE_MCP_WORKSPACE_ROOTS');
+    expect(text).toContain('GENTLE_MCP_MAX_SESSIONS');
+    expect(text).toContain('GENTLE_MCP_MAX_PENDING_DIALOGS');
     expect(text).toContain('path list separator');
     expect(text).toContain('silent');
     expect(text).toContain('gentle_create_session');

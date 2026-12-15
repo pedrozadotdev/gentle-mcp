@@ -1,0 +1,118 @@
+# Feature: security, process isolation, and operational limits (Issue #11, Roadmap Wave 5)
+
+Security hardening for the local MCP stdio server: explicit trust boundaries, child environment allow/deny, redaction and structured diagnostics, bounded resources, per-tool validation, and platform-safe process termination. Requirements are quoted verbatim from Issue #11 and the roadmap (Issue #14).
+
+## Specs
+
+### S1 — Goal (Issue #11, verbatim)
+
+Make the server safe to run as a bot-controlled local process, with explicit trust boundaries and bounded resource usage.
+
+### S2 — Scope (Issue #11, verbatim)
+
+- Define the threat model: MCP caller, external controller, Gentle Shell child, workspace files, environment variables, and arbitrary task content.
+- Restrict workspace roots through configuration; canonicalize paths and reject symlink/path traversal escapes where feasible.
+- Define environment variable allow/deny behavior; avoid leaking host secrets into child environments or tool output.
+- Redact secrets and sensitive environment values from logs/errors.
+- Bound sessions, concurrent requests, pending dialogs, event buffers, stderr buffers, JSONL record sizes, MCP response sizes, and wait durations.
+- Add per-tool validation, rate/size limits, and safe defaults.
+- Ensure child process execution does not interpolate user input into a shell command; spawn executable and args directly.
+- Handle platform-specific process group termination safely.
+- Document that anyone with access to MCP stdio/transport can operate the sessions; remote exposure requires an authenticated, authorized transport/proxy outside the initial stdio server.
+- Ensure the interactive host environment flag is not treated as authentication/authorization.
+- Define behavior for filesystem modifications and Git workspace operations as delegated Gentle Shell capabilities, not MCP-side filesystem primitives.
+- Add structured logging to stderr with session IDs and correlation IDs; never log prompt contents or secrets by default.
+
+### S3 — Tests (Issue #11, verbatim)
+
+- Workspace traversal and symlink escape cases.
+- Environment allow/deny and redaction.
+- Oversized payloads/buffers and request throttling.
+- Cross-session ID attacks.
+- Process termination and cleanup.
+- No shell interpolation/injection path.
+
+### S4 — Acceptance criteria (Issue #11, verbatim)
+
+- Threat model and deployment warnings are documented.
+- Untrusted inputs are validated and resource consumption is bounded.
+- Secrets do not appear in routine logs or errors.
+- Remote unauthenticated exposure is explicitly unsupported.
+
+### S5 — Dependencies (Issue #11, verbatim)
+
+Wave 1 session/process manager; Wave 4 MCP server.
+
+### S6 — Roadmap decisions that bind this work (Issue #14, verbatim)
+
+- Use Pi RPC JSONL over child stdin/stdout as the process transport. Keep child stdout isolated from MCP server stdout; route diagnostics to stderr.
+- Set `GENTLE_SHELL_INTERACTIVE_HOST=1` in the managed child environment so Gentle Shell exposes RPC-host UI dialogs and its Desktop RPC surface.
+- `GENTLE_SHELL_INTERACTIVE_HOST=1` is a capability flag, not authentication, authorization, or evidence of human consent.
+- Initial server transport is MCP stdio. Remote deployment/authentication is outside the initial release; never expose an unauthenticated remote control endpoint.
+- The external AI should answer routine engineering and low-risk reversible questions autonomously.
+- If a question requires a user preference, secret, provider consent, maintenance authorization, production deployment approval, or destructive/irreversible action, the external controller asks the human via its own channel and later supplies the authorized answer.
+
+## Tasks
+
+| ID | Specs | Route | Commit | Status |
+| --- | --- | --- | --- | --- |
+| T1 | S2, S3, S4, S6 | inline | pending | pending |
+| T2 | S2, S3, S4 | inline | pending | pending |
+| T3 | S2, S3, S4 | inline | pending | pending |
+| T4 | S2, S3, S4 | inline | pending | pending |
+| T5 | S1, S2, S3, S4 | inline | pending | pending |
+
+## Log
+
+### L1 — User request (verbatim)
+
+Implement Issue #${1} following the roadmap (Issue #14) in this repository.
+
+## Scope and workflow
+
+1. Follow Organic Driven Development. Explore what already exists before writing. For a large
+   change, create the feature document under `odd/tasks/` with verbatim specs, task rows, and a
+   log. Treat the issue text and its acceptance criteria as the requirements and keep them verbatim.
+2. Work in reviewable slices. Each slice ends with a conventional commit on the feature branch,
+   with tests and docs alongside the behavior. Never leave a slice uncommitted for review.
+3. Before any OCR pass, make the cheap gates green: `pnpm format:check`, `pnpm lint`,
+   `pnpm typecheck`, `pnpm test`, `pnpm build`, and `npx fallow audit` when the repo is TypeScript.
+   These strip mechanical findings (dead exports, unused class members, import errors) so the paid
+   review only sees what needs judgment.
+
+## Review with the open-code-review skill, per commit and bounded
+
+- Review each commit slice on its own with `ocr review --commit <sha>`, never the whole workspace
+  and never the whole diff from main. A workspace review re-reviews every uncommitted line on
+  every pass; that is what made a previous run cost 2h40m for one issue.
+- First pass of a slice, with analysis:
+  `ocr review --commit <sha> --audience agent --analysis --format json --output /tmp/ocr-${1}-<sha>-1.json --background "<what this slice does and the contract it must keep>"`.
+- Treat every finding as a claim: verify it against the code first, fix what is real, and record why
+  for anything you reject. Fix all verified findings of any severity in one batch, then commit the
+  fixes as their own commit (same slice scope).
+- Confirmation pass, WITHOUT `--analysis`, on that fix commit only:
+  `ocr review --commit <fix-sha> --audience agent --format json --output /tmp/ocr-${1}-<fix-sha>-2.json`.
+- Hard limits: at most 2 OCR passes per commit slice, at most 6 passes total for the issue. Never
+  start a third pass on a slice. Never re-run a pass that returned no findings or only low-severity
+  findings.
+- Stop rule: after a slice's second pass, fix only medium and high findings; record any remaining
+  low findings in the feature document's log as accepted and stop. Report them instead of looping.
+- Skip OCR for commits that only touch docs, the ODD feature document, or a single test assertion;
+  say so in the report.
+- If a concern genuinely spans slices, run one whole-branch pass at the very end with
+  `ocr review --from main --to HEAD --audience agent --format json`, at most once.
+- Record the review evidence in the feature document's log: each pass, its findings, and what
+  changed.
+
+## Report at the end, in this order
+
+1. What shipped per slice, with commit hashes and the test evidence for each.
+2. Every OCR finding: severity, verified or rejected with the reason, and what changed.
+3. The OCR passes you ran, their durations, and the total time.
+4. Any finding left open, and any check that could not run.
+
+Do not push or open a pull request unless I ask.
+
+### L2 — Baseline evidence
+
+Branch `issue-11` at `6fc13f4` (merge of issue #9). Baseline gates green: `pnpm format:check`, `pnpm lint`, `pnpm typecheck`, `pnpm test` (37 files, 651 tests), `pnpm build`, `npx fallow audit`.

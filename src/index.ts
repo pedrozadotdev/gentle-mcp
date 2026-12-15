@@ -127,6 +127,21 @@ async function main(): Promise<void> {
   const managerOptions: SessionManagerOptions = {
     executable: config.gentleShellBin,
     workspaceRoots: config.workspaceRoots,
+    maxSessions: config.limits.maxSessions,
+    maxBufferedSessionEvents: config.limits.maxBufferedEvents,
+    transport: {
+      maxBufferedEvents: config.limits.maxBufferedEvents,
+      maxRecordBytes: config.limits.maxRecordBytes,
+      stderrTailBytes: config.limits.stderrTailBytes,
+      maxPendingRequests: config.limits.maxPendingRequests,
+      requestTimeoutMs: config.limits.requestTimeoutMs,
+    },
+    dialogs: {
+      dialogTimeoutMs: config.limits.dialogTimeoutMs,
+      maxPendingDialogs: config.limits.maxPendingDialogs,
+      maxSettledDialogs: config.limits.maxSettledDialogs,
+      maxDialogEvents: config.limits.maxDialogEvents,
+    },
     log,
   };
   let sessions: SessionManager;
@@ -140,7 +155,15 @@ async function main(): Promise<void> {
     return;
   }
 
-  const runtimes = new SessionRuntimeRegistry({ sessions, log });
+  const runtimes = new SessionRuntimeRegistry({
+    sessions,
+    log,
+    bounds: {
+      eventCapacity: config.limits.eventCapacity,
+      commandTimeoutMs: config.limits.requestTimeoutMs,
+      maxRetainedRuntimes: config.limits.maxRetainedRuntimes,
+    },
+  });
   const server: McpServer = createGentleMcpServer({
     runtimes,
     log,
