@@ -104,6 +104,14 @@ export interface DesktopSnapshotOptions extends DesktopCallOptions {
   readonly sections?: readonly string[];
 }
 
+/** One observed child-session switch boundary. */
+export interface DesktopSwitchBoundary {
+  readonly kind: 'switch_boundary';
+  readonly outcome: 'confirmed' | 'unknown';
+  readonly targetSessionId: string | null;
+  readonly currentSessionId: string | null;
+}
+
 /**
  * Everything the client tells a subscriber.
  *
@@ -118,6 +126,7 @@ export type DesktopClientEvent =
   | { readonly kind: 'duplicate_event'; readonly seq: number }
   | { readonly kind: 'malformed_payload'; readonly reason: string }
   | { readonly kind: 'unknown_response'; readonly requestId: string | null }
+  | DesktopSwitchBoundary
   | {
       readonly kind: 'capabilities_changed';
       readonly state: DesktopCapabilityState;
@@ -130,6 +139,7 @@ interface PendingEntry {
   readonly requestId: string;
   readonly piId: string;
   readonly method: string;
+  readonly targetSessionId: string | null;
   readonly resolve: (value: unknown) => void;
   readonly reject: (error: DesktopRpcError) => void;
   readonly signal: AbortSignalLike | undefined;
@@ -165,6 +175,31 @@ function reportsNoSwitch(data: unknown): boolean {
   return isPlainObject(data) && (data['changed'] === false || data['cancelled'] === true);
 }
 
+function switchTarget(params: DesktopParams): string | null {
+  const id = params['id'];
+  return typeof id === 'string' && id !== '' ? id : null;
+}
+
+/**
+ * Classifies a successful switch reply into the boundary it proves, or null for
+ * an explicit no-op/cancellation. Only `changed: true` is a confirmed switch;
+ * missing switch facts are ambiguous, never confirmation.
+ */
+function switchBoundaryForSuccess(
+  data: unknown,
+): { readonly outcome: 'confirmed' | 'unknown'; readonly currentSessionId: string | null } | null {
+  if (reportsNoSwitch(data)) {
+    return null;
+  }
+  if (!isPlainObject(data) || data['changed'] !== true) {
+    return { outcome: 'unknown', currentSessionId: null };
+  }
+  return {
+    outcome: 'confirmed',
+    currentSessionId: typeof data['id'] === 'string' ? data['id'] : null,
+  };
+}
+
 /** Keep a transport's known refusal; an unproven write outcome is unknown. */
 function outcomeOf(error: unknown): DesktopRpcErrorOutcome {
   if (error instanceof Error && (error as { outcome?: unknown }).outcome === 'not-sent') {
@@ -186,6 +221,7 @@ export class DesktopRpcClient {
   readonly #maxPendingRequests: number;
   readonly #requestIdPrefix: string;
   readonly #log: DesktopLog;
+  readonly #switchBoundaryHandlers = new Set<(event: DesktopSwitchBoundary) => void>();
   readonly #events = new Subscribers<DesktopClientEvent>({
     onError: (error: unknown) => {
       this.#log('error', `desktop subscriber threw: ${String(error)}`);
@@ -261,6 +297,17 @@ export class DesktopRpcClient {
   /** Subscribes to events and diagnostics; the returned function unsubscribes. */
   subscribe(handler: (event: DesktopClientEvent) => void): () => void {
     return this.#events.subscribe(handler);
+  }
+
+  /**
+   * Subscribes to switch boundaries synchronously, before later widget events
+   * in the same dispatch can be processed. Returns the unsubscribe function.
+   */
+  subscribeSwitchBoundary(handler: (event: DesktopSwitchBoundary) => void): () => void {
+    this.#switchBoundaryHandlers.add(handler);
+    return () => {
+      this.#switchBoundaryHandlers.delete(handler);
+    };
   }
 
   /**
@@ -342,7 +389,7 @@ export class DesktopRpcClient {
       });
     }
 
-    const promise = this.#register(requestId, piId, method, options);
+    const promise = this.#register(requestId, piId, method, options, params);
 
     // Registration can settle synchronously from a signal that aborted between
     // the check above and the listener installation. If it did, the entry is
@@ -519,6 +566,30 @@ export class DesktopRpcClient {
     }
   }
 
+  #emitSwitchBoundary(
+    entry: PendingEntry,
+    outcome: 'confirmed' | 'unknown',
+    currentSessionId: string | null,
+  ): void {
+    const event: DesktopSwitchBoundary = {
+      kind: 'switch_boundary',
+      outcome,
+      targetSessionId: entry.targetSessionId,
+      currentSessionId: outcome === 'confirmed' ? currentSessionId : null,
+    };
+    for (const handler of [...this.#switchBoundaryHandlers]) {
+      try {
+        handler(event);
+      } catch (error) {
+        this.#log(
+          'error',
+          `a switch-boundary subscriber threw: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+    this.#emit(event, true);
+  }
+
   #resetAfterSwitch(): void {
     this.#sequence.reset();
     this.#setCapabilityState('unknown', null);
@@ -610,6 +681,7 @@ export class DesktopRpcClient {
     piId: string,
     method: string,
     options: DesktopCallOptions,
+    params: DesktopParams,
   ): Promise<unknown> {
     const timeoutMs = requirePositiveInteger(
       options.timeoutMs ?? this.#requestTimeoutMs,
@@ -621,6 +693,7 @@ export class DesktopRpcClient {
         requestId,
         piId,
         method,
+        targetSessionId: method === 'switch_session' ? switchTarget(params) : null,
         resolve,
         reject,
         signal: options.signal,
@@ -693,7 +766,10 @@ export class DesktopRpcClient {
       const rejection = this.#withCapabilities(error);
       if (entry.method === 'switch_session' && rejection.outcome === 'unknown') {
         // The child may already have switched, so the old sequence baseline and
-        // contract can no longer describe the session.
+        // contract can no longer describe the session. Publish the uncertainty
+        // boundary before any later widget event in the same dispatch can enter
+        // the stream.
+        this.#emitSwitchBoundary(entry, 'unknown', null);
         this.#resetAfterSwitch();
       }
       entry.reject(rejection);
@@ -833,8 +909,12 @@ export class DesktopRpcClient {
     }
 
     if (envelope.ok) {
-      if (entry.method === 'switch_session' && !reportsNoSwitch(envelope.data)) {
-        this.#resetAfterSwitch();
+      if (entry.method === 'switch_session') {
+        const boundary = switchBoundaryForSuccess(envelope.data);
+        if (boundary !== null) {
+          this.#emitSwitchBoundary(entry, boundary.outcome, boundary.currentSessionId);
+          this.#resetAfterSwitch();
+        }
       }
       this.#settle(entry, null, envelope.data);
       return;

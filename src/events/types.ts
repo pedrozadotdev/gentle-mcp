@@ -6,9 +6,14 @@
  * successful child-session switch keeps the managed MCP session id and publishes
  * a `session_switched` boundary that distinguishes a confirmed switch from an
  * unknown outcome, so consumers never have to infer the underlying session from
- * mixed history. Sequence numbers are assigned here, once, at publish time, and
- * are never reordered, collapsed, or renumbered (S3): the transport keeps no
- * local ordering field, and the session plane is a lossy hand-off queue, not a
+ * mixed history. The Desktop client publishes that boundary synchronously when
+ * it observes the switch outcome, before subsequent Desktop events in the same
+ * dispatch are processed. Around a confirmed boundary, earlier events belong to
+ * the previous underlying session and later events to the replacement; around
+ * an unknown boundary, later events cannot be assumed to belong to the previous
+ * session. Sequence numbers are assigned here, once, at publish time, and are
+ * never reordered, collapsed, or renumbered (S3): the transport keeps no local
+ * ordering field, and the session plane is a lossy hand-off queue, not a
  * history.
  *
  * Every kind below is an observation. None of them is an inference: a state that
@@ -200,7 +205,8 @@ export type SessionEventPayload =
       readonly outcome: SessionSwitchOutcome;
       /** The stable managed MCP session id, not the underlying Gentle Shell session id. */
       readonly sessionId: string;
-      readonly targetSessionId: string;
+      /** Null only when the client call carried no target session id. */
+      readonly targetSessionId: string | null;
       /** Null whenever the switch outcome is unknown or the child did not report an id. */
       readonly currentSessionId: string | null;
     };

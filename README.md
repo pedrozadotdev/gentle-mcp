@@ -103,8 +103,18 @@ publishes a `session_switched` boundary with `outcome: "confirmed"` only when th
 reports `changed: true`. An ambiguous successful answer or a switch request with an unknown outcome
 (timeout, post-write cancellation, or transport failure) publishes `outcome: "unknown"` with
 `currentSessionId: null`; explicit no-op, cancellation, and pre-execution prompt rejection publish no
-boundary. A switch (including an unknown-outcome failure) resets Desktop sequence tracking and
-capability discovery so the next call re-probes the replacement session.
+boundary. The Desktop RPC client emits the boundary observation synchronously when it processes the
+switch response or an unknown-outcome failure, and the bridge publishes it to the stream before any
+later widget line is processed; a Desktop event carried in the same widget record therefore appears
+after the boundary. A switch (including an unknown-outcome failure) resets Desktop sequence tracking
+and capability discovery so the next call re-probes the session.
+
+Event ordering contract: events before a `confirmed` boundary belong to the previous underlying
+session, and events after it belong to the replacement session. Around an `unknown` boundary, do not
+assume either side: events before the boundary are observations made before the outcome became
+uncertain, and events after it may belong to either underlying session because the switch may or may
+not have happened. Refresh with `gentle_get_status` and capability discovery before attributing
+new-session state.
 `gentle_get_config` returns child-owned configuration text: the child projects safe fields, but
 treat the answer as sensitive user data rather than forwarding it blindly.
 

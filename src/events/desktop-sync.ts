@@ -32,7 +32,7 @@
  * published as `failed` with its own code (S15, `docs/protocols.md` §5.5).
  */
 import { DesktopRpcError } from '../desktop/errors.js';
-import type { DesktopClientEvent } from '../desktop/index.js';
+import type { DesktopClientEvent, DesktopSwitchBoundary } from '../desktop/index.js';
 
 import { EventsError } from './errors.js';
 import type { SessionEventStream } from './stream.js';
@@ -78,6 +78,8 @@ const NOOP_DETACH = (): void => {
 export interface DesktopSyncSource {
   readonly sequence: { readonly desynced: boolean; readonly lastSeq: number | null };
   subscribe(handler: (event: DesktopClientEvent) => void): () => void;
+  /** Synchronous switch-boundary hook when the source provides one. */
+  subscribeSwitchBoundary?(handler: (event: DesktopSwitchBoundary) => void): () => void;
   resync(options?: unknown): Promise<{ readonly seq: number | null }>;
 }
 
@@ -165,6 +167,8 @@ export class DesktopSequenceSync {
 
   #detach: (() => void) | null = null;
   #unsubscribe: (() => void) | null = null;
+  #unsubscribeBoundary: (() => void) | null = null;
+  #syncBoundary = false;
   /** True while one `resync()` is outstanding; this flag is the single-flight latch. */
   #running = false;
   /** True when at least one gap arrived while an attempt was in flight. */
@@ -220,6 +224,12 @@ export class DesktopSequenceSync {
     if (this.#stopped) {
       return NOOP_DETACH;
     }
+    if (this.#source.subscribeSwitchBoundary !== undefined) {
+      this.#syncBoundary = true;
+      this.#unsubscribeBoundary = this.#source.subscribeSwitchBoundary((event) => {
+        this.#publishSwitchBoundary(event);
+      });
+    }
     this.#unsubscribe = this.#source.subscribe((event) => {
       this.#onClientEvent(event);
     });
@@ -253,13 +263,16 @@ export class DesktopSequenceSync {
     const unsubscribe = this.#unsubscribe;
     this.#unsubscribe = null;
     unsubscribe?.();
+    const unsubscribeBoundary = this.#unsubscribeBoundary;
+    this.#unsubscribeBoundary = null;
+    unsubscribeBoundary?.();
   }
 
   /**
    * Handles one client observation, in the order the client emitted it.
    *
-   * Only three kinds are stream observations, and the rest are ignored on
-   * purpose. `out_of_order_event`, `duplicate_event`, `malformed_payload`,
+   * Only the stream observations below are published, and the rest are ignored
+   * on purpose. `out_of_order_event`, `duplicate_event`, `malformed_payload`,
    * `unknown_response`, `capabilities_changed`, and `closed` are diagnostics the
    * client already reports on its own channel; none of them is a gap this stream
    * could close, and republishing them would put a second copy of the client's
@@ -267,8 +280,23 @@ export class DesktopSequenceSync {
    * `seq` in particular is not a gap: the protocol defines the stream as
    * monotonic, so a repeat is a defect the client reports, not missing data.
    */
+  #publishSwitchBoundary(event: DesktopSwitchBoundary): void {
+    this.#publish({
+      kind: 'session_switched',
+      outcome: event.outcome,
+      sessionId: this.#stream.sessionId,
+      targetSessionId: event.targetSessionId,
+      currentSessionId: event.currentSessionId,
+    });
+  }
+
   #onClientEvent(event: DesktopClientEvent): void {
     switch (event.kind) {
+      case 'switch_boundary':
+        if (!this.#syncBoundary) {
+          this.#publishSwitchBoundary(event);
+        }
+        return;
       case 'event':
         this.#publish({
           kind: 'desktop_event',

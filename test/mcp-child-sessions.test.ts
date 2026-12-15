@@ -18,6 +18,7 @@ import {
   DESKTOP_RPC_PROMPT_PREFIX,
   DESKTOP_RPC_SCHEMA,
   DESKTOP_RPC_WIDGET,
+  type DesktopSwitchBoundary,
 } from '../src/desktop/index.js';
 import type { SessionLookup } from '../src/mcp/runtime.js';
 import { SessionRuntimeRegistry } from '../src/mcp/runtime.js';
@@ -63,6 +64,13 @@ interface FakeDesktopOptions {
   readonly silent?: readonly string[];
   /** Methods whose outer prompt is rejected before the domain method runs. */
   readonly rejectPrompt?: readonly string[];
+  /** A Desktop event appended to the same widget record as one method's reply. */
+  readonly eventAfterReply?: {
+    readonly method: string;
+    readonly event: string;
+    readonly seq: number;
+    readonly data?: Record<string, unknown>;
+  };
 }
 
 /**
@@ -79,6 +87,7 @@ class FakeDesktopTransport {
   readonly #answers: ReadonlyMap<string, DesktopAnswer>;
   readonly #silent: Set<string>;
   readonly #rejectPrompt: Set<string>;
+  readonly #eventAfterReply: FakeDesktopOptions['eventAfterReply'];
   #processState: 'ready' | 'failed' = 'ready';
   #exitInfo: {
     readonly code: number | null;
@@ -91,6 +100,7 @@ class FakeDesktopTransport {
     this.#answers = options.answers ?? new Map();
     this.#silent = new Set(options.silent ?? []);
     this.#rejectPrompt = new Set(options.rejectPrompt ?? []);
+    this.#eventAfterReply = options.eventAfterReply;
   }
 
   get state(): 'ready' | 'failed' {
@@ -158,7 +168,25 @@ class FakeDesktopTransport {
     if (this.#silent.has(request.method)) {
       return;
     }
-    this.#reply(request.requestId, this.#answerFor(request));
+    const answer = this.#answerFor(request);
+    if (this.#eventAfterReply?.method === request.method) {
+      const eventLine = JSON.stringify({
+        schema: DESKTOP_RPC_SCHEMA,
+        kind: 'event',
+        seq: this.#eventAfterReply.seq,
+        event: this.#eventAfterReply.event,
+        data: this.#eventAfterReply.data ?? {},
+      });
+      this.emit({
+        type: 'extension_ui_request',
+        id: `ui-${request.requestId}`,
+        method: 'setWidget',
+        widgetKey: DESKTOP_RPC_WIDGET,
+        widgetLines: [this.#responseLine(request.requestId, answer), eventLine],
+      });
+      return;
+    }
+    this.#reply(request.requestId, answer);
   }
 
   /** The Desktop RPC methods the server wrote, in the order it wrote them. */
@@ -237,8 +265,8 @@ class FakeDesktopTransport {
     );
   }
 
-  #reply(requestId: string, answer: DesktopAnswer): void {
-    const line = JSON.stringify(
+  #responseLine(requestId: string, answer: DesktopAnswer): string {
+    return JSON.stringify(
       answer.ok
         ? { schema: DESKTOP_RPC_SCHEMA, kind: 'response', requestId, ok: true, data: answer.data }
         : {
@@ -249,12 +277,15 @@ class FakeDesktopTransport {
             error: answer.error,
           },
     );
+  }
+
+  #reply(requestId: string, answer: DesktopAnswer): void {
     this.emit({
       type: 'extension_ui_request',
       id: `ui-${requestId}`,
       method: 'setWidget',
       widgetKey: DESKTOP_RPC_WIDGET,
-      widgetLines: [line],
+      widgetLines: [this.#responseLine(requestId, answer)],
     });
   }
 }
@@ -563,6 +594,68 @@ describe('child-session observation and switch tools', () => {
       sessionId: 'session-1',
       targetSessionId: 'saved-2',
       currentSessionId: 'child-target-2',
+    });
+  });
+
+  it('publishes the switch boundary before a replacement Desktop event in the same widget record', async () => {
+    const transport = new FakeDesktopTransport({
+      advertised: ['capabilities', 'switch_session'],
+      answers: new Map<string, DesktopAnswer>([
+        ['switch_session', { ok: true, data: { id: 'child-target-2', changed: true } }],
+      ]),
+      eventAfterReply: {
+        method: 'switch_session',
+        event: 'session_snapshot',
+        seq: 1,
+        data: { marker: 'replacement-session' },
+      },
+    });
+    const { client, registry } = await openHarness([buildSession('session-1', transport)]);
+    const observed: DesktopSwitchBoundary[] = [];
+    const unsubscribe = registry
+      .runtime('session-1')
+      .desktop()
+      .subscribeSwitchBoundary((event) => observed.push(event));
+
+    payloadOf<ChildSessionSwitchPayload>(
+      (await client.callTool({
+        name: 'gentle_switch_child_session',
+        arguments: { sessionId: 'session-1', targetSessionId: 'saved-2' },
+      })) as CallToolResult,
+    );
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    unsubscribe();
+
+    expect(observed).toEqual([
+      {
+        kind: 'switch_boundary',
+        outcome: 'confirmed',
+        targetSessionId: 'saved-2',
+        currentSessionId: 'child-target-2',
+      },
+    ]);
+
+    const page = payloadOf<{ events: Record<string, unknown>[] }>(
+      (await client.callTool({
+        name: 'gentle_get_events',
+        arguments: { sessionId: 'session-1' },
+      })) as CallToolResult,
+    );
+    const markerIndex = page.events.findIndex((event) => event['kind'] === 'session_switched');
+    const eventIndex = page.events.findIndex((event) => event['kind'] === 'desktop_event');
+    expect(markerIndex).toBeGreaterThanOrEqual(0);
+    expect(eventIndex).toBeGreaterThan(markerIndex);
+    expect(page.events[markerIndex]).toMatchObject({
+      kind: 'session_switched',
+      outcome: 'confirmed',
+      sessionId: 'session-1',
+      targetSessionId: 'saved-2',
+      currentSessionId: 'child-target-2',
+    });
+    expect(page.events[eventIndex]).toMatchObject({
+      kind: 'desktop_event',
+      event: 'session_snapshot',
+      data: { marker: 'replacement-session' },
     });
   });
 

@@ -228,3 +228,15 @@ Verbatim issue #9 requirements:
   transport failure and event ordering, and updated types/README/architecture documentation.
   Verification: `pnpm format:check`, `pnpm lint`, `pnpm typecheck`, `pnpm test` (648/648 in 37
   files), `pnpm build`, and `npx fallow audit` (exit 0, no issues in 8 changed files) all green.
+- L17 (switch-boundary event ordering fix, PR #23 review): moved switch-boundary publication
+  from the awaited MCP tool continuation into `DesktopRpcClient`, which now emits a synchronous
+  `switch_boundary` observation before later widget lines are processed; `DesktopSequenceSync`
+  publishes it immediately to `session_switched` (with a subscribed-event fallback for sources
+  without the synchronous hook). Removed the temporary `forwardDesktop` error-observer path so
+  unknown-outcome boundaries cover timeouts, post-write cancellation, and transport failures from
+  the client itself while preserving the original error envelope and capability metadata. Added a
+  same-widget-record regression test (switch response followed by replacement-session Desktop
+  event) and retained all outcome/capability tests. Docs now state the ordering guarantee and how
+  to interpret events around confirmed versus unknown boundaries. Verification: `pnpm format:check`,
+  `pnpm lint`, `pnpm typecheck`, `pnpm test` (649/649 in 37 files), `pnpm build`, and
+  `npx fallow audit` (exit 0, no introduced issues in 9 changed files) all green.
