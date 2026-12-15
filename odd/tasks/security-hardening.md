@@ -56,8 +56,8 @@ Wave 1 session/process manager; Wave 4 MCP server.
 
 | ID | Specs | Route | Commit | Status |
 | --- | --- | --- | --- | --- |
-| T1 | S2, S3, S4, S6 | inline | 02ad3f8 | done |
-| T2 | S2, S3, S4 | inline | pending | pending |
+| T1 | S2, S3, S4, S6 | inline | 02ad3f8, aea6077 | done |
+| T2 | S2, S3, S4 | inline | pending | in progress |
 | T3 | S2, S3, S4 | inline | pending | pending |
 | T4 | S2, S3, S4 | inline | pending | pending |
 | T5 | S1, S2, S3, S4 | inline | pending | pending |
@@ -124,4 +124,5 @@ Branch `issue-11` at `6fc13f4` (merge of issue #9). Baseline gates green: `pnpm 
 - `src/config.ts`: `CONFIG_VARIABLES` gains 12 bounded `GENTLE_MCP_*` limits (sessions, handoff buffers, event capacity, JSONL record bytes, stderr tail bytes, pending requests, request timeout, dialog timeout/pending/settled/events, retained runtimes) with `DEFAULT_LIMITS` and `invalid-limit` ConfigError; child environment allow/deny policy (`buildChildEnvironment`) with provider/auth allow list, shell/locale/temp/Windows basics, deny list that wins, forced `GENTLE_SHELL_INTERACTIVE_HOST=1`, omitted for probes.
 - `src/transport/process-transport.ts`: takes a sanitized host environment snapshot; no arbitrary env overrides; child env built via config policy. `src/sessions/version-probe.ts` uses sanitized env without interactive flag. `src/sessions/manager.ts` excludes `environment` from transport overrides. `src/index.ts` wires every parsed limit into `SessionManager`, transport bounds, dialog bounds, runtime bounds. `src/cli.ts` help lists limits; README/security config and limits updated.
 - Tests: config limit defaults/bounds/errors; env allow/deny incl. secrets, NODE_OPTIONS, LD_PRELOAD, GENTLE_MCP_*, flag forcing/probe omission/case-insensitive Windows; transport spawn harness proves host secret/locale/interactive; version-probe sanitization. `pnpm test` 37 files / 659 tests pass; format:check, lint, typecheck, build, fallow audit exit 0.
-- OCR T1 pass 1 started on 02ad3f8 (result appended when complete).
+- OCR T1 pass 1 (02ad3f8, analysis, 990s): 2 findings. MEDIUM security: `buildChildEnvironment` defaulted `interactiveHost` to true, so a future non-RPC caller could receive the capability flag accidentally. Verified and fixed by defaulting to false and having only `ProcessTransport` opt in with `{ interactiveHost: true }`; tests now pin the default omission and RPC opt-in. LOW maintainability: `src/cli.ts` manually enumerated the limit variables; verified and fixed by deriving the help list from `CONFIG_VARIABLES` minus the three non-limit keys, with a test that every limit variable appears. Fix commit `aea6077`.
+- OCR T1 pass 2 (aea6077, no analysis, 173s): 1 LOW maintainability accepted, not fixed per the stop rule: the knowledge of which `CONFIG_VARIABLES` keys are non-limits still lives in `src/cli.ts`; a dedicated exported limit list would move it to `src/config.ts`. No medium/high findings. OCR total for T1: 2 passes, 1163s.
