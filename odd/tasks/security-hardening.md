@@ -58,9 +58,9 @@ Wave 1 session/process manager; Wave 4 MCP server.
 | --- | --- | --- | --- | --- |
 | T1 | S2, S3, S4, S6 | inline | 02ad3f8, aea6077 | done |
 | T2 | S2, S3, S4 | inline | af3752c, 5f585d3, 52adb0f | done |
-| T3 | S2, S3, S4 | inline | a9e8e4f | in progress |
-| T4 | S2, S3, S4 | inline | pending | pending |
-| T5 | S1, S2, S3, S4 | inline | pending | pending |
+| T3 | S2, S3, S4 | inline | a9e8e4f, 351b356 | done |
+| T4 | S2, S3, S4 | inline | 0781eeb | in progress |
+| T5 | S1, S2, S3, S4 | inline | 6a791c9 | done |
 
 ## Log
 
@@ -147,4 +147,22 @@ Branch `issue-11` at `6fc13f4` (merge of issue #9). Baseline gates green: `pnpm 
 - Spawn safety: `src/transport/process-transport.ts` and `src/sessions/version-probe.ts` use explicit `shell: false`; `SpawnOptionsShape` carries `shell: false`; test proves hostile prompt text stays off argv (fixed `--mode rpc`) and arrives as JSON stdin.
 - Process tree termination: new `src/transport/process-tree.ts` plans POSIX detached group (`-pid`) vs Windows `taskkill /PID <pid> /T /F` spawned with `shell:false, stdio:'ignore', windowsHide:true`, plus direct fallback on failure; managed transport and version probe both use it, probe detaches on POSIX for group cleanup. New `test/process-tree.test.ts` covers plans, Windows taskkill argument vector/no shell, POSIX group, fallbacks; version-probe test asserts `shell:false` and probe detachment; docs §5.1-§5.3/§8 and README updated.
 - Verification: `pnpm test` 39 files / 689 tests; format:check, lint, typecheck, build, fallow audit exit 0 (SESSION_ERROR_CODES existing public export noted inherited only).
-- OCR T3 pass 1 started on a9e8e4f.
+- OCR T3 pass 1 (a9e8e4f, analysis, 365s): 8 findings (2 HIGH, 4 MEDIUM, 2 LOW), all verified and fixed in `351b356`; no confirmation pass because the 6-pass issue cap was reached (recorded as unconfirmed in final report). HIGH: Windows taskkill path now resolved from `%SystemRoot%\System32\taskkill.exe` with fallback, and taskkill non-zero `close`/spawn `error` triggers direct-child fallback with diagnostics; custom spawn seams are never granted tree targeting (ProcessTransport `treeAttributable`, version-probe `treeAllowed`, `planTermination` treeAllowed option) so fake handles cannot kill unrelated Windows groups. MEDIUM: process-tree fallback unified (`fallbackToChild` checks boolean/throws); version-probe uses one `useProcessGroup = options.spawn === undefined && platform !== win32` for both spawn detached and kill plan; process-tree re-exported from transport barrel and version-probe imports through barrel; manager re-checks `#assertOpen()` after the revalidation await (closes shutdown race). LOW: import order fixed; taskkill PATH-independent via SystemRoot. Tests: process-tree plan/fallback/close/Windows SystemRoot/treeAllowed cases, version-probe custom seam detached false and shell false; `pnpm test` 40 files / 700 tests pass; format:check, lint, typecheck, build, fallow audit exit 0.
+
+### L6 — T4 shipped (0781eeb)
+
+`0781eeb feat(security): bound MCP tool input, response, rate, and concurrency`
+
+- Added `GENTLE_MCP_MAX_TOOL_INPUT_BYTES` (default 65 536; 1024–16777216), `GENTLE_MCP_MAX_TOOL_RESPONSE_BYTES` (262 144; 1024–16777216), `GENTLE_MCP_MAX_CONCURRENT_REQUESTS` (16; 1–256), `GENTLE_MCP_MAX_REQUESTS_PER_SECOND` (120; 1–10000) to `OperationalLimits`/config parser/CLI help/README/security §7.
+- New `src/mcp/limits.ts`: `createToolLimiter` measures UTF-8 JSON input before handler, caps in-flight handlers with idempotent release, consumes per-tool refilling token buckets, and checks serialized response size; `ToolLimitError` codes `input_too_large`, `response_too_large`, `rate_limited`, `too_many_requests` map to `not-sent` tool errors in `src/mcp/errors.ts`. Rejected input does not consume token/concurrency. `src/mcp/server.ts` wraps every `registerTool` callback with begin/checkResponse/finally release; `src/index.ts` wires parsed config limits; existing zod schemas, output truncation, 600 000 ms wait cap, and cross-session session-id validation remain (existing cross-session dialog/session tests).
+- New `test/mcp-limits.test.ts`: limiter oversize/response/concurrency/idempotent release/per-tool token bucket/refill/option validation, error mapping, and in-memory MCP server integration proving oversized input never reaches sessions, second call rate-limited, oversized result refused; config tests updated; 40 files / 700 tests pass; format:check, lint, typecheck, build, fallow audit exit 0 (inherited unused public `SESSION_ERROR_CODES` only).
+- OCR T4 pass 1 started on 0781eeb (sixth/final issue pass).
+
+### L7 — T5 documentation shipped (6a791c9)
+
+`6a791c9 docs(security): document threat model, deployment warnings, and wave 5 status`
+
+- `docs/security.md`: status Wave 5; explicit threat model actors/untrusted inputs for MCP caller/external controller, Gentle Shell child, workspace files, environment variables, arbitrary task content/records; deployment warnings covering open stdio access, remote unauthenticated exposure unsupported, capability flag not auth, delegated filesystem/Git capabilities, sensitive logs; new §5.6 explicitly defines filesystem modifications and Git workspace operations as delegated Gentle Shell capabilities (no MCP-side filesystem/Git primitives, read-only change/diff observations only, no auto-approval/rollback); remaining threat-table/limits statuses updated to shipped Wave 5 #11; §9 safe defaults and out-of-scope remote warning.
+- `README.md`: Waves 1–5 status + Wave 5 summary, MCP input/response/rate/concurrency limits and no MCP-side FS/Git primitives, config table complete, updated project layout, deployment warning and security note.
+- `docs/architecture.md`: Wave 5 status, config/diagnostics/transport/sessions/mcp module responsibilities and limits wiring, process-tree and race revalidation reflected.
+- `docs/protocols.md`: dialog bound wiring and per-record/response caps status updated. Docs-only commit; OCR skipped per workflow.
