@@ -33,6 +33,7 @@ export const SESSION_EVENT_KINDS = [
   'desktop_event',
   'desktop_sequence_gap',
   'desktop_resync',
+  'session_switched',
 ] as const satisfies readonly SessionEventKind[];
 
 /** Fails to compile if a `SessionEventKind` is missing from {@link SESSION_EVENT_KINDS}. */

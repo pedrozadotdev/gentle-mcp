@@ -208,3 +208,11 @@ Verbatim issue #9 requirements:
   `gentle_switch_child_session` default summary no longer duplicates `switchSummary` wording.
   Remaining accepted lows: redundant `Omit` in `#createError` and duplicated try/catch wrapper
   in `call`/`getSnapshot`. Cheap gates green (641/641 tests, fallow exit 0).
+- L15 (final verification, PR #23, reviewed HEAD `79930c8`): confirmed the two accepted lows have no
+  meaningful correctness impact and no regression risk worth changing; both stay accepted. Verified
+  session switching stability/reset behavior, capability gating/metadata, UTF-8 bounds, honest
+  truncation continuation, pagination cursor passthrough, and the read-only/mutation security
+  boundary. Found one concrete gap: the event stream had no switch boundary, so pre-switch history
+  could be read as if it described the replacement underlying session. Fixed in this commit by adding
+  the `session_switched` event kind, publishing it on a successful changed switch, documenting it,
+  and adding RED/GREEN tests (including no marker for no-op/cancelled answers).

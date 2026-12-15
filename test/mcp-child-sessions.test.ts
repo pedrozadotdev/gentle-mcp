@@ -458,6 +458,70 @@ describe('child-session observation and switch tools', () => {
     expect(after).toEqual(before);
   });
 
+  it('marks the switch boundary in the event stream so prior history stays prior', async () => {
+    const transport = new FakeDesktopTransport({
+      advertised: ['capabilities', 'switch_session'],
+      answers: new Map<string, DesktopAnswer>([
+        ['switch_session', { ok: true, data: { id: 'child-target-2', changed: true } }],
+      ]),
+    });
+    const { client, registry } = await openHarness([buildSession('session-1', transport)]);
+    // Materialize the runtime and its stream before emitting the prior record.
+    registry.runtime('session-1');
+
+    transport.emit({ type: 'custom_event', marker: 'before-switch' });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    payloadOf<ChildSessionSwitchPayload>(
+      (await client.callTool({
+        name: 'gentle_switch_child_session',
+        arguments: { sessionId: 'session-1', targetSessionId: 'saved-2' },
+      })) as CallToolResult,
+    );
+
+    const page = payloadOf<{
+      events: { kind: string; targetSessionId?: string; currentSessionId?: string }[];
+    }>(
+      (await client.callTool({
+        name: 'gentle_get_events',
+        arguments: { sessionId: 'session-1' },
+      })) as CallToolResult,
+    );
+    const markerIndex = page.events.findIndex((event) => event.kind === 'session_switched');
+    expect(markerIndex).toBeGreaterThan(0);
+    expect(page.events.slice(0, markerIndex).some((event) => event.kind === 'child_record')).toBe(
+      true,
+    );
+    expect(page.events[markerIndex]).toMatchObject({
+      kind: 'session_switched',
+      targetSessionId: 'saved-2',
+      currentSessionId: 'child-target-2',
+    });
+  });
+
+  it('does not mark a switch boundary when the child reports no change or cancellation', async () => {
+    const transport = new FakeDesktopTransport({
+      advertised: ['capabilities', 'switch_session'],
+      answers: new Map<string, DesktopAnswer>([
+        ['switch_session', { ok: true, data: { id: 'target-1', changed: false } }],
+      ]),
+    });
+    const { client } = await openHarness([buildSession('session-1', transport)]);
+
+    payloadOf<ChildSessionSwitchPayload>(
+      (await client.callTool({
+        name: 'gentle_switch_child_session',
+        arguments: { sessionId: 'session-1', targetSessionId: 'target-1' },
+      })) as CallToolResult,
+    );
+    const page = payloadOf<{ events: { kind: string }[] }>(
+      (await client.callTool({
+        name: 'gentle_get_events',
+        arguments: { sessionId: 'session-1' },
+      })) as CallToolResult,
+    );
+    expect(page.events.some((event) => event.kind === 'session_switched')).toBe(false);
+  });
+
   it('isolates a session switch to the addressed managed session and omits absent scope', async () => {
     const firstTransport = new FakeDesktopTransport({
       advertised: ['capabilities', 'switch_session'],

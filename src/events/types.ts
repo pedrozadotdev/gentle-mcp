@@ -77,7 +77,8 @@ export type SessionEventKind =
   | 'truncated'
   | 'desktop_event'
   | 'desktop_sequence_gap'
-  | 'desktop_resync';
+  | 'desktop_resync'
+  | 'session_switched';
 
 /** Where a task/run stands, using only states some evidence supports (S11). */
 export type TaskRunState =
@@ -184,6 +185,11 @@ export type SessionEventPayload =
        */
       readonly snapshotSeq: number | null;
       readonly error: SessionEventError | null;
+    }
+  | {
+      readonly kind: 'session_switched';
+      readonly targetSessionId: string;
+      readonly currentSessionId: string | null;
     };
 
 /**

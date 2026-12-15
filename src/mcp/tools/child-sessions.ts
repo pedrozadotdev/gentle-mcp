@@ -13,6 +13,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 
 import type { DesktopParams } from '../../desktop/envelope.js';
 import type { ToolContext } from '../context.js';
+import { publishSafely } from '../context.js';
 import {
   MAX_CHILD_SESSION_LIMIT,
   childSessionCursorSchema,
@@ -118,6 +119,15 @@ export function registerChildSessionTools(server: McpServer, context: ToolContex
         `Switch child session to ${targetSessionId}.`,
         (rawData) => {
           const child = childSwitchFacts(rawData, targetSessionId);
+          if (child.changed === true) {
+            publishSafely(context.log, 'the child session switch boundary', () => {
+              context.runtimes.runtime(sessionId).stream.publish({
+                kind: 'session_switched',
+                targetSessionId: child.targetSessionId,
+                currentSessionId: child.currentSessionId,
+              });
+            });
+          }
           return {
             summary: switchSummary(targetSessionId, child),
             extra: { child },
