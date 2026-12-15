@@ -80,16 +80,16 @@ Verbatim issue #9 requirements:
 
 ## Tasks
 
-- T1 — Feature document, Engram mirror, and visible todo — parent — this commit
+- T1 — Feature document, Engram mirror, and visible todo — parent — `801640e`
 - T2 — Capability metadata on Desktop errors, output bounds, snapshot/diff normalization, and
-  focused tests — worker — commit pending
+  focused tests — worker — `b8c50df`, `3a8c4fe`, `2579ea2`
 - T3 — Job cancellation and read-only inspection tools (config, permission, review, usage,
-  subscription usage, profile binding) with identity/bounds/capability tests — worker — commit
-  pending
+  subscription usage, profile binding) with identity/bounds/capability tests — worker —
+  `49cc7c1`, `3e499b7`
 - T4 — Safe child-session list/switch tools with isolation, pagination, and switch-reset tests —
-  worker — commit pending
+  worker — `e0a3151`, `515e404`, `9512604`
 - T5 — Documentation update (README, protocols/architecture notes, tool surface), final gates,
-  OCR review evidence, and feature log — parent — commit pending
+  OCR review evidence, and feature log — parent — this commit
 
 ## Log
 
@@ -151,3 +151,49 @@ Verbatim issue #9 requirements:
   `get_usage_stats {range?, scope?}`, `get_subscription_usage {provider?}`,
   `get_profile_binding {}`, `cancel_job {id}`, and the current snapshot shape
   `{sequence, state: {session: {...}}}`.
+- L4 (T2 shipped, commits `b8c50df`, `3a8c4fe`, `2579ea2`): capability metadata on
+  Desktop errors, output bounds/normalization for job output/diff/generic payloads, and
+  legacy+nested snapshot normalization. Full suite 617/617 in 35 files; `format:check`,
+  `lint`, `typecheck`, `build`, and `fallow audit` (exit 0, no introduced issues) green.
+- L5 (OCR pass 1 on `b8c50df`, duration 11m8s): 12 findings (3 medium, 9 low), all verified
+  and fixed in `3a8c4fe`. Medium: job output unit mismatch (`limitBytes` vs UTF-16 units),
+  magic bound `40_019`, capability snapshot missing on non-gating client errors. Low:
+  snapshot JSDoc/`seq:null` fallback, duplicated capability state union, dead `method`
+  parameter, stale forward/change docs, inline failed snapshot literal, strict text coercion,
+  misleading job continuation wording.
+- L6 (OCR pass 2 confirmation on `3a8c4fe`, duration 8m27s): 7 findings (3 medium, 4 low).
+  Medium fixed in `2579ea2`: `utf8Tail` full-array allocation replaced with O(tail) scan,
+  evolving-any annotations in client, and `baseMessage` preserving cause/stack without code
+  suffix surgery. Low accepted per stop rule (no third pass): `changes.ts` comment says
+  `get_diff` instead of `get_change_diff`; redundant `Omit` in `#createError`; duplicate
+  fallback snapshot expression in `#failAll`; duplicated try/catch wrapper in `call` and
+  `getSnapshot`.
+- L7 (T3 shipped, commits `49cc7c1`, `3e499b7`): `gentle_cancel_job` plus read-only
+  inspection tools (`gentle_get_config`, `gentle_get_permission_mode`,
+  `gentle_get_review_mode`, `gentle_get_usage_stats`, `gentle_get_subscription_usage`,
+  `gentle_get_profile_binding`) with bounded zod schemas and tests. Focused tests 23/23;
+  full suite 626/626 in 36 files; all cheap gates green (fallow exit 0).
+- L8 (OCR pass 1 on `49cc7c1`, duration 4m7s): 3 findings (1 medium security, 2 low). All
+  fixed in `3e499b7`: `get_config` description now lists exact store tokens and carries a
+  secret-handling warning (child projects safe fields, but config text is user data); jobs
+  module header updated for `cancel_job`. OCR pass 2 confirmation on `3e499b7` (duration
+  20s): 0 findings.
+- L9 (T4 shipped, commits `e0a3151`, `515e404`, `9512604`): `gentle_list_child_sessions`
+  (bounded scope/limit/cursor pagination) and `gentle_switch_child_session` (stable managed MCP
+  session id, honest `child` facts from raw child answer, isolation tests) plus Desktop switch
+  sequence/capability reset semantics. Full suite 641/641 in 37 files; all cheap gates green.
+- L10 (OCR pass 1 on `e0a3151`, wall 12m47s, OCR elapsed 6m42s): 7 findings (3 medium, 4 low),
+  all verified and fixed in `515e404`: nullable `cancelled`, shared `forwardDesktop` extension
+  hook, method-neutral scope description, `MAX_CHILD_SESSION_LIMIT` constant, unknown-outcome
+  switch reset, no nested ternaries, raw child facts before truncation.
+- L11 (OCR pass 2 confirmation on `515e404`, wall 3m0s, OCR elapsed 2m59s): 2 findings
+  (1 medium, 1 low). Medium fixed in `9512604`: forwarding extension fields now merge before the
+  standard envelope so `sessionId`/`method`/`data`/`truncated`/`truncation` cannot be overwritten.
+  Low accepted per stop rule (no third pass): duplicate default summary wording in
+  `gentle_switch_child_session`/`forwardDesktop`.
+- L12 (T5 verification, parent, all green): `pnpm format:check`, `pnpm lint`,
+  `pnpm typecheck`, `pnpm test` (641/641 in 37 files), `pnpm build`, `npx fallow audit` (exit 0,
+  no introduced issues). Mechanical dead-export cleanup `6c4d563` removed the unused
+  `CONFIG_STORES` export flagged only when the docs joined the audit scope. Docs/ODD commit skipped
+  OCR per instructions; `6c4d563` is a one-line export removal with all gates green and OCR pass
+  budget already 6/6 used (T2 2, T3 2, T4 2); no whole-branch pass run.

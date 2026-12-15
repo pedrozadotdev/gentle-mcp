@@ -8,9 +8,9 @@ not an orchestrator.
 
 ## Status: Waves 1–4 shipped
 
-Wave 4 (issue #8) added `src/mcp/`: the composition layer that binds one event stream,
+Wave 4 (issues #8 and #9) added `src/mcp/`: the composition layer that binds one event stream,
 one Pi RPC command client, and one Desktop RPC client to each live session, and registers
-the MCP tool surface over them. The binary now starts a server with all 21 tools
+the MCP tool surface over them. The binary now starts a server with all 30 tools
 registered; `--help` and `--version` answer before the transport connects, and a startup
 health check refuses to start when the configured Gentle Shell executable is not
 resolvable. The tool surface is documented in [MCP tools](#mcp-tools).
@@ -47,10 +47,11 @@ describe shipped transport behaviour alongside the target design of the later wa
 
 ## MCP tools
 
-The server registers exactly the issue #8 surface, grouped by capability. Inputs are typed and
-bounded: an id is an opaque bounded string, a cursor is a non-negative integer, a page holds at
-most 200 events, and one wait is capped at 600 000 ms. Every session id is validated against the
-session manager before a handler runs, so a tool call can never act on another session.
+The server registers exactly the issue #8 and #9 surface, grouped by capability. Inputs are typed
+and bounded: an id is an opaque bounded string, a cursor is a non-negative integer, a page holds
+at most 200 events, a child-session page holds at most 50 entries, and one wait is capped at
+600 000 ms. Every session id is validated against the session manager before a handler runs, so
+a tool call can never act on another session.
 
 | Capability      | Tools                                                                                             |
 | --------------- | ------------------------------------------------------------------------------------------------- |
@@ -60,25 +61,47 @@ session manager before a handler runs, so a tool call can never act on another s
 | Events          | `gentle_wait_for_event`, `gentle_get_events`                                                      |
 | Dialogs         | `gentle_get_pending_dialogs`, `gentle_get_dialog`, `gentle_answer_dialog`, `gentle_cancel_dialog` |
 | Subagents       | `gentle_list_agents`, `gentle_get_agent_thread`, `gentle_cancel_agent`                            |
-| Background jobs | `gentle_list_jobs`, `gentle_get_job_output`                                                       |
+| Background jobs | `gentle_list_jobs`, `gentle_get_job_output`, `gentle_cancel_job`                                  |
 | Changes         | `gentle_get_changes`, `gentle_get_diff`                                                           |
+| Child sessions  | `gentle_list_child_sessions`, `gentle_switch_child_session`                                       |
+| Inspection      | `gentle_get_config`, `gentle_get_permission_mode`, `gentle_get_review_mode`,                      |
+|                 | `gentle_get_usage_stats`, `gentle_get_subscription_usage`, `gentle_get_profile_binding`           |
 
 Every result carries `structuredContent` with stable field names, and `content` repeats the
 same payload as JSON text. A failing call returns `isError: true` with
 `structuredContent.error = {code, message, ...}`; the mapper copies no stack trace, no child
 payload, and no environment value, and an unrecognized failure is reported as `internal_error`
-with a fixed sentence.
+with a fixed sentence. Desktop RPC failures also carry `error.capabilities = {state, methods,
+events}` so an external agent can adapt instead of guessing what the current session advertises.
+
+Desktop-backed results are bounded and carry explicit metadata: `truncated` is always a boolean,
+and a cut result includes `truncation = {limitBytes, originalBytes, returnedBytes, continuation}`.
+Job output keeps the newest bounded tail, diffs are normalized with `root`, `path`, `diff`,
+`truncated`, and UTF-8 `bytes`, and any oversized forwarded answer is replaced by a bounded preview
+with byte counts. `gentle_list_child_sessions` forwards `scope`, `limit`, and `cursor` and returns
+the child's `nextCursor` for pagination.
 
 `gentle_start_task` returns as soon as the child accepts or rejects the prompt. Acceptance is
 not completion: progress, dialogs, and task state come from `gentle_wait_for_event`,
 `gentle_get_events`, and `gentle_get_status`. The server never decides anything — it
 transports commands and observations, and the external agent answers questions.
 
-The subagent, job, and change tools are capability-aware: they forward the documented Desktop
-RPC method only when the session advertises it, and a session that does not advertise it gets
-an explicit `unsupported_method` instead of fabricated empty data. `gentle_get_status` never
-fails for that reason: it reports the missing capability inside its `desktop` block and still
-returns the session facts.
+The subagent, job, change, child-session, and inspection tools are capability-aware: they forward
+the documented Desktop RPC method only when the session advertises it, and a session that does not
+advertise it gets an explicit `unsupported_method` instead of fabricated empty data.
+`gentle_get_status` never fails for that reason: it reports the missing capability inside its
+`desktop` block and still returns the session facts.
+
+The first-release surface exposes read-only inspection plus two bounded actions, `cancel_job` and
+`switch_session`; no configuration, permission, review, profile, credential, telemetry, or
+usage-refresh mutation is exposed. `gentle_list_child_sessions` lists saved Gentle Shell sessions
+inside one managed child (not the managed MCP sessions). `gentle_switch_child_session` changes only
+the underlying Gentle Shell session: the managed MCP `sessionId`, child process, workspace, and
+session-manager mapping stay stable, the result reports the child's `currentSessionId`/`changed`/
+`cancelled` facts honestly, and a switch (including an unknown-outcome failure) resets Desktop
+sequence tracking and capability discovery so the next call re-probes the replacement session.
+`gentle_get_config` returns child-owned configuration text: the child projects safe fields, but
+treat the answer as sensitive user data rather than forwarding it blindly.
 
 ## Prerequisites
 
