@@ -11,6 +11,7 @@ import { spawn } from 'node:child_process';
 
 import { checkCompatibility, type CompatibilityResult } from '../compat.js';
 import { buildChildEnvironment } from '../config.js';
+import { planTermination, sendTerminationSignal } from '../transport/process-tree.js';
 import type { SpawnFunction, SpawnOptionsShape } from '../transport/index.js';
 
 /** The only accepted probe (`docs/architecture.md:547`). */
@@ -66,7 +67,15 @@ const defaultSpawn: SpawnFunction = (executable, args, options) =>
     env: options.env,
     stdio: [...options.stdio],
     detached: options.detached,
+    shell: false,
   });
+
+/** Kills the probe tree on timeout or output overflow, POSIX group or Windows tree. */
+function killProbe(child: ReturnType<SpawnFunction>): void {
+  const detached = process.platform !== 'win32';
+  const plan = planTermination(process.platform, detached, child.pid);
+  sendTerminationSignal(child, 'SIGKILL', plan);
+}
 
 /** Prints what happened with a bounded stderr tail, without repeating the payload. */
 function describeFailure(error: unknown): string {
@@ -96,7 +105,8 @@ export async function probeShellVersion(options: VersionProbeOptions): Promise<V
     cwd: options.cwd ?? process.cwd(),
     env: buildChildEnvironment({ ...process.env, ...options.env }, { interactiveHost: false }),
     stdio: ['pipe', 'pipe', 'pipe'],
-    detached: false,
+    detached: process.platform !== 'win32',
+    shell: false,
   };
 
   return new Promise<VersionProbeResult>((resolve) => {
@@ -124,7 +134,7 @@ export async function probeShellVersion(options: VersionProbeOptions): Promise<V
     }
 
     const timer = setTimeout(() => {
-      child.kill('SIGKILL');
+      killProbe(child);
       finish({
         kind: 'failed',
         code: 'probe_timeout',
@@ -136,7 +146,7 @@ export async function probeShellVersion(options: VersionProbeOptions): Promise<V
       if (settled) return;
       bytes += chunk.length;
       if (bytes > maxOutputBytes) {
-        child.kill('SIGKILL');
+        killProbe(child);
         finish({
           kind: 'failed',
           code: 'probe_output_too_large',

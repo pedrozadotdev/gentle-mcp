@@ -212,6 +212,15 @@ export class SessionManager {
     try {
       const compat = await this.#gate();
       this.#assertOpen();
+      // Revalidate immediately before spawn: the version probe is asynchronous,
+      // so a symlink or path could have been retargeted during it.
+      const revalidatedWorkspace = await resolveAllowedWorkspace(input.workspaceRoot, this.#roots);
+      if (revalidatedWorkspace !== workspaceRoot) {
+        throw new SessionError({
+          code: 'workspace_changed',
+          message: `the workspace changed while preparing the session: ${describeValue(workspaceRoot)} -> ${describeValue(revalidatedWorkspace)}`,
+        });
+      }
       const session = await this.#spawn(workspaceRoot, compat, transferSlotToSession);
       if (this.#closing) {
         await this.#shutdown;

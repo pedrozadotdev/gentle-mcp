@@ -194,10 +194,12 @@ Validation rules:
 6. In the initial release a workspace directory MUST already exist. The server does not create it,
    clone it, or repair it.
 
-A path check followed by a later filesystem change is not a race-free guarantee: another process
-can replace a directory between validation and use. The child's working directory is fixed at
-spawn, and later path parameters are re-validated. Stronger filesystem-race hardening belongs to
-#11 and is not claimed here.
+Session creation resolves the workspace once before the asynchronous compatibility probe and again
+immediately before spawn `shipped (Wave 5, #11)`. If the requested path now resolves to a different
+canonical directory, creation fails closed with `workspace_changed`; if the symlink or path now
+escapes the allow-list, it fails with `workspace_not_allowed`, and nothing is spawned. A check and
+`spawn` are still separate syscalls, so this narrows the race window rather than claiming an atomic
+filesystem guarantee, and the child's working directory is fixed at spawn.
 
 ### 5.2 Per-session process isolation
 
@@ -209,11 +211,16 @@ spawn, and later path parameters are re-validated. Stronger filesystem-race hard
 - Each session has its own id, workspace binding, and lifecycle token; see
   [`./architecture.md`](./architecture.md) §4.3.
 - A session's failure does not silently promote another session's child into its place.
+- Termination targets the whole tree safely per platform `shipped (Wave 5, #11)`: on POSIX a
+  detached child is signalled by process group (`-pid`) with a direct-handle fallback, and on Windows
+  the tree is ended with a directly spawned `taskkill /PID <pid> /T /F` (`shell: false`). The version
+  probe spawns in its own POSIX group or is tree-killed on Windows, so a timed-out or oversized probe
+  cannot leave descendants behind.
 
 ### 5.3 No shell interpolation
 
-- Children are spawned with an argument vector and `shell: false`, through the handle owned by
-  `src/transport/` `shipped (Wave 1, #2)`. The server MUST NOT use `exec`, `execSync`, `spawn` with `shell: true`, or any
+- Children are spawned with an argument vector and explicit `shell: false`, through the handle
+  owned by `src/transport/` `shipped (Wave 1, #2; explicit flag Wave 5, #11)`. The server MUST NOT use `exec`, `execSync`, `spawn` with `shell: true`, or any
   command string assembled from MCP input, prompts, workspace paths, or dialog text.
 - Prompts, steering text, and dialog answers travel as JSON frames on the child's stdin, where they
   are data, not syntax.
@@ -327,7 +334,7 @@ protect its own memory, and must never let an oversized reply be parsed as if it
 | Log-based secret leakage                             | B5       | Credentials or private code exposed through diagnostics or retained logs            | Bounded capture buffers; no raw payloads at `info` or above; redaction and truncation; no log files by default; retention guidance.                                                                                                                                       | `shipped (Wave 1, #2)` bounded, redacted child stderr; `planned (#11)`                                                                                                                            |
 | Dialog spoofing (fabricated `setWidget` reply)       | B2       | Forged domain response changes status/control decisions, or is mistaken for consent | Correlate Desktop RPC replies only on the server-minted inner `requestId`; ignore unknown, duplicate, or expired ids; accept replies only from the owning child's stdout; Desktop RPC replies are never consent, and dialog answers use the Pi RPC response channel only. | `planned (#5, #11)`                                                                                                                                                                               |
 | Denial of service via unbounded output               | B2       | Memory exhaustion, lost events, dropped dialogs                                     | Continuous drain; bounded event and stderr rings with explicit loss records; per-line cap; desync fails the session closed; maximum session count.                                                                                                                        | `shipped (Wave 1, #2)` per-line cap and stderr ring; `planned (#7, #11)`                                                                                                                          |
-| Path traversal or symlink escape via workspace input | B1, B3   | Access to files outside the intended workspace                                      | Absolute-path requirement, `realpath` canonicalization, segment-boundary containment check, re-validation per use, fail-closed empty allow-list.                                                                                                                          | `shipped (Wave 1, #3)`; `planned (#11)` filesystem-race hardening                                                                                                                                 |
+| Path traversal or symlink escape via workspace input | B1, B3   | Access to files outside the intended workspace                                      | Absolute-path requirement, `realpath` canonicalization, segment-boundary containment check, re-validation per use and again after the probe immediately before spawn, fail-closed empty allow-list; non-atomic check/spawn window documented.                             | `shipped (Wave 1, #3)`; `shipped (Wave 5, #11)` race revalidation                                                                                                                                 |
 | Compromised child or workspace-loaded extension      | B2       | Forged frames, false status, wasted work                                            | The child is operator-chosen, version-gated code; replies are correlated by id; no frame grants extra authority or consent; the server does not treat frame content as authorization.                                                                                     | `shipped (Wave 1, #2)` outer id correlation; `planned (#5, #11)`                                                                                                                                  |
 
 The last row is a scope statement, not a solved problem: anything executing inside the child runs

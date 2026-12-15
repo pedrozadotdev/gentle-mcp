@@ -1,5 +1,5 @@
 import { spawn as nodeSpawn } from 'node:child_process';
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -491,6 +491,80 @@ describe('compat gate', () => {
       'shell_probe_failed',
     );
     expect(error.message).toContain('binary_missing');
+    expect(manager.list()).toEqual([]);
+  });
+});
+
+describe('workspace race revalidation', () => {
+  it('rejects a symlink retargeted outside the allowed root during the probe', async () => {
+    let releaseProbe!: (result: VersionProbeResult) => void;
+    let signalProbeStarted!: () => void;
+    const probeStarted = new Promise<void>((resolve) => {
+      signalProbeStarted = resolve;
+    });
+    const pendingProbe = new Promise<VersionProbeResult>((resolve) => {
+      releaseProbe = resolve;
+    });
+    const spawnSpy = vi.fn<SpawnFunction>(() => {
+      throw new Error('the retargeted workspace must not spawn');
+    });
+    const { manager, base } = await openManager({
+      probe: async () => {
+        signalProbeStarted();
+        return await pendingProbe;
+      },
+      transport: { spawn: spawnSpy },
+    });
+    const inside = await workspace(base, 'inside');
+    const outside = await workspace(await scratch(), 'outside');
+    const link = join(base, 'link');
+    await symlink(inside, link, 'dir');
+
+    const creating = manager.create({ workspaceRoot: link });
+    await probeStarted;
+    await rm(link, { force: true });
+    await symlink(outside, link, 'dir');
+    releaseProbe({ kind: 'verdict', verdict: COMPATIBLE });
+
+    const error = await rejectsWith(creating, 'workspace_not_allowed');
+    expect(error.message).toContain('outside every allowed root');
+    expect(spawnSpy).not.toHaveBeenCalled();
+    expect(manager.list()).toEqual([]);
+  });
+
+  it('rejects a workspace whose canonical target changes to another allowed directory during the probe', async () => {
+    let releaseProbe!: (result: VersionProbeResult) => void;
+    let signalProbeStarted!: () => void;
+    const probeStarted = new Promise<void>((resolve) => {
+      signalProbeStarted = resolve;
+    });
+    const pendingProbe = new Promise<VersionProbeResult>((resolve) => {
+      releaseProbe = resolve;
+    });
+    const spawnSpy = vi.fn<SpawnFunction>(() => {
+      throw new Error('a changed workspace must not spawn');
+    });
+    const { manager, base } = await openManager({
+      probe: async () => {
+        signalProbeStarted();
+        return await pendingProbe;
+      },
+      transport: { spawn: spawnSpy },
+    });
+    const first = await workspace(base, 'first');
+    const second = await workspace(base, 'second');
+    const link = join(base, 'changing-link');
+    await symlink(first, link, 'dir');
+
+    const creating = manager.create({ workspaceRoot: link });
+    await probeStarted;
+    await rm(link, { force: true });
+    await symlink(second, link, 'dir');
+    releaseProbe({ kind: 'verdict', verdict: COMPATIBLE });
+
+    const error = await rejectsWith(creating, 'workspace_changed');
+    expect(error.message).toContain('the workspace changed while preparing the session');
+    expect(spawnSpy).not.toHaveBeenCalled();
     expect(manager.list()).toEqual([]);
   });
 });

@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import type { CompatibilityResult } from '../src/compat.js';
-import type { SpawnFunction } from '../src/transport/index.js';
+import type { SpawnFunction, SpawnOptionsShape } from '../src/transport/index.js';
 import {
   probeShellVersion,
   type VersionProbeOptions,
@@ -131,8 +131,10 @@ describe('probeShellVersion', () => {
 
   it('sanitizes the probe environment and omits the interactive-host flag', async () => {
     let seen: Readonly<Record<string, string | undefined>> = {};
+    let seenOptions: SpawnOptionsShape | undefined;
     const spawnSeam: SpawnFunction = (executable, args, options) => {
       seen = options.env;
+      seenOptions = options;
       return nodeSpawn(executable, [...args], { ...options, stdio: [...options.stdio] });
     };
 
@@ -153,6 +155,8 @@ describe('probeShellVersion', () => {
     expect(seen).not.toHaveProperty('SECRET_TOKEN');
     expect(seen).not.toHaveProperty('NODE_OPTIONS');
     expect(seen).not.toHaveProperty('GENTLE_SHELL_INTERACTIVE_HOST');
+    expect(seenOptions?.shell).toBe(false);
+    expect(seenOptions?.detached).toBe(process.platform !== 'win32');
   });
 
   it('bounds the payload instead of truncating it into a verdict', async () => {

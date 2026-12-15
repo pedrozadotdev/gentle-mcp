@@ -38,6 +38,7 @@ import { JsonlReader, encodeRecord } from './jsonl.js';
 import { RequestCorrelator } from './request-correlator.js';
 import { StderrTail } from './stderr-tail.js';
 import { Subscribers } from './subscribers.js';
+import { planTermination, sendTerminationSignal } from './process-tree.js';
 import { WriteQueue } from './write-queue.js';
 import type { ChildProcess } from 'node:child_process';
 import type { JsonlReaderEvent } from './jsonl.js';
@@ -134,6 +135,7 @@ export interface SpawnOptionsShape {
   readonly env: NodeJS.ProcessEnv;
   readonly stdio: readonly ['pipe', 'pipe', 'pipe'];
   readonly detached: boolean;
+  readonly shell: false;
 }
 
 /** Spawns the child; the default is `node:child_process`, tests pass a fake. */
@@ -208,6 +210,7 @@ const defaultSpawn: SpawnFunction = (executable, args, options) =>
     env: options.env,
     stdio: [...options.stdio],
     detached: options.detached,
+    shell: false,
   });
 
 /** Rejects a number that cannot bound anything, quoting it like the sibling modules. */
@@ -608,6 +611,7 @@ export class ProcessTransport {
         env: this.#childEnvironment(),
         stdio: ['pipe', 'pipe', 'pipe'],
         detached: this.#processGroup,
+        shell: false,
       });
     } catch (error) {
       this.#failStart(
@@ -1214,25 +1218,13 @@ export class ProcessTransport {
     // record is dropped again when no delivery attempt succeeded.
     this.#signals.push(signal);
 
-    const pid = this.#child.pid;
-    if (this.#processGroup && pid !== undefined) {
-      try {
-        process.kill(-pid, signal);
-        return true;
-      } catch (error) {
-        // Fall through to the direct handle: the group may be gone already, or
-        // signalling it may be refused. Logged so a group-level EPERM is not
-        // invisible when the direct handle succeeds anyway.
-        this.#log('debug', `could not signal the child's group: ${describeCause(error)}`);
-      }
-    }
-
-    try {
-      if (this.#child.kill(signal)) {
-        return true;
-      }
-    } catch (error) {
-      this.#log('debug', `could not send ${signal} to the child: ${describeCause(error)}`);
+    const plan = planTermination(process.platform, this.#processGroup, this.#child.pid);
+    if (
+      sendTerminationSignal(this.#child, signal, plan, (message) => {
+        this.#log('debug', message);
+      })
+    ) {
+      return true;
     }
 
     this.#signals.pop();

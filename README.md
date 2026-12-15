@@ -273,6 +273,11 @@ sensitive host environment variables are redacted from diagnostics, child stderr
 retained tail, exit snapshot), and tool error messages; prompt and dialog content are never logged
 by default. `GENTLE_MCP_LOG_LEVEL=silent` suppresses every diagnostic.
 
+Session creation resolves the workspace before the compatibility probe and revalidates it
+immediately before spawn; a symlink or path retargeted during the probe fails closed without
+spawning. Children are spawned with an argument vector and `shell: false`, and shutdown terminates
+the process tree per platform (POSIX process group, Windows `taskkill /T /F`).
+
 `GENTLE_SHELL_INTERACTIVE_HOST=1` is a capability flag. It enables Gentle Shell's RPC UI dialogs
 and Desktop RPC surface for the managed host. It is **not authentication, not authorization,
 and not human consent**: it cannot prove who asked for an action and it does not grant a

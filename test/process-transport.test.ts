@@ -1,3 +1,4 @@
+import { spawn as nodeSpawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -13,7 +14,6 @@ import {
   ProcessTransport,
   RPC_MODE_ARGS,
 } from '../src/transport/process-transport.js';
-import type { ChildProcess } from 'node:child_process';
 import type {
   ProcessState,
   SpawnFunction,
@@ -186,6 +186,36 @@ describe('ProcessTransport spawn', () => {
     const extraProbe = await withArgs.transport.request({ id: 'probe-2', type: 'probe' });
 
     expect(extraProbe).toMatchObject({ data: { argv: ['--mode', 'rpc', '--extra'] } });
+  });
+
+  it('spawns directly without a shell and keeps hostile prompt text out of argv', async () => {
+    const seen: {
+      executable?: string;
+      args?: readonly string[];
+      options?: Parameters<SpawnFunction>[2];
+    } = {};
+    const spawnSeam: SpawnFunction = (executable, args, options) => {
+      seen.executable = executable;
+      seen.args = args;
+      seen.options = options;
+      return nodeSpawn(executable, [...args], { ...options, stdio: [...options.stdio] });
+    };
+    const { transport } = createHarness({ spawn: spawnSeam });
+    await transport.start();
+
+    const hostile = '; touch /tmp/pwned; $(id) `id`';
+    const response = await transport.request({
+      id: 'injection-probe',
+      type: 'prompt',
+      message: hostile,
+    });
+
+    expect(response).toMatchObject({ id: 'injection-probe', type: 'response', success: true });
+    expect(seen.executable).toBe(FIXTURE);
+    expect(seen.args).toEqual(['--mode', 'rpc']);
+    expect(seen.options?.shell).toBe(false);
+    expect(seen.args).not.toContain(hostile);
+    await transport.shutdown();
   });
 
   it('reports a spawn that never becomes ready as startup_timeout and kills it', async () => {
