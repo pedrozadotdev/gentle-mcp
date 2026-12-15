@@ -202,3 +202,9 @@ Verbatim issue #9 requirements:
   cancel_job + read-only inspection), T4 (`e0a3151`→`9512604`, child sessions), and T5 docs plus
   mechanical export cleanup (`6c4d563`, `fff0f38`). No push or PR opened; delivery shape remains
   for the user to choose.
+- L14 (post-review cleanup `9420f6d`, parent): fixed three accepted low findings that were
+  worth a small unreviewed cleanup: `changes.ts` comment now names `get_change_diff`; `#failAll`
+  no longer repeats the snapshot fallback already supplied by `#createError`; and the
+  `gentle_switch_child_session` default summary no longer duplicates `switchSummary` wording.
+  Remaining accepted lows: redundant `Omit` in `#createError` and duplicated try/catch wrapper
+  in `call`/`getSnapshot`. Cheap gates green (641/641 tests, fallow exit 0).
