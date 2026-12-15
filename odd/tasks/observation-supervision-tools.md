@@ -197,3 +197,8 @@ Verbatim issue #9 requirements:
   `CONFIG_STORES` export flagged only when the docs joined the audit scope. Docs/ODD commit skipped
   OCR per instructions; `6c4d563` is a one-line export removal with all gates green and OCR pass
   budget already 6/6 used (T2 2, T3 2, T4 2); no whole-branch pass run.
+- L13 (delivery shape): the feature branch totals ~3.4k authored lines across four reviewable
+  slices: T2 (`b8c50df`→`2579ea2`, bounds/metadata/normalization), T3 (`49cc7c1`→`3e499b7`,
+  cancel_job + read-only inspection), T4 (`e0a3151`→`9512604`, child sessions), and T5 docs plus
+  mechanical export cleanup (`6c4d563`, `fff0f38`). No push or PR opened; delivery shape remains
+  for the user to choose.
