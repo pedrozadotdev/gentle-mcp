@@ -16,6 +16,12 @@
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
 import { ConfigError } from '../config.js';
+import {
+  MAX_DIAGNOSTIC_MESSAGE_CHARS,
+  createRedactor,
+  truncateText,
+  type Redactor,
+} from '../diagnostics.js';
 import { DesktopRpcError, type DesktopCapabilitySnapshot } from '../desktop/errors.js';
 import { DialogError, EventsError } from '../events/errors.js';
 import { RpcError } from '../rpc/errors.js';
@@ -47,12 +53,22 @@ export interface ToolErrorBody {
   readonly capabilities?: DesktopCapabilitySnapshot;
 }
 
+const DEFAULT_REDACTOR = createRedactor();
+
 /** The MCP error result, as the SDK expects it. */
 function errorResult(body: ToolErrorBody): CallToolResult {
   return {
     isError: true,
     content: [{ type: 'text', text: `${body.code}: ${body.message}` }],
     structuredContent: { error: body },
+  };
+}
+
+/** Redacts a tool error message before it reaches MCP content or logs. */
+function redactBody(body: ToolErrorBody, redactor: Redactor): ToolErrorBody {
+  return {
+    ...body,
+    message: truncateText(redactor.redactText(body.message), MAX_DIAGNOSTIC_MESSAGE_CHARS),
   };
 }
 
@@ -85,6 +101,14 @@ function desktopErrorBody(error: DesktopRpcError): ToolErrorBody {
  * shape must stay identical across both optional layers.
  */
 export function toToolErrorBody(
+  error: unknown,
+  onUnexpected?: (error: unknown) => void,
+  redactor: Redactor = DEFAULT_REDACTOR,
+): ToolErrorBody {
+  return redactBody(toUnredactedToolErrorBody(error, onUnexpected), redactor);
+}
+
+function toUnredactedToolErrorBody(
   error: unknown,
   onUnexpected?: (error: unknown) => void,
 ): ToolErrorBody {
@@ -129,6 +153,7 @@ export function toToolErrorBody(
 export function toolErrorResult(
   error: unknown,
   onUnexpected?: (error: unknown) => void,
+  redactor: Redactor = DEFAULT_REDACTOR,
 ): CallToolResult {
-  return errorResult(toToolErrorBody(error, onUnexpected));
+  return errorResult(toToolErrorBody(error, onUnexpected, redactor));
 }

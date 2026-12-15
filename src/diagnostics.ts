@@ -1,0 +1,330 @@
+/**
+ * Structured diagnostics, redaction, and bounded log formatting (issue #11).
+ *
+ * Every diagnostic is one JSON object on stderr. A log entry carries a level, a
+ * redacted and bounded message, and optional correlation fields (`sessionId`,
+ * `correlationId`, `component`, plus bounded scalar extras). Raw prompt, dialog,
+ * and environment content never enters a routine log line: messages and field
+ * values pass through {@link Redactor}, which removes credential-shaped data and
+ * exact values of sensitive host environment variables.
+ *
+ * The module is pure: it takes a `write` callback and an optional clock, so tests
+ * can assert the exact bytes without touching process stdio.
+ */
+import type { LogLevel, MessageLevel } from './config.js';
+import { isLevelEnabled } from './config.js';
+
+/** Severity of one diagnostic; `silent` configures but never emits. */
+export type DiagnosticLevel = MessageLevel;
+
+/** Structured fields attached to one diagnostic line. */
+export interface DiagnosticFields {
+  readonly component?: string;
+  readonly sessionId?: string;
+  readonly correlationId?: string;
+  readonly [key: string]: unknown;
+}
+
+/** One structured diagnostic sink, compatible with the simpler `(level, message)` callbacks. */
+export type DiagnosticLog = (
+  level: DiagnosticLevel,
+  message: string,
+  fields?: DiagnosticFields,
+) => void;
+
+/** Replacement text for every redacted value. */
+export const REDACTED = '[redacted]';
+
+/** Longest diagnostic message kept after redaction, in characters. */
+export const MAX_DIAGNOSTIC_MESSAGE_CHARS = 2_048;
+
+/** Longest scalar extra / environment replacement kept, in characters. */
+const MAX_DIAGNOSTIC_FIELD_CHARS = 512;
+
+/** Longest number of sensitive environment values considered by one redactor. */
+const MAX_ENVIRONMENT_VALUES = 512;
+
+/** Longest value substituted from the environment; longer values are still matched in full. */
+const MIN_ENVIRONMENT_VALUE_LENGTH = 4;
+
+/** Names whose environment values are treated as secrets. */
+const SENSITIVE_ENV_NAME =
+  /(?:API_?KEY|ACCESS_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|AUTH|COOKIE|SESSION|PRIVATE|BEARER|DSN|DATABASE_URL|CONNECTION_STRING)/i;
+
+/** Member names whose JSON values are redacted in raw text. */
+const CREDENTIAL_JSON_MEMBER =
+  /("(?:api[_-]?key|apiKey|token|access[_-]?token|accessToken|refresh[_-]?token|refreshToken|session[_-]?token|sessionToken|secret|client[_-]?secret|clientSecret|password|passwd|passphrase|authorization|credential|credentials|cookie|private[_-]?key|privateKey|prompt|steer|dialog[_-]?answer)"\s*:\s*)"(?:[^"\\]|\\.)*"/gi;
+
+/** Authorization- and cookie-style header values up to the end of the line/semicolon. */
+const HEADER_VALUE = /\b(authorization|cookie|set-cookie|x-api-key|api-key)\s*([:=])\s*[^\r\n;]+/gi;
+
+/** Standalone bearer tokens. */
+const BEARER_TOKEN = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
+
+/** Credentials embedded in a URL (`scheme://user:pass@host`). */
+const URL_USERINFO = /\b([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+)(?::([^/\s@]+))?@/gi;
+
+/** `name=value` and `name: value` forms for credential-like names (quoted or not). */
+const CREDENTIAL_KEY_VALUE =
+  /\b(api[_-]?key|access[_-]?key|token|secret|password|passwd|passphrase|authorization|cookie|private[_-]?key|client[_-]?secret|prompt|steer|dialog[_-]?answer)\s*([:=])\s*("[^"]*"|'[^']*'|[^\s&;,]+)/gi;
+
+/** Known provider token shapes, even when no key name accompanies them. */
+const KNOWN_TOKEN_SHAPE =
+  /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|AKIA[0-9A-Z]{12,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{8,})\b/g;
+
+/** Field names that must never carry a value into structured output. */
+const SENSITIVE_FIELD_NAME =
+  /(?:api[_-]?key|token|secret|password|passwd|passphrase|authorization|cookie|credential|private[_-]?key|prompt|steer|dialog[_-]?answer)/i;
+
+/** Reserved top-level keys the formatter writes itself. */
+const RESERVED_KEYS = new Set(['timestamp', 'level', 'message', 'component', 'sessionId']);
+
+/** Replaces the value of every credential-looking JSON member with `[redacted]`. */
+export function redactRawRecord(raw: string): string {
+  return raw.replace(CREDENTIAL_JSON_MEMBER, `$1"${REDACTED}"`);
+}
+
+/** Truncates text to `maxChars` Unicode code points, preserving the full length as a suffix. */
+export function truncateText(text: string, maxChars: number): string {
+  if (!Number.isSafeInteger(maxChars) || maxChars < 1) {
+    throw new TypeError(
+      `maxChars must be a positive integer, received ${JSON.stringify(maxChars)}`,
+    );
+  }
+  const chars = [...text];
+  if (chars.length <= maxChars) {
+    return text;
+  }
+  return `${chars.slice(0, maxChars).join('')}… (${chars.length} chars)`;
+}
+
+/** A scalar value safe to place in one structured diagnostic field. */
+type DiagnosticValue = string | number | boolean | null;
+
+/** Redacts one value under a named field, replacing non-scalar values instead of dumping them. */
+function redactFieldValue(
+  name: string,
+  value: unknown,
+  secretValues: readonly string[],
+): DiagnosticValue | undefined {
+  if (SENSITIVE_FIELD_NAME.test(name)) {
+    return REDACTED;
+  }
+  if (typeof value === 'string') {
+    return truncateText(redactWithSecrets(value, secretValues), MAX_DIAGNOSTIC_FIELD_CHARS);
+  }
+  if (typeof value === 'number' || typeof value === 'boolean' || value === null) {
+    return value;
+  }
+  if (typeof value === 'undefined') {
+    return undefined;
+  }
+  return '[omitted]';
+}
+
+/** Applies the structural patterns in a deterministic order. */
+function redactPatterns(text: string): string {
+  return text
+    .replace(CREDENTIAL_JSON_MEMBER, `$1"${REDACTED}"`)
+    .replace(HEADER_VALUE, `$1$2${REDACTED}`)
+    .replace(BEARER_TOKEN, `Bearer ${REDACTED}`)
+    .replace(URL_USERINFO, `$1${REDACTED}@`)
+    .replace(CREDENTIAL_KEY_VALUE, `$1$2${REDACTED}`)
+    .replace(KNOWN_TOKEN_SHAPE, REDACTED);
+}
+
+/** Replaces exact secret environment values after pattern redaction. */
+function redactWithSecrets(text: string, secretValues: readonly string[]): string {
+  let result = redactPatterns(text);
+  for (const secret of secretValues) {
+    if (result.includes(secret)) {
+      result = result.split(secret).join(REDACTED);
+    }
+  }
+  return result;
+}
+
+/** Sensitive environment values worth substituting, longest first. */
+function collectEnvironmentSecrets(
+  environment: Readonly<Record<string, string | undefined>>,
+): readonly string[] {
+  const values = new Set<string>();
+  for (const [name, value] of Object.entries(environment)) {
+    if (
+      typeof value !== 'string' ||
+      value.length < MIN_ENVIRONMENT_VALUE_LENGTH ||
+      !SENSITIVE_ENV_NAME.test(name)
+    ) {
+      continue;
+    }
+    if (/^(?:true|false|null|undefined)$/i.test(value)) {
+      continue;
+    }
+    values.add(value);
+    if (values.size >= MAX_ENVIRONMENT_VALUES) {
+      break;
+    }
+  }
+  return [...values].sort((left, right) => right.length - left.length);
+}
+
+/** Redaction surface shared by log formatting, stderr exposure, and error mapping. */
+export interface Redactor {
+  /** Redacts patterns and exact sensitive environment values from free text. */
+  redactText(text: string): string;
+  /** Sanitizes structured fields, dropping non-scalar values. */
+  redactFields(fields: DiagnosticFields | undefined): Record<string, unknown>;
+  /** Redacts a raw JSON-ish record and truncates it for a diagnostic preview. */
+  describeRecord(raw: string, maxChars?: number): string;
+}
+
+/**
+ * Builds a redactor. Passing the server environment lets it also mask exact
+ * values of sensitive variables when they appear in child diagnostics or errors.
+ */
+export function createRedactor(
+  environment: Readonly<Record<string, string | undefined>> = {},
+): Redactor {
+  const secrets = collectEnvironmentSecrets(environment);
+  return {
+    redactText(text: string): string {
+      return redactWithSecrets(text, secrets);
+    },
+    redactFields(fields: DiagnosticFields | undefined): Record<string, unknown> {
+      const result: Record<string, unknown> = {};
+      if (fields === undefined) {
+        return result;
+      }
+      for (const [name, value] of Object.entries(fields)) {
+        if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(name)) {
+          continue;
+        }
+        const redacted = redactFieldValue(name, value, secrets);
+        if (redacted !== undefined) {
+          result[name] = redacted;
+        }
+      }
+      return result;
+    },
+    describeRecord(raw: string, maxChars: number = MAX_DIAGNOSTIC_FIELD_CHARS): string {
+      return truncateText(redactRawRecord(raw), maxChars);
+    },
+  };
+}
+
+/** Options for {@link formatDiagnostic}. */
+export interface DiagnosticFormatOptions {
+  readonly now?: () => Date;
+  readonly redactor?: Redactor;
+  readonly maxMessageChars?: number;
+  readonly maxFieldChars?: number;
+}
+
+/** One diagnostic line as a JSON object, before newline framing. */
+export function formatDiagnosticRecord(
+  level: DiagnosticLevel,
+  message: string,
+  fields: DiagnosticFields = {},
+  options: DiagnosticFormatOptions = {},
+): Record<string, unknown> {
+  const redactor = options.redactor ?? createRedactor();
+  const now = options.now ?? (() => new Date());
+  const maxMessageChars = options.maxMessageChars ?? MAX_DIAGNOSTIC_MESSAGE_CHARS;
+  const maxFieldChars = options.maxFieldChars ?? MAX_DIAGNOSTIC_FIELD_CHARS;
+  const record: Record<string, unknown> = {
+    timestamp: now().toISOString(),
+    level,
+    message: truncateText(redactor.redactText(message), maxMessageChars),
+  };
+  if (typeof fields.component === 'string') {
+    record['component'] = truncateText(redactor.redactText(fields.component), maxFieldChars);
+  }
+  if (typeof fields.sessionId === 'string') {
+    record['sessionId'] = truncateText(fields.sessionId, maxFieldChars);
+  }
+  if (typeof fields.correlationId === 'string') {
+    record['correlationId'] = truncateText(fields.correlationId, maxFieldChars);
+  }
+  const extras = redactor.redactFields(fields);
+  for (const [name, value] of Object.entries(extras)) {
+    if (
+      RESERVED_KEYS.has(name) ||
+      name === 'sessionId' ||
+      name === 'correlationId' ||
+      name === 'component'
+    ) {
+      continue;
+    }
+    record[name] = value;
+  }
+  return record;
+}
+
+/** Formats one diagnostic as a single JSON line (without the trailing newline). */
+export function formatDiagnostic(
+  level: DiagnosticLevel,
+  message: string,
+  fields: DiagnosticFields = {},
+  options: DiagnosticFormatOptions = {},
+): string {
+  return JSON.stringify(formatDiagnosticRecord(level, message, fields, options));
+}
+
+/** Construction options for {@link createStructuredLogger}. */
+export interface StructuredLoggerOptions {
+  /** Receives each complete JSON line including its trailing newline. */
+  readonly write: (line: string) => void;
+  /** Current configured level; `null` means "before configuration, emit everything". */
+  readonly configuredLevel?: () => LogLevel | null;
+  readonly component?: string;
+  readonly environment?: Readonly<Record<string, string | undefined>>;
+  readonly now?: () => Date;
+  readonly redactor?: Redactor;
+  readonly maxMessageChars?: number;
+  readonly maxFieldChars?: number;
+}
+
+/**
+ * Builds one level-gated structured logger.
+ *
+ * The level is read on every call, so a caller can install the logger before
+ * configuration and have the configured level apply the moment it is known.
+ */
+export function createStructuredLogger(options: StructuredLoggerOptions): DiagnosticLog {
+  const redactor = options.redactor ?? createRedactor(options.environment);
+  const now = options.now ?? (() => new Date());
+  return (level, message, fields = {}) => {
+    const configured = options.configuredLevel?.() ?? null;
+    if (configured !== null && !isLevelEnabled(configured, level)) {
+      return;
+    }
+    const merged: DiagnosticFields =
+      options.component === undefined ? fields : { component: options.component, ...fields };
+    options.write(
+      `${formatDiagnostic(level, message, merged, {
+        now,
+        redactor,
+        ...(options.maxMessageChars === undefined
+          ? {}
+          : { maxMessageChars: options.maxMessageChars }),
+        ...(options.maxFieldChars === undefined ? {} : { maxFieldChars: options.maxFieldChars }),
+      })}\n`,
+    );
+  };
+}
+
+/**
+ * Wraps a sink so every line carries the given base fields (for example
+ * `sessionId`), with call-specific fields taking precedence.
+ */
+export function withLogFields(
+  log: DiagnosticLog | undefined,
+  base: DiagnosticFields,
+): DiagnosticLog | undefined {
+  if (log === undefined) {
+    return undefined;
+  }
+  return (level, message, fields = {}) => {
+    log(level, message, { ...base, ...fields });
+  };
+}

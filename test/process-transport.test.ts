@@ -985,20 +985,48 @@ describe('ProcessTransport purity', () => {
     }
   });
 
-  it('does not log prompt text the child quotes on its own stderr', async () => {
+  it('redacts credential and prompt text the child quotes on its own stderr', async () => {
     const { transport, events, logs } = createHarness();
     await transport.start();
 
     await transport.request({
       id: 'secret-stderr',
       type: 'stderr',
-      text: 'prompt=SECRET_SENTINEL\n',
+      text: 'prompt=SECRET_SENTINEL OPENAI_API_KEY=sk-live-1234567890abcdef\n',
     });
 
     const said = events.flatMap((event) => (event.kind === 'stderr' ? [event.text] : []));
-    expect(said.join('')).toContain('SECRET_SENTINEL');
-    expect(transport.stderrTail().text).toContain('SECRET_SENTINEL');
+    const exposed = said.join('');
+    expect(exposed).toContain('[redacted]');
+    expect(exposed).not.toContain('SECRET_SENTINEL');
+    expect(exposed).not.toContain('sk-live-1234567890abcdef');
+    expect(transport.stderrTail().text).toContain('[redacted]');
+    expect(transport.stderrTail().text).not.toContain('SECRET_SENTINEL');
+    expect(transport.stderrTail().text).not.toContain('sk-live-1234567890abcdef');
     expect(logs.join('\n')).not.toContain('SECRET_SENTINEL');
+
+    await transport.shutdown();
+  });
+
+  it('redacts exact sensitive host environment values from child stderr', async () => {
+    const { transport, events } = createHarness({
+      environment: { PATH: process.env.PATH, SECRET_TOKEN: 'host-secret-value-123' },
+    });
+    await transport.start();
+
+    await transport.request({
+      id: 'env-secret-stderr',
+      type: 'stderr',
+      text: 'diagnostic host-secret-value-123 appeared\n',
+    });
+
+    const exposed = events
+      .flatMap((event) => (event.kind === 'stderr' ? [event.text] : []))
+      .join('');
+    expect(exposed).toContain('diagnostic');
+    expect(exposed).toContain('[redacted]');
+    expect(exposed).not.toContain('host-secret-value-123');
+    expect(transport.stderrTail().text).not.toContain('host-secret-value-123');
 
     await transport.shutdown();
   });

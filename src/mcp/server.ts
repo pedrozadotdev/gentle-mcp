@@ -10,6 +10,7 @@
  */
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 
+import type { Redactor } from '../diagnostics.js';
 import type { RuntimeLog, SessionRuntimeRegistry } from './runtime.js';
 import { registerTools } from './tools/index.js';
 
@@ -24,6 +25,8 @@ export interface GentleMcpServerOptions {
   readonly log: RuntimeLog;
   /** The version reported in the MCP handshake. */
   readonly version: string;
+  /** Redactor for error messages that may carry child-provided text. */
+  readonly redactor?: Redactor;
 }
 
 /**
@@ -34,6 +37,10 @@ export interface GentleMcpServerOptions {
  */
 export function createGentleMcpServer(options: GentleMcpServerOptions): McpServer {
   const server = new McpServer({ name: SERVER_NAME, version: options.version });
-  registerTools(server, { runtimes: options.runtimes, log: options.log });
+  registerTools(server, {
+    runtimes: options.runtimes,
+    log: options.log,
+    ...(options.redactor === undefined ? {} : { redactor: options.redactor }),
+  });
   return server;
 }

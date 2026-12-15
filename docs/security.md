@@ -264,14 +264,20 @@ Rules:
 - Prompt and dialog payloads are transported because that is the product's function. They may
   contain sensitive content, and the server does not persist them beyond the pending-dialog table.
   Handling and retention on the client side are the controller's responsibility.
-- The one mandated exception is a protocol desync: `docs/protocols.md:451` requires the offending
-  stdout line to be logged truncated and redacted. The transport follows that mandate and redacts
-  credential-named members only, so a real redaction policy for that line stays with #11.
-- Raw payload logging is prohibited at `info` and above. Redaction rules are fixed in #11; Wave 0
-  fixes the rule that diagnostics are captured, bounded, and never promoted to protocol data.
+- A protocol desync logs the offending stdout line truncated and redacted through the shared
+  redactor (`src/diagnostics.ts`), which strips credential-shaped JSON members, authorization and
+  cookie headers, bearer tokens, URL userinfo, credential `key=value`/`key: value` forms, known
+  provider token shapes, and exact values of sensitive host environment variables.
+- Raw payload logging is prohibited at `info` and above. Diagnostics are structured JSON lines on
+  stderr carrying level, timestamp, redacted message, and optional `component`, `sessionId`, and
+  `correlationId` fields; no prompt, dialog answer, or raw environment dump is logged by default.
+  Child stderr is redacted before it enters the stderr event, retained tail, or exit snapshot,
+  while still bounded and counted. Tool error messages and structured error bodies pass through
+  the same redactor before reaching MCP content.
 
 What may appear in logs, by level: the transport's own `debug`/`info`/`warn`/`error` calls ship in
-`src/transport/` `shipped (Wave 1, #2)`; redaction policy and retention are `planned (#11)`:
+`src/transport/` `shipped (Wave 1, #2)`; structured logging and redaction policy ship in
+`src/diagnostics.ts` `shipped (Wave 5, #11)`:
 
 | Level   | Allowed content                                                                                 | Prohibited content                                         |
 | ------- | ----------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
@@ -282,8 +288,8 @@ What may appear in logs, by level: the transport's own `debug`/`info`/`warn`/`er
 
 Retention guidance:
 
-- Captured child stderr is held in a bounded in-memory ring per session; oldest data is dropped and
-  truncation is counted, never silently ignored.
+- Captured child stderr is redacted and held in a bounded in-memory ring per session; oldest data
+  is dropped and truncation is counted, never silently ignored.
 - The server writes no log files by default. If the operator redirects stderr to a file, that file
   is potentially sensitive: keep it short-lived, restrict permissions, rotate it, and never commit
   it.

@@ -23,8 +23,9 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 
 import { classifyCliArgs, describeArgument, renderHelpText, SERVER_NAME } from './cli.js';
-import { ConfigError, isLevelEnabled, parseConfig } from './config.js';
+import { ConfigError, parseConfig } from './config.js';
 import type { GentleMcpConfig, LogLevel, MessageLevel } from './config.js';
+import { createRedactor, createStructuredLogger } from './diagnostics.js';
 import { checkHealth } from './mcp/health.js';
 import type { HealthCheck } from './mcp/health.js';
 import { SessionRuntimeRegistry } from './mcp/runtime.js';
@@ -43,13 +44,15 @@ const SERVER_VERSION = '0.0.0';
  */
 let configuredLevel: LogLevel | null = null;
 
-/** Writes one diagnostic to stderr when the configured level allows it. */
-function log(level: MessageLevel, message: string): void {
-  if (configuredLevel !== null && !isLevelEnabled(configuredLevel, level)) {
-    return;
-  }
-  process.stderr.write(`gentle-mcp: ${message}\n`);
-}
+/** Structured JSON-lines diagnostic sink on stderr, redacted and level-gated. */
+const log = createStructuredLogger({
+  write: (line) => {
+    process.stderr.write(line);
+  },
+  configuredLevel: () => configuredLevel,
+  component: SERVER_NAME,
+  environment: process.env,
+});
 
 /** One sentence describing one failure, safe to write to stderr. */
 function messageOf(error: unknown): string {
@@ -168,6 +171,7 @@ async function main(): Promise<void> {
     runtimes,
     log,
     version: SERVER_VERSION,
+    redactor: createRedactor(process.env),
   });
   const transport = new StdioServerTransport();
 

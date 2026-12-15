@@ -1,0 +1,245 @@
+import { describe, expect, it } from 'vitest';
+
+import {
+  MAX_DIAGNOSTIC_MESSAGE_CHARS,
+  REDACTED,
+  createRedactor,
+  createStructuredLogger,
+  formatDiagnostic,
+  formatDiagnosticRecord,
+  truncateText,
+  withLogFields,
+} from '../src/diagnostics.js';
+import { toolErrorResult } from '../src/mcp/errors.js';
+import { TransportError } from '../src/transport/errors.js';
+
+const ENVIRONMENT = {
+  OPENAI_API_KEY: 'sk-env-secret-value',
+  DATABASE_URL: 'postgres://operator:dbpass@localhost/app',
+  SECRET_TOKEN: 'host-sentinel-token',
+  LANG: 'en_US.UTF-8',
+};
+
+describe('createRedactor', () => {
+  it('redacts credential-looking JSON members and prompt fields', () => {
+    const redactor = createRedactor();
+
+    const redacted = redactor.redactText(
+      '{"apiKey":"sk-json-123456","nested":{"token":"abc"},"prompt":"do the thing","message":"hello"}',
+    );
+
+    expect(redacted).toBe(
+      '{"apiKey":"[redacted]","nested":{"token":"[redacted]"},"prompt":"[redacted]","message":"hello"}',
+    );
+  });
+
+  it('redacts headers, bearer tokens, URL userinfo, key values and token shapes', () => {
+    const redactor = createRedactor();
+
+    const redacted = redactor.redactText(
+      [
+        'Authorization: Bearer header-token-123',
+        'Bearer bearer-token-456',
+        'https://user:password@example.test/path',
+        'api_key=key-value-789',
+        'token: inline-secret-000',
+        'leak ghp_abcdefghijklmnopqrstuvwxyz and sk-abcdefghijklmnop',
+      ].join('\n'),
+    );
+
+    expect(redacted).not.toContain('header-token-123');
+    expect(redacted).not.toContain('bearer-token-456');
+    expect(redacted).not.toContain('password@');
+    expect(redacted).not.toContain('key-value-789');
+    expect(redacted).not.toContain('inline-secret-000');
+    expect(redacted).not.toContain('ghp_abcdefghijklmnopqrstuvwxyz');
+    expect(redacted).not.toContain('sk-abcdefghijklmnop');
+    expect(redacted).toContain('[redacted]');
+  });
+
+  it('redacts exact values of sensitive host environment variables only', () => {
+    const redactor = createRedactor(ENVIRONMENT);
+
+    const redacted = redactor.redactText(
+      'failed with host-sentinel-token and sk-env-secret-value while LANG is en_US.UTF-8',
+    );
+
+    expect(redacted).not.toContain('host-sentinel-token');
+    expect(redacted).not.toContain('sk-env-secret-value');
+    expect(redacted).toContain('[redacted]');
+    expect(redacted).toContain('en_US.UTF-8');
+  });
+
+  it('leaves ordinary diagnostic text readable', () => {
+    const redactor = createRedactor(ENVIRONMENT);
+
+    expect(redactor.redactText('the child exited with code 1')).toBe(
+      'the child exited with code 1',
+    );
+  });
+
+  it('sanitizes fields, replaces sensitive or non-scalar values, and bounds strings', () => {
+    const redactor = createRedactor(ENVIRONMENT);
+
+    const fields = redactor.redactFields({
+      sessionId: 'sess-1',
+      apiKey: 'sk-raw',
+      prompt: 'private prompt',
+      count: 3,
+      nested: { secret: 'value' },
+      long: 'x'.repeat(700),
+    });
+
+    expect(fields['sessionId']).toBe('sess-1');
+    expect(fields['apiKey']).toBe(REDACTED);
+    expect(fields['prompt']).toBe(REDACTED);
+    expect(fields['count']).toBe(3);
+    expect(fields['nested']).toBe('[omitted]');
+    expect(String(fields['long'])).not.toContain('x'.repeat(600));
+  });
+
+  it('truncates describeRecord with the full character count', () => {
+    const redactor = createRedactor();
+
+    const described = redactor.describeRecord(
+      `{"token":"raw-secret","pad":"${'y'.repeat(100)}"}`,
+      40,
+    );
+
+    expect(described).not.toContain('raw-secret');
+    expect(described).toContain('chars)');
+    expect(described.length).toBeLessThan(80);
+  });
+});
+
+describe('formatDiagnostic', () => {
+  it('emits one JSON object with structured correlation fields', () => {
+    const redactor = createRedactor(ENVIRONMENT);
+    const record = formatDiagnosticRecord(
+      'warn',
+      'session failed with host-sentinel-token',
+      { component: 'manager', sessionId: 'sess-123', correlationId: 'req-9', attempts: 2 },
+      { redactor, now: () => new Date('2026-01-02T03:04:05.000Z') },
+    );
+
+    expect(record).toMatchObject({
+      timestamp: '2026-01-02T03:04:05.000Z',
+      level: 'warn',
+      component: 'manager',
+      sessionId: 'sess-123',
+      correlationId: 'req-9',
+      attempts: 2,
+    });
+    expect(String(record['message'])).not.toContain('host-sentinel-token');
+    expect(String(record['message'])).toContain('[redacted]');
+  });
+
+  it('bounds a long or newline-bearing message without breaking JSON framing', () => {
+    const line = formatDiagnostic('error', `${'a'.repeat(5_000)}\nforged line`, {
+      sessionId: 'sess-1',
+    });
+    const parsed = JSON.parse(line) as Record<string, unknown>;
+
+    expect(line).not.toContain('\n');
+    expect(String(parsed['message'])).not.toContain('forged line\n');
+    expect(String(parsed['message']).length).toBeLessThan(MAX_DIAGNOSTIC_MESSAGE_CHARS + 40);
+    expect(String(parsed['message']).endsWith('chars)')).toBe(true);
+  });
+
+  it('does not let a later field override the formatted message or correlation fields', () => {
+    const record = formatDiagnosticRecord(
+      'info',
+      'safe message',
+      { sessionId: 'sess-real', correlationId: 'corr-real', message: 'forged', level: 'error' },
+      { redactor: createRedactor() },
+    );
+
+    expect(record['message']).toBe('safe message');
+    expect(record['level']).toBe('info');
+    expect(record['sessionId']).toBe('sess-real');
+    expect(record['correlationId']).toBe('corr-real');
+  });
+});
+
+describe('createStructuredLogger', () => {
+  it('honors configured levels exactly, including silent and pre-configuration', () => {
+    const lines: string[] = [];
+    let configured = null as 'silent' | 'error' | 'warn' | 'info' | 'debug' | null;
+    const log = createStructuredLogger({
+      write: (line) => lines.push(line),
+      configuredLevel: () => configured,
+      component: 'test',
+    });
+
+    log('debug', 'before configuration');
+    expect(lines).toHaveLength(1);
+
+    configured = 'silent';
+    log('error', 'silent error');
+    expect(lines).toHaveLength(1);
+
+    configured = 'warn';
+    log('warn', 'warn line');
+    log('info', 'info line');
+    log('error', 'error line');
+    expect(lines).toHaveLength(3);
+    expect(lines.map((line) => JSON.parse(line)['level'])).toEqual(['debug', 'warn', 'error']);
+    expect(lines.every((line) => line.endsWith('\n'))).toBe(true);
+  });
+
+  it('merges base session fields and lets call-specific fields win', () => {
+    const seen: unknown[] = [];
+    const base = createStructuredLogger({
+      write: (line) => seen.push(JSON.parse(line)),
+      component: 'session',
+      redactor: createRedactor(),
+      now: () => new Date('2026-01-01T00:00:00.000Z'),
+    });
+    const scoped = withLogFields(base, { sessionId: 'sess-base' });
+
+    scoped?.('info', 'first');
+    scoped?.('info', 'second', { correlationId: 'req-1', sessionId: 'sess-override' });
+
+    expect(seen).toEqual([
+      expect.objectContaining({ sessionId: 'sess-base', component: 'session' }),
+      expect.objectContaining({
+        sessionId: 'sess-override',
+        correlationId: 'req-1',
+        component: 'session',
+      }),
+    ]);
+  });
+
+  it('returns undefined for an absent sink instead of creating a writer', () => {
+    expect(withLogFields(undefined, { sessionId: 'sess-1' })).toBeUndefined();
+  });
+});
+
+describe('truncateText', () => {
+  it('keeps short text unchanged and rejects an unusable bound', () => {
+    expect(truncateText('short', 10)).toBe('short');
+    expect(truncateText('abcdef', 4)).toBe('abcd… (6 chars)');
+    expect(() => truncateText('x', 0)).toThrow(TypeError);
+  });
+});
+
+describe('tool error redaction', () => {
+  it('redacts credential-looking child text in error content and structured content', () => {
+    const result = toolErrorResult(
+      new TransportError({
+        code: 'protocol_desync',
+        message: 'child said Authorization: Bearer secret-token-123 in {"apiKey":"sk-inline-999"}',
+      }),
+    );
+    const parsed = result.structuredContent as {
+      error: { message: string };
+    };
+    const text = JSON.stringify(result.content);
+
+    expect(parsed.error.message).not.toContain('secret-token-123');
+    expect(parsed.error.message).not.toContain('sk-inline-999');
+    expect(parsed.error.message).toContain('[redacted]');
+    expect(text).not.toContain('secret-token-123');
+    expect(text).not.toContain('sk-inline-999');
+  });
+});

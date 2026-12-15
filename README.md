@@ -267,6 +267,12 @@ gentle-mcp deliberately does not:
 
 ## Security note
 
+Diagnostics are structured JSON lines on stderr with `level`, redacted `message`, and optional
+`component`, `sessionId`, and `correlationId` fields. Credential-shaped values and exact values of
+sensitive host environment variables are redacted from diagnostics, child stderr exposure (events,
+retained tail, exit snapshot), and tool error messages; prompt and dialog content are never logged
+by default. `GENTLE_MCP_LOG_LEVEL=silent` suppresses every diagnostic.
+
 `GENTLE_SHELL_INTERACTIVE_HOST=1` is a capability flag. It enables Gentle Shell's RPC UI dialogs
 and Desktop RPC surface for the managed host. It is **not authentication, not authorization,
 and not human consent**: it cannot prove who asked for an action and it does not grant a

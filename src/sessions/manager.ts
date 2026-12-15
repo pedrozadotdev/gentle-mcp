@@ -18,6 +18,7 @@
 import { randomUUID } from 'node:crypto';
 
 import type { CompatibilityResult } from '../compat.js';
+import { withLogFields } from '../diagnostics.js';
 import { ProcessTransport, type TransportLog, type TransportOptions } from '../transport/index.js';
 import { SessionError, describeValue } from './errors.js';
 import {
@@ -125,7 +126,7 @@ export class SessionManager {
   readonly #allowSharedWorkspace: boolean;
   readonly #probe: VersionProbe;
   readonly #transportOptions: Partial<
-    Omit<TransportOptions, 'executable' | 'workspaceRoot' | 'env'>
+    Omit<TransportOptions, 'executable' | 'workspaceRoot' | 'environment'>
   >;
   readonly #maxBufferedEvents: number | undefined;
   readonly #dialogs: ManagedSessionDialogsOptions | undefined;
@@ -220,7 +221,9 @@ export class SessionManager {
         this.#sessions.delete(session.id);
         this.#assertOpen();
       }
-      this.#log?.('debug', `session ${session.id} is ready on ${workspaceRoot}`);
+      this.#log?.('debug', `session ${session.id} is ready on ${workspaceRoot}`, {
+        sessionId: session.id,
+      });
       return session;
     } finally {
       releaseReservation();
@@ -301,6 +304,7 @@ export class SessionManager {
     this.#log?.(
       failures.length === 0 ? 'info' : 'error',
       `closed ${attempted.size - failures.length} of ${attempted.size} session(s)`,
+      { attempted: attempted.size, failed: failures.length },
     );
     return summary;
   }
@@ -391,14 +395,19 @@ export class SessionManager {
   ): Promise<ManagedSession> {
     const createdAt = this.#timestamp();
     this.#generation += 1;
+    const sessionId = `sess-${randomUUID()}`;
+    const baseTransportLog = this.#transportOptions.log ?? this.#log;
+    const transportLog = withLogFields(baseTransportLog, { sessionId });
+    const sessionLog = withLogFields(this.#log, { sessionId });
 
     const transport = new ProcessTransport({
       ...this.#transportOptions,
       executable: this.#executable,
       workspaceRoot,
+      ...(transportLog === undefined ? {} : { log: transportLog }),
     });
     const session = new ManagedSession({
-      id: `sess-${randomUUID()}`,
+      id: sessionId,
       workspaceRoot,
       transport,
       lifecycleToken: { generation: this.#generation, startedAt: createdAt },
@@ -406,7 +415,7 @@ export class SessionManager {
       createdAt,
       maxBufferedEvents: this.#maxBufferedEvents,
       ...(this.#dialogs === undefined ? {} : { dialogs: this.#dialogs }),
-      log: this.#log,
+      log: sessionLog,
       now: this.#now,
     });
 

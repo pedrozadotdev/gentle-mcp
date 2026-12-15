@@ -25,6 +25,8 @@
  * difference degrades the client instead of failing the session.
  */
 
+import { createStructuredLogger } from '../diagnostics.js';
+import type { DiagnosticFields } from '../diagnostics.js';
 import type { AbortSignalLike, TransportEvent } from '../transport/index.js';
 import { Subscribers } from '../transport/index.js';
 
@@ -59,17 +61,21 @@ import {
 /** Default per-request deadline, matching the transport's own default. */
 export const DEFAULT_DESKTOP_REQUEST_TIMEOUT_MS = 60_000;
 /** Default bound on calls in flight; the transport's correlator uses the same one. */
-export const DEFAULT_DESKTOP_MAX_PENDING_REQUESTS = 64;
+const DEFAULT_DESKTOP_MAX_PENDING_REQUESTS = 64;
 /** How many settled request ids are remembered to recognise a late reply. */
-export const DESKTOP_SETTLED_ID_MEMORY = 1024;
+const DESKTOP_SETTLED_ID_MEMORY = 1024;
 /** Prefix of the ids this client mints. */
-export const DEFAULT_DESKTOP_REQUEST_ID_PREFIX = 'desktop';
+const DEFAULT_DESKTOP_REQUEST_ID_PREFIX = 'desktop';
 
 /** Log levels, matching the transport's. */
 export type DesktopLogLevel = 'debug' | 'info' | 'warn' | 'error';
 
 /** One diagnostic line; a caller may route it to stderr or a logger. */
-export type DesktopLog = (level: DesktopLogLevel, message: string) => void;
+export type DesktopLog = (
+  level: DesktopLogLevel,
+  message: string,
+  fields?: DiagnosticFields,
+) => void;
 
 /**
  * The slice of the transport this client needs.
@@ -162,10 +168,14 @@ interface PendingEntry {
   settled: boolean;
 }
 
-/** Writes the default diagnostics to stderr, where the protocol puts them. */
-const stderrLog: DesktopLog = (level, message) => {
-  process.stderr.write(`[gentle-mcp:desktop] ${level}: ${message}\n`);
-};
+/** Writes default diagnostics through the structured, redacted stderr formatter. */
+const stderrLog: DesktopLog = createStructuredLogger({
+  write: (line) => {
+    process.stderr.write(line);
+  },
+  component: 'desktop',
+  environment: process.env,
+});
 
 function requirePositiveInteger(value: number, name: string): number {
   if (!Number.isSafeInteger(value) || value < 1) {
@@ -879,7 +889,9 @@ export class DesktopRpcClient {
       );
       return;
     }
-    this.#log('debug', `prompt failure for an unknown Pi id ${JSON.stringify(id)} ignored`);
+    this.#log('debug', `prompt failure for an unknown Pi id ${JSON.stringify(id)} ignored`, {
+      correlationId: id,
+    });
   }
 
   #onWidgetLine(line: unknown): void {
@@ -950,11 +962,14 @@ export class DesktopRpcClient {
 
   #describeUnknown(requestId: string | null): void {
     if (requestId !== null && this.#settled.has(requestId)) {
-      this.#log('debug', `late or duplicate desktop reply for ${requestId} discarded`);
+      this.#log('debug', `late or duplicate desktop reply for ${requestId} discarded`, {
+        correlationId: requestId,
+      });
     } else {
       this.#log(
         'warn',
         `desktop reply for unknown requestId ${JSON.stringify(requestId)} discarded`,
+        requestId === null ? {} : { correlationId: requestId },
       );
     }
     this.#emit({ kind: 'unknown_response', requestId }, true);

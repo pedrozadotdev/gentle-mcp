@@ -6,6 +6,7 @@
  */
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
+import type { Redactor } from '../diagnostics.js';
 import { toolErrorResult } from './errors.js';
 import type { SessionRuntimeRegistry, RuntimeLog } from './runtime.js';
 
@@ -15,6 +16,8 @@ export interface ToolContext {
   readonly runtimes: SessionRuntimeRegistry;
   /** The stderr diagnostic sink. Never stdout: it belongs to the MCP protocol. */
   readonly log: RuntimeLog;
+  /** Redactor for error messages that may carry child-provided text. */
+  readonly redactor?: Redactor;
 }
 
 /** One sentence for a failure that reached the server instead of a client. */
@@ -56,8 +59,12 @@ export async function guarded(
   try {
     return await run();
   } catch (error) {
-    return toolErrorResult(error, (unexpected) => {
-      context.log('error', `a tool call failed unexpectedly: ${describeFailure(unexpected)}`);
-    });
+    return toolErrorResult(
+      error,
+      (unexpected) => {
+        context.log('error', `a tool call failed unexpectedly: ${describeFailure(unexpected)}`);
+      },
+      context.redactor,
+    );
   }
 }

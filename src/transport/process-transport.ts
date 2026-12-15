@@ -30,6 +30,8 @@
 import { spawn } from 'node:child_process';
 
 import { buildChildEnvironment, INTERACTIVE_HOST_ENV } from '../config.js';
+import { createRedactor } from '../diagnostics.js';
+import type { DiagnosticFields, Redactor } from '../diagnostics.js';
 import { TransportError } from './errors.js';
 import { JsonlReader, describeRawRecord, encodeRecord } from './jsonl.js';
 import { RequestCorrelator } from './request-correlator.js';
@@ -94,7 +96,11 @@ export type TransportLogLevel = 'debug' | 'info' | 'warn' | 'error';
  * `docs/architecture.md:240` keeps every non-protocol byte off the protocol
  * planes and because a test asserts the module is silent by default.
  */
-export type TransportLog = (level: TransportLogLevel, message: string) => void;
+export type TransportLog = (
+  level: TransportLogLevel,
+  message: string,
+  fields?: DiagnosticFields,
+) => void;
 
 /** One observable transport fact, fanned out to subscribers in frame order. */
 export type TransportEvent =
@@ -265,6 +271,7 @@ export class ProcessTransport {
   readonly #writeTimeoutMs: number | undefined;
   readonly #processGroup: boolean;
   readonly #log: TransportLog;
+  readonly #redactor: Redactor;
   readonly #spawnImpl: SpawnFunction;
   readonly #correlator: RequestCorrelator;
   readonly #reader: JsonlReader;
@@ -322,6 +329,7 @@ export class ProcessTransport {
     this.#processGroup =
       options.processGroup ?? (options.spawn === undefined && process.platform !== 'win32');
     this.#log = options.log ?? SILENT_LOG;
+    this.#redactor = createRedactor(this.#environment);
     this.#spawnImpl = options.spawn ?? defaultSpawn;
 
     const requestTimeoutMs = optionalPositiveInteger(options.requestTimeoutMs, 'requestTimeoutMs');
@@ -791,6 +799,7 @@ export class ProcessTransport {
           this.#log(
             'debug',
             `late or unknown response ${JSON.stringify(correlation.id)} discarded`,
+            typeof correlation.id === 'string' ? { correlationId: correlation.id } : {},
           );
         }
         if (correlation.kind === 'matched') {
@@ -878,13 +887,13 @@ export class ProcessTransport {
   }
 
   #onStderr(chunk: Buffer): void {
-    this.#stderr.append(chunk);
-    // The child's stderr may quote a prompt, a dialog answer, or an environment
-    // value, and no redactor can recognise free text. `docs/security.md:239`
-    // prohibits that content in a log field, so only its size is logged; the text
-    // stays available on the `stderr` event and in the bounded tail.
+    // Redact credential-looking values and exact sensitive host environment
+    // values before exposing child stderr through the event, bounded tail, or
+    // exit snapshot. The size diagnostic keeps reporting the original bytes.
+    const text = this.#redactor.redactText(chunk.toString('utf8'));
+    this.#stderr.append(text);
     this.#log('debug', `child stderr: ${chunk.length} bytes`);
-    this.#emit({ kind: 'stderr', text: chunk.toString('utf8') });
+    this.#emit({ kind: 'stderr', text });
   }
 
   #handleExit(code: number | null, signal: NodeJS.Signals | null): void {
