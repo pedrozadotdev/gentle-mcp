@@ -91,10 +91,12 @@ interface SessionUnderTest {
   readonly transport: FakeTransport;
 }
 
-function buildSession(
-  id: string,
-  dialogs?: { readonly dialogTimeoutMs?: number },
-): SessionUnderTest {
+interface HarnessOptions {
+  readonly dialogTimeoutMs?: number;
+  readonly now?: () => Date;
+}
+
+function buildSession(id: string, options?: HarnessOptions): SessionUnderTest {
   const transport = new FakeTransport();
   const session = new ManagedSession({
     id,
@@ -103,8 +105,10 @@ function buildSession(
     lifecycleToken: { generation: 1, startedAt: '2026-01-01T00:00:00.000Z' },
     compat: COMPATIBLE,
     createdAt: '2026-01-01T00:00:00.000Z',
-    ...(dialogs === undefined ? {} : { dialogs }),
-    now: () => new Date('2026-01-01T00:00:00.000Z'),
+    ...(options?.dialogTimeoutMs === undefined
+      ? {}
+      : { dialogs: { dialogTimeoutMs: options.dialogTimeoutMs } }),
+    now: options?.now ?? (() => new Date('2026-01-01T00:00:00.000Z')),
   });
   return { session, transport };
 }
@@ -140,7 +144,7 @@ interface Harness {
 
 const harnesses: Harness[] = [];
 
-async function openHarness(options: { readonly dialogTimeoutMs?: number } = {}): Promise<Harness> {
+async function openHarness(options: HarnessOptions = {}): Promise<Harness> {
   const first = buildSession('session-1', options);
   const second = buildSession('session-2', options);
   const registry = new SessionRuntimeRegistry({
@@ -468,5 +472,271 @@ describe('dialog tools', () => {
     expect(answered.state).toBe('answered');
     expect(second.transport.sent).toHaveLength(1);
     expect(first.transport.sent).toHaveLength(0);
+  });
+});
+
+describe('autonomous dialog contract and consent boundaries', () => {
+  it('preserves exact options and provenance without answering on its own', async () => {
+    const { client, first } = await openHarness();
+    const labels = ['Allow once', 'Deny — 拒绝'];
+    first.transport.emit({
+      type: 'extension_ui_request',
+      id: 'contract-1',
+      method: 'select',
+      title: 'Provider access for this turn?',
+      options: labels,
+      toolName: 'ask_user_choice',
+      toolCallId: 'call-42',
+      questionIndex: 1,
+      initialValue: labels[0],
+    });
+
+    const listed = payloadOf<{
+      dialogs: {
+        options: string[];
+        context: {
+          toolName: string | null;
+          toolCallId: string | null;
+          questionIndex: number | null;
+        };
+        metadata: Record<string, unknown>;
+      }[];
+    }>(
+      (await client.callTool({
+        name: 'gentle_get_pending_dialogs',
+        arguments: { sessionId: 'session-1' },
+      })) as CallToolResult,
+    );
+    expect(listed.dialogs[0]?.options).toEqual(labels);
+    expect(listed.dialogs[0]?.context).toEqual({
+      toolName: 'ask_user_choice',
+      toolCallId: 'call-42',
+      questionIndex: 1,
+    });
+    expect(listed.dialogs[0]?.metadata).toEqual({ initialValue: 'Allow once' });
+
+    const read = payloadOf<{
+      dialog: {
+        title: string;
+        options: string[];
+        state: string;
+        context: { toolName: string | null };
+        metadata: Record<string, unknown>;
+      };
+    }>(
+      (await client.callTool({
+        name: 'gentle_get_dialog',
+        arguments: { sessionId: 'session-1', dialogId: 'contract-1' },
+      })) as CallToolResult,
+    );
+    expect(read.dialog.title).toBe('Provider access for this turn?');
+    expect(read.dialog.options).toEqual(labels);
+    expect(read.dialog.state).toBe('pending');
+    expect(read.dialog.context.toolName).toBe('ask_user_choice');
+    expect(read.dialog.metadata).toEqual({ initialValue: 'Allow once' });
+    // Reading and listing are observation only: the server never answers a dialog
+    // on its own, even while a sensitive provider-access question is pending.
+    expect(first.transport.sent).toHaveLength(0);
+  });
+
+  it('refuses a fabricated option label or mismatched answer kind without writing', async () => {
+    const { client, first } = await openHarness();
+    first.transport.emit({ ...selectRequest('contract-2'), options: ['Allow once', 'Deny'] });
+    const incarnation = await incarnationOf(client, 'session-1', 'contract-2');
+
+    const fabricated = (await client.callTool({
+      name: 'gentle_answer_dialog',
+      arguments: {
+        sessionId: 'session-1',
+        dialogId: 'contract-2',
+        incarnation,
+        // A fabricated opaque token or shortened label is not an advertised choice.
+        answer: { kind: 'value', value: 'allow_once_token_7f3a' },
+      },
+    })) as CallToolResult;
+    const mismatched = (await client.callTool({
+      name: 'gentle_answer_dialog',
+      arguments: {
+        sessionId: 'session-1',
+        dialogId: 'contract-2',
+        incarnation,
+        answer: { kind: 'confirm', confirmed: true },
+      },
+    })) as CallToolResult;
+
+    expect(errorOf(fabricated).code).toBe('invalid_dialog_answer');
+    expect(errorOf(mismatched).code).toBe('invalid_dialog_answer');
+    expect(first.transport.sent).toHaveLength(0);
+
+    const exact = payloadOf<{ frame: Record<string, unknown> }>(
+      (await client.callTool({
+        name: 'gentle_answer_dialog',
+        arguments: {
+          sessionId: 'session-1',
+          dialogId: 'contract-2',
+          incarnation,
+          answer: { kind: 'value', value: 'Allow once' },
+        },
+      })) as CallToolResult,
+    );
+    expect(exact.frame).toEqual({
+      type: 'extension_ui_response',
+      id: 'contract-2',
+      value: 'Allow once',
+    });
+    expect(first.transport.sent).toEqual([exact.frame]);
+  });
+
+  it('keeps a generic confirm pending until the controller supplies the decision', async () => {
+    const { client, first } = await openHarness();
+    first.transport.emit({
+      type: 'extension_ui_request',
+      id: 'confirm-1',
+      method: 'confirm',
+      title: 'Authorize provider charge?',
+      message: 'A paid provider request will be sent.',
+      toolName: 'extension_confirm',
+    });
+
+    const read = payloadOf<{ dialog: { method: string; message: string; state: string } }>(
+      (await client.callTool({
+        name: 'gentle_get_dialog',
+        arguments: { sessionId: 'session-1', dialogId: 'confirm-1' },
+      })) as CallToolResult,
+    );
+    expect(read.dialog).toMatchObject({
+      method: 'confirm',
+      message: 'A paid provider request will be sent.',
+      state: 'pending',
+    });
+
+    // Neither reading the dialog nor listing it confirms a sensitive prompt. A
+    // confirmation answer kind is required: a value answer is never reinterpreted.
+    const rejectedValue = await client.callTool({
+      name: 'gentle_answer_dialog',
+      arguments: {
+        sessionId: 'session-1',
+        dialogId: 'confirm-1',
+        incarnation: 1,
+        answer: { kind: 'value', value: 'yes' },
+      },
+    });
+    expect(errorOf(rejectedValue as CallToolResult).code).toBe('invalid_dialog_answer');
+    expect(first.transport.sent).toHaveLength(0);
+
+    const cancelled = payloadOf<{ frame: Record<string, unknown> }>(
+      await cancelDialog(client, 'session-1', 'confirm-1'),
+    );
+    expect(cancelled.frame).toEqual({
+      type: 'extension_ui_response',
+      id: 'confirm-1',
+      cancelled: true,
+    });
+    expect(first.transport.sent).toEqual([cancelled.frame]);
+  });
+
+  it('refuses unknown, foreign, expired, and already consumed dialog operations', async () => {
+    let nowMs = Date.parse('2026-01-01T00:00:00.000Z');
+    const { client, first, second } = await openHarness({
+      dialogTimeoutMs: 20,
+      now: () => new Date(nowMs),
+    });
+    first.transport.emit(selectRequest('owned-1'));
+    const incarnation = await incarnationOf(client, 'session-1', 'owned-1');
+
+    const foreignList = payloadOf<{ pendingCount: number; dialogs: unknown[] }>(
+      (await client.callTool({
+        name: 'gentle_get_pending_dialogs',
+        arguments: { sessionId: 'session-2' },
+      })) as CallToolResult,
+    );
+    expect(foreignList.pendingCount).toBe(0);
+    expect(foreignList.dialogs).toEqual([]);
+
+    const foreignRead = (await client.callTool({
+      name: 'gentle_get_dialog',
+      arguments: { sessionId: 'session-2', dialogId: 'owned-1' },
+    })) as CallToolResult;
+    const foreignCancel = (await client.callTool({
+      name: 'gentle_cancel_dialog',
+      arguments: { sessionId: 'session-2', dialogId: 'owned-1', incarnation },
+    })) as CallToolResult;
+    expect(errorOf(foreignRead).code).toBe('dialog_not_found');
+    expect(errorOf(foreignCancel).code).toBe('dialog_not_found');
+
+    const unknownAnswer = (await client.callTool({
+      name: 'gentle_answer_dialog',
+      arguments: {
+        sessionId: 'session-1',
+        dialogId: 'never-admitted',
+        incarnation: 1,
+        answer: { kind: 'value', value: 'Allow' },
+      },
+    })) as CallToolResult;
+    expect(errorOf(unknownAnswer).code).toBe('dialog_not_found');
+    expect(first.transport.sent).toHaveLength(0);
+    expect(second.transport.sent).toHaveLength(0);
+
+    nowMs += 21;
+    const expired = (await client.callTool({
+      name: 'gentle_answer_dialog',
+      arguments: {
+        sessionId: 'session-1',
+        dialogId: 'owned-1',
+        incarnation,
+        answer: { kind: 'value', value: 'Allow' },
+      },
+    })) as CallToolResult;
+    expect(errorOf(expired).code).toBe('dialog_expired');
+    expect(first.transport.sent).toHaveLength(0);
+
+    first.transport.emit(selectRequest('consumed-1'));
+    const consumedIncarnation = await incarnationOf(client, 'session-1', 'consumed-1');
+    await client.callTool({
+      name: 'gentle_answer_dialog',
+      arguments: {
+        sessionId: 'session-1',
+        dialogId: 'consumed-1',
+        incarnation: consumedIncarnation,
+        answer: { kind: 'value', value: 'Allow' },
+      },
+    });
+    const lateCancel = (await client.callTool({
+      name: 'gentle_cancel_dialog',
+      arguments: {
+        sessionId: 'session-1',
+        dialogId: 'consumed-1',
+        incarnation: consumedIncarnation,
+      },
+    })) as CallToolResult;
+    expect(errorOf(lateCancel).code).toBe('dialog_already_answered');
+    expect(first.transport.sent).toHaveLength(1);
+  });
+
+  it('keeps the dialog tool descriptions free of human-only assumptions', async () => {
+    const { client } = await openHarness();
+    const tools = await client.listTools();
+    const descriptionOf = (name: string): string =>
+      tools.tools.find((tool) => tool.name === name)?.description ?? '';
+
+    const pending = descriptionOf('gentle_get_pending_dialogs');
+    const read = descriptionOf('gentle_get_dialog');
+    const answer = descriptionOf('gentle_answer_dialog');
+    const cancel = descriptionOf('gentle_cancel_dialog');
+
+    for (const description of [pending, read, answer, cancel]) {
+      expect(description.length).toBeGreaterThan(0);
+      expect(description.toLowerCase()).not.toContain('ask a human for every');
+      expect(description.toLowerCase()).not.toContain('must be passed to a human');
+    }
+    expect(pending).toContain('passive transport adapter');
+    expect(pending).toContain('external controller');
+    expect(read).toContain('exact labels');
+    expect(read).toContain('invent an opaque option token');
+    expect(answer).toContain('without involving a human');
+    expect(answer).toContain('provider consent');
+    expect(answer).toContain('never decides');
+    expect(cancel).toContain('not approval');
+    expect(cancel).toContain('escalate');
   });
 });

@@ -8,6 +8,13 @@ not an orchestrator.
 
 ## Status: Waves 1–5 shipped
 
+Wave 5 (issue #10) adds the autonomous dialog contract in
+[`docs/autonomous-dialog-contract.md`](docs/autonomous-dialog-contract.md): the external bot
+classifies each pending dialog, auto-answers routine in-scope technical choices, and escalates
+human-only consent/authorization through its own channel. The server remains a passive
+transport adapter with no LLM, human chat, or separate UI, and its dialog tool descriptions and
+security tests keep the consent boundary explicit.
+
 Wave 4 (issues #8 and #9) added `src/mcp/`: the composition layer that binds one event stream,
 one Pi RPC command client, and one Desktop RPC client to each live session, and registers
 the MCP tool surface over them. Wave 5 (issue #11) added security hardening: threat model and
@@ -266,7 +273,7 @@ src/
 test/         vitest suites: the pure modules, plus transport, session, and rpc suites that spawn fakes
   fixtures/fake-rpc-child.mjs     test double for `gentle-shell --mode rpc`
   fixtures/fake-version-probe.mjs test double for `gentle-shell --version --json`
-docs/         architecture, protocol, and security documents
+docs/         architecture, protocol, security, and autonomous-dialog-contract documents
 .github/      CI workflow (format, lint, typecheck, test, build on Node 22 and 24)
 ```
 
@@ -279,10 +286,19 @@ diagnostic as a structured JSON line to stderr, because stdout carries the MCP p
 gentle-mcp deliberately does not:
 
 - integrate LLM providers or models;
+- decide whether a dialog is human-only, answer a dialog on its own, or call a human;
+- integrate a human chat channel or present a separate user interface;
 - plan or schedule tasks;
 - run an independent job scheduler;
 - replace Gentle Shell orchestration;
 - ship a desktop UI.
+
+The external controller owns dialog classification and escalation. Routine `ask_user_question` /
+`ask_user_choice` dialogs may be answered by the controller without involving a human; sensitive
+consent/authorization (preferences, missing requirements, secrets, provider consent, maintenance
+or deployment approval, destructive/irreversible actions, out-of-scope decisions) must be
+escalated through the controller's own channel. See
+[`docs/autonomous-dialog-contract.md`](docs/autonomous-dialog-contract.md).
 
 ## Security note
 

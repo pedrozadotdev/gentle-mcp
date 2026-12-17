@@ -1,7 +1,8 @@
 # gentle-mcp architecture
 
 > **Status: Wave 5 — transport, sessions, Pi RPC, Desktop RPC, dialogs, event stream, MCP tool
-> surface (issues #8 and #9), and security hardening (issue #11) implemented.**
+> surface (issues #8 and #9), the autonomous dialog contract (#10), and security hardening
+> (issue #11) implemented.**
 > `src/transport/` owns spawning, JSONL framing, request correlation, event routing, shutdown, and
 > platform-safe process-tree termination (`src/transport/process-tree.ts`). `src/sessions/` owns
 > session ids, workspace allow-list and race revalidation, the version probe, and per-session
@@ -36,12 +37,17 @@
 > - `shipped (Wave 4, #8, #9)` — present in this repository under `src/mcp/` as the MCP server,
 >   per-session runtime registry, bounded error/result/output helpers, and capability-aware tool
 >   modules. The binary wires the registry, server, and stdio transport together.
+> - `shipped (Wave 5, #10)` — the autonomous dialog contract in
+>   [`./autonomous-dialog-contract.md`](./autonomous-dialog-contract.md) and the dialog tool
+>   descriptions/tests that keep the server a passive transport adapter.
 > - `planned (#N)` — not implemented; the named roadmap issue delivers it.
 >
 > Related documents: [`./protocols.md`](./protocols.md) owns wire-level detail (frames,
 > correlation channels, dialog envelopes, transport framing rules). [`./security.md`](./security.md)
-> owns trust boundaries, consent, secrets, and resource limits. This document owns components,
-> process ownership, lifecycle, event routing, and recovery.
+> owns trust boundaries, consent, secrets, and resource limits.
+> [`./autonomous-dialog-contract.md`](./autonomous-dialog-contract.md) owns the controller-side
+> dialog decision/escalation policy. This document owns components, process ownership, lifecycle,
+> event routing, and recovery.
 
 ## 1. Role and position
 
@@ -530,8 +536,9 @@ Binding rules:
   cannot observe the outcome MUST return `unknown`.
 - **No tool invents consent.** Dialog answers are transported exactly as the controller supplied
   them; the server never synthesizes an `extension_ui_response`, never picks a default, and never
-  treats a capability flag as approval. The boundary is in
-  [`./security.md`](./security.md) §4; the full autonomous dialog contract is #10.
+  treats a capability flag as approval. The boundary is in [`./security.md`](./security.md) §4
+  and the autonomous controller contract is in
+  [`./autonomous-dialog-contract.md`](./autonomous-dialog-contract.md).
 - **No hidden retries.** A retry that can change `unknown` into `ok` is forbidden. Retries are
   explicit, reported, and idempotent where the operation allows it.
 - **Input is validated strictly.** Every tool has a zod schema and rejects unknown fields; no
