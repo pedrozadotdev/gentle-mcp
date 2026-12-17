@@ -17,15 +17,31 @@ if [[ "$TAG" != "$EXPECTED_TAG" ]]; then
   exit 1
 fi
 
+if [[ ! -f dist/index.js ]]; then
+  echo "dist/index.js is missing; run pnpm build before pnpm release:pack" >&2
+  exit 1
+fi
+if find src -type f -newer dist/index.js | grep -q .; then
+  echo "dist is stale (src has newer files); run pnpm build before pnpm release:pack" >&2
+  exit 1
+fi
+
 STAGING="$ROOT/.release-package"
 rm -rf "$STAGING" "$ROOT/release"
 mkdir -p "$STAGING/package" "$ROOT/release"
 trap 'rm -rf "$STAGING"' EXIT
 
-cp -R dist "$STAGING/package/dist"
-cp package.json README.md CHANGELOG.md "$STAGING/package/"
-cp -R examples docs "$STAGING/package/"
-chmod +x "$STAGING/package/dist/index.js"
+PACKAGE_FILES="$(node -e "const p = require('./package.json'); console.log(p.files.join('\n'));")"
+while IFS= read -r entry; do
+  if [[ -z "$entry" ]]; then
+    continue
+  fi
+  cp -R "$entry" "$STAGING/package/"
+done <<< "$PACKAGE_FILES"
+
+find "$STAGING/package" -type d -exec chmod 0755 {} +
+find "$STAGING/package" -type f -exec chmod 0644 {} +
+chmod 0755 "$STAGING/package/dist/index.js"
 
 EPOCH="${SOURCE_DATE_EPOCH:-$(git show -s --format=%ct HEAD)}"
 TARBALL="$ROOT/release/gentle-mcp-$VERSION.tgz"

@@ -8,7 +8,7 @@
 import { readFileSync } from 'node:fs';
 
 const SEMVER_PATTERN =
-  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?![\s\S])/;
 
 /** Validates the `version` string from a package manifest. */
 export function parsePackageVersion(raw: string): string {
@@ -23,7 +23,13 @@ export function parsePackageVersion(raw: string): string {
     throw new Error('package.json must contain a JSON object');
   }
   const version = (parsed as Record<string, unknown>).version;
-  if (typeof version !== 'string' || !SEMVER_PATTERN.test(version)) {
+  if (version === undefined) {
+    throw new Error('package.json has no "version" field');
+  }
+  if (typeof version !== 'string') {
+    throw new Error(`package.json version ${JSON.stringify(version)} is not a string`);
+  }
+  if (!SEMVER_PATTERN.test(version)) {
     throw new Error(
       `package.json version ${JSON.stringify(version)} is not a valid semantic version`,
     );

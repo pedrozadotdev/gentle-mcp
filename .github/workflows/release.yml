@@ -8,14 +8,19 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   release:
     name: build and publish release artifacts
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
         with:
           version: 12
 
@@ -45,9 +50,32 @@ jobs:
       - name: Pack reproducible release artifact
         run: pnpm release:pack
 
+      - name: Extract release notes for this version
+        run: |
+          node -e "
+          const fs = require('fs');
+          const version = process.env.GITHUB_REF_NAME.replace(/^v/, '');
+          const text = fs.readFileSync('CHANGELOG.md', 'utf8');
+          const marker = '## [' + version + '] -';
+          const start = text.indexOf(marker);
+          if (start < 0) {
+            console.error('CHANGELOG.md has no section for ' + marker);
+            process.exit(1);
+          }
+          const rest = text.slice(start);
+          const next = rest.indexOf('\n## [', marker.length);
+          const notes = (next < 0 ? rest : rest.slice(0, next)).trim() + '\n';
+          fs.writeFileSync('release-notes.md', notes);
+          "
+
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "$GITHUB_REF_NAME" release/gentle-mcp-*.tgz release/SHA256SUMS \
-            --title "$GITHUB_REF_NAME" --notes-file CHANGELOG.md
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" release/gentle-mcp-*.tgz release/SHA256SUMS --clobber
+            gh release edit "$GITHUB_REF_NAME" --notes-file release-notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" release/gentle-mcp-*.tgz release/SHA256SUMS \
+              --title "$GITHUB_REF_NAME" --notes-file release-notes.md
+          fi

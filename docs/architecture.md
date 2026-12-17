@@ -103,8 +103,8 @@ changes it.
 | Package identity | Package `gentle-mcp`, exactly one bin: `gentle-mcp` → `dist/index.js`                                         | One install entry point; the initial release exposes no library API and no secondary binaries.                                                                  | shipped (Wave 0) |
 
 Dependency budget: the runtime depends only on the MCP SDK and zod. No LLM SDK, provider client,
-scheduler, or orchestration library is added (S17). The package stays `private` and unpublished
-until the release issue #13.
+scheduler, or orchestration library is added (S17). The package is distributable as a versioned
+npm-compatible tarball with a checksum and GitHub Release workflow (issue #13).
 
 ## 3. Component boundaries
 

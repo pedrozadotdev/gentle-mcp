@@ -38,9 +38,6 @@ import { SessionManager } from './sessions/manager.js';
 import type { SessionManagerOptions } from './sessions/manager.js';
 import { readPackageVersion } from './version.js';
 
-/** The version reported to clients and by `--version`; `package.json` is the source. */
-const SERVER_VERSION = readPackageVersion();
-
 /**
  * The level parsed from the environment, or `null` while configuration is
  * still unknown. Until then, diagnostics are always written: a configuration
@@ -135,14 +132,14 @@ interface CliFlagOutcome {
 }
 
 /** Answers a CLI flag without starting the server, or returns config selection. */
-function handleCliFlag(argv: readonly string[]): CliFlagOutcome {
+function handleCliFlag(argv: readonly string[], version: string): CliFlagOutcome {
   const intent = classifyCliArgs(argv);
   if (intent.kind === 'help') {
-    process.stdout.write(renderHelpText(SERVER_VERSION));
+    process.stdout.write(renderHelpText(version));
     return { stop: true };
   }
   if (intent.kind === 'version') {
-    process.stdout.write(`${SERVER_VERSION}\n`);
+    process.stdout.write(`${version}\n`);
     return { stop: true };
   }
   if (intent.kind === 'unknown') {
@@ -182,7 +179,8 @@ function runHealthCheck(config: GentleMcpConfig): boolean {
 }
 
 async function main(): Promise<void> {
-  const cli = handleCliFlag(process.argv.slice(2));
+  const version = readPackageVersion();
+  const cli = handleCliFlag(process.argv.slice(2), version);
   if (cli.stop) {
     return;
   }
@@ -244,7 +242,7 @@ async function main(): Promise<void> {
   const server: McpServer = createGentleMcpServer({
     runtimes,
     log,
-    version: SERVER_VERSION,
+    version,
     redactor,
     toolLimits: {
       maxInputBytes: config.limits.maxToolInputBytes,
