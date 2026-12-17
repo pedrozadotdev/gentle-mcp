@@ -1,0 +1,5 @@
+{"type":"extension_ui_request","method":"select","title":"Missing id example","options":["example-allow"]}
+{"type":"extension_ui_request","id":"example-unsupported-method","method":"teleport","title":"Unsupported method example"}
+{"type":"extension_ui_request","id":"example-invalid-options","method":"select","title":"Empty options example","options":[]}
+{"type":"extension_ui_request","id":"example-invalid-timeout","method":"confirm","title":"Invalid timeout example","message":"Example confirmation","timeout":-1}
+{"type":"extension_ui_request","id":"example-missing-message","method":"confirm","title":"Missing message example"}

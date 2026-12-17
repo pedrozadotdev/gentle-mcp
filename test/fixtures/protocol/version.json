@@ -1,0 +1,6 @@
+{
+  "schema": "gentle-shell.version/v1",
+  "gentleShell": "5.3.0",
+  "pi": "1.10.0",
+  "home": { "mode": "link", "dir": "/home/example/.gentle-shell" }
+}

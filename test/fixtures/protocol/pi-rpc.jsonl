@@ -1,0 +1,27 @@
+{"id":"example-prompt-1","type":"prompt","message":"Summarize the example project status"}
+{"id":"example-prompt-1","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}
+{"id":"example-steer-1","type":"steer","message":"Focus on the example test"}
+{"id":"example-steer-1","type":"response","command":"steer","success":true,"data":{"disposition":"queued"}}
+{"id":"example-abort-1","type":"abort"}
+{"id":"example-abort-1","type":"response","command":"abort","success":true}
+{"id":"example-prompt-failure-1","type":"prompt","message":"Trigger the example failure"}
+{"id":"example-prompt-failure-1","type":"response","command":"prompt","success":false,"error":"example command rejected"}
+{"type":"extension_ui_request","id":"example-ui-select-1","method":"select","title":"Which example environment?","options":["example-staging","example-production"],"timeout":1500,"multiSelect":true,"toolName":"ask_user_question","toolCallId":"example-call-7","questionIndex":0,"initialValue":"example-staging"}
+{"type":"extension_ui_request","id":"example-ui-confirm-1","method":"confirm","title":"Proceed with example action?","message":"This example confirmation requires approval.","timeout":60000}
+{"type":"extension_ui_request","id":"example-ui-confirm-deny-1","method":"confirm","title":"Cancel the example action?","message":"Decline the example action."}
+{"type":"extension_ui_request","id":"example-ui-select-cancel-1","method":"select","title":"Dismiss the example dialog?","options":["example-continue","example-dismiss"]}
+{"type":"extension_ui_request","id":"example-ui-input-1","method":"input","title":"Enter an example label","placeholder":"example-label"}
+{"type":"extension_ui_request","id":"example-ui-editor-1","method":"editor","title":"Edit the example message","prefill":"example draft"}
+{"type":"extension_ui_request","id":"example-ui-notify-1","method":"notify","message":"Example notification","notifyType":"info"}
+{"type":"extension_ui_request","id":"example-ui-status-1","method":"setStatus","statusKey":"example-status","statusText":"Example status"}
+{"type":"extension_ui_request","id":"example-ui-widget-1","method":"setWidget","widgetKey":"example-widget","widgetLines":["example widget line"],"widgetPlacement":"aboveEditor"}
+{"type":"extension_ui_request","id":"example-ui-title-1","method":"setTitle","title":"Example session"}
+{"type":"extension_ui_request","id":"example-ui-editor-text-1","method":"set_editor_text","text":"example editor text"}
+{"type":"extension_ui_response","id":"example-ui-select-1","value":"example-staging"}
+{"type":"extension_ui_response","id":"example-ui-confirm-1","confirmed":true}
+{"type":"extension_ui_response","id":"example-ui-confirm-deny-1","confirmed":false}
+{"type":"extension_ui_response","id":"example-ui-select-cancel-1","cancelled":true}
+{"type":"extension_ui_response","id":"example-ui-input-1","value":"example-label"}
+{"type":"extension_ui_response","id":"example-ui-editor-1","value":"example draft updated"}
+{"id":"example-pi-desktop-1","type":"prompt","message":"/gentle:desktop {\"schema\":\"gentle-shell.desktop-rpc/v1\",\"requestId\":\"example-desktop-1\",\"method\":\"capabilities\",\"params\":{}}"}
+{"id":"example-pi-desktop-1","type":"response","command":"prompt","success":true,"data":{"disposition":"handled"}}
