@@ -36,9 +36,10 @@ import { createGentleMcpServer } from './mcp/server.js';
 import { createShutdownController, flushStderrAndExit, hookProtocolClose } from './mcp/shutdown.js';
 import { SessionManager } from './sessions/manager.js';
 import type { SessionManagerOptions } from './sessions/manager.js';
+import { readPackageVersion } from './version.js';
 
-/** The version reported to clients and by `--version`. */
-const SERVER_VERSION = '0.0.0';
+/** The version reported to clients and by `--version`; `package.json` is the source. */
+const SERVER_VERSION = readPackageVersion();
 
 /**
  * The level parsed from the environment, or `null` while configuration is
