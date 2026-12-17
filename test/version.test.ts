@@ -86,7 +86,10 @@ describe('release packaging contract', () => {
     expect(workflow).toContain('tags:');
     expect(workflow).toContain("- 'v*'");
     expect(workflow).toContain('pnpm release:pack');
-    expect(workflow).toContain('gh release create');
+    expect(workflow).toContain('bash scripts/publish-release.sh');
+    const publishScript = readFileSync(resolve('scripts/publish-release.sh'), 'utf8');
+    expect(publishScript).toContain('gh release create');
+    expect(publishScript).toContain('gh release upload');
   });
 
   it('rejects a release tag that does not match package.json before packing', () => {

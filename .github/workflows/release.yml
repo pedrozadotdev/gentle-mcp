@@ -51,31 +51,9 @@ jobs:
         run: pnpm release:pack
 
       - name: Extract release notes for this version
-        run: |
-          node -e "
-          const fs = require('fs');
-          const version = process.env.GITHUB_REF_NAME.replace(/^v/, '');
-          const text = fs.readFileSync('CHANGELOG.md', 'utf8');
-          const marker = '## [' + version + '] -';
-          const start = text.indexOf(marker);
-          if (start < 0) {
-            console.error('CHANGELOG.md has no section for ' + marker);
-            process.exit(1);
-          }
-          const rest = text.slice(start);
-          const next = rest.indexOf('\n## [', marker.length);
-          const notes = (next < 0 ? rest : rest.slice(0, next)).trim() + '\n';
-          fs.writeFileSync('release-notes.md', notes);
-          "
+        run: node scripts/extract-release-notes.mjs "$GITHUB_REF_NAME" CHANGELOG.md release-notes.md
 
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" release/gentle-mcp-*.tgz release/SHA256SUMS --clobber
-            gh release edit "$GITHUB_REF_NAME" --notes-file release-notes.md
-          else
-            gh release create "$GITHUB_REF_NAME" release/gentle-mcp-*.tgz release/SHA256SUMS \
-              --title "$GITHUB_REF_NAME" --notes-file release-notes.md
-          fi
+        run: bash scripts/publish-release.sh "$GITHUB_REF_NAME" release-notes.md
