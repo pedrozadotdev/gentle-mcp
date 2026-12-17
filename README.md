@@ -175,8 +175,18 @@ unknown, never assumed compatible.
 
 ## Configuration
 
-The server reads these environment variables at startup. Invalid values stop startup with an
-error naming the variable and the accepted values; there are no silent fallbacks.
+Configuration comes from an optional strict JSON config file plus environment variables.
+Select the file with `--config <path>` / `--config=<path>` or `GENTLE_MCP_CONFIG`; the CLI option
+wins when both are present, and a relative path resolves from the current directory. Environment
+variables override individual file values. Invalid values stop startup with an error naming the
+source, field or variable, and accepted values; there are no silent fallbacks. Unknown fields,
+wrong types, relative workspace roots, out-of-range limits, and malformed JSON are rejected.
+Start from [`examples/gentle-mcp.config.json`](examples/gentle-mcp.config.json), which includes
+the executable path, absolute workspace allowlist, every resource/timeout limit, log level, and
+the fixed environment-policy declaration. The policy declaration accepts only the shipped
+allow-list values and cannot enable arbitrary host-environment passthrough.
+
+Environment variables:
 
 Managed children receive a filtered environment assembled by `src/config.ts` from an explicit,
 case-insensitive allow-list: shell basics (`PATH`, `HOME`, temp directories, standard locale,
@@ -199,6 +209,7 @@ value stops startup with an error naming the variable.
 
 | Variable                             | Default        | Accepted values                                                   |
 | ------------------------------------ | -------------- | ----------------------------------------------------------------- |
+| `GENTLE_MCP_CONFIG`                  | none           | path to a strict JSON config file (CLI `--config` wins)           |
 | `GENTLE_SHELL_BIN`                   | `gentle-shell` | a non-empty executable name or path                               |
 | `GENTLE_MCP_LOG_LEVEL`               | `info`         | `silent`, `error`, `warn`, `info`, `debug`                        |
 | `GENTLE_MCP_WORKSPACE_ROOTS`         | none           | absolute directory paths, separated by the OS path list separator |

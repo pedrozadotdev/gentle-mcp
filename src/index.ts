@@ -19,12 +19,15 @@
  * `src/cli.ts`, and the shutdown controller lives in `src/mcp/shutdown.ts`, so both
  * are covered by tests instead of only by a manual run.
  */
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 
 import { classifyCliArgs, describeArgument, renderHelpText, SERVER_NAME } from './cli.js';
-import { ConfigError, parseConfig } from './config.js';
-import type { GentleMcpConfig, LogLevel, MessageLevel } from './config.js';
+import { CONFIG_FILE_VARIABLE, ConfigError, parseConfig, parseConfigFile } from './config.js';
+import type { ConfigFileValues, GentleMcpConfig, LogLevel, MessageLevel } from './config.js';
 import { createRedactor, createStructuredLogger } from './diagnostics.js';
 import { checkHealth } from './mcp/health.js';
 import type { HealthCheck } from './mcp/health.js';
@@ -62,10 +65,26 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : 'an unknown failure';
 }
 
-/** Validates the process environment, or reports the error on stderr. */
-function loadConfig(): GentleMcpConfig | null {
+/** Reads and parses the selected config file, or reports the failure on stderr. */
+function readConfigFile(configPath: string): ConfigFileValues | null {
+  const trimmed = configPath.trim();
+  if (trimmed === '') {
+    log('error', 'configuration error: the config file path is empty');
+    return null;
+  }
+  const absolute = resolve(trimmed);
+  let content: string;
   try {
-    return parseConfig(process.env);
+    content = readFileSync(absolute, 'utf8');
+  } catch (error) {
+    log(
+      'error',
+      `configuration error: could not read config file ${describeArgument(absolute)}: ${messageOf(error)}`,
+    );
+    return null;
+  }
+  try {
+    return parseConfigFile(content, absolute);
   } catch (error) {
     if (error instanceof ConfigError) {
       log('error', `configuration error: ${error.message}`);
@@ -75,23 +94,62 @@ function loadConfig(): GentleMcpConfig | null {
   }
 }
 
-/** Answers a CLI flag without starting the server, or returns false to continue. */
-function handleCliFlag(argv: readonly string[]): boolean {
+/** Validates config file and process environment, or reports the error on stderr. */
+function loadConfig(cliConfigPath: string | undefined): GentleMcpConfig | null {
+  const envConfigPath = process.env[CONFIG_FILE_VARIABLE];
+  const selectedConfigPath = cliConfigPath ?? envConfigPath;
+  let file: ConfigFileValues | undefined;
+  if (selectedConfigPath !== undefined) {
+    const parsed = readConfigFile(selectedConfigPath);
+    if (parsed === null) {
+      return null;
+    }
+    file = parsed;
+  }
+  try {
+    return parseConfig(process.env, file);
+  } catch (error) {
+    if (error instanceof ConfigError) {
+      log('error', `configuration error: ${error.message}`);
+      return null;
+    }
+    throw error;
+  }
+}
+
+interface CliFlagOutcome {
+  readonly stop: boolean;
+  readonly configPath?: string;
+}
+
+/** Answers a CLI flag without starting the server, or returns config selection. */
+function handleCliFlag(argv: readonly string[]): CliFlagOutcome {
   const intent = classifyCliArgs(argv);
   if (intent.kind === 'help') {
     process.stdout.write(renderHelpText(SERVER_VERSION));
-    return true;
+    return { stop: true };
   }
   if (intent.kind === 'version') {
     process.stdout.write(`${SERVER_VERSION}\n`);
-    return true;
+    return { stop: true };
   }
   if (intent.kind === 'unknown') {
     log('error', `unknown argument: ${describeArgument(intent.argument)}. Try --help.`);
     process.exitCode = 2;
-    return true;
+    return { stop: true };
   }
-  return false;
+  if (intent.kind === 'invalid') {
+    log(
+      'error',
+      `invalid argument: ${describeArgument(intent.argument)}: ${intent.detail}. Try --help.`,
+    );
+    process.exitCode = 2;
+    return { stop: true };
+  }
+  if (intent.kind === 'run' && intent.configPath !== undefined) {
+    return { stop: false, configPath: intent.configPath };
+  }
+  return { stop: false };
 }
 
 /** Which stream level one health check reports at. */
@@ -112,11 +170,12 @@ function runHealthCheck(config: GentleMcpConfig): boolean {
 }
 
 async function main(): Promise<void> {
-  if (handleCliFlag(process.argv.slice(2))) {
+  const cli = handleCliFlag(process.argv.slice(2));
+  if (cli.stop) {
     return;
   }
 
-  const config = loadConfig();
+  const config = loadConfig(cli.configPath);
   if (config === null) {
     process.exitCode = 1;
     return;

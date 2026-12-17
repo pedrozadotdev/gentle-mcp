@@ -16,6 +16,9 @@
  */
 import { delimiter, isAbsolute } from 'node:path';
 
+/** Environment variable selecting a JSON configuration file. */
+export const CONFIG_FILE_VARIABLE = 'GENTLE_MCP_CONFIG';
+
 /** Environment variable names accepted by {@link parseConfig}. */
 export const CONFIG_VARIABLES = {
   gentleShellBin: 'GENTLE_SHELL_BIN',
@@ -153,7 +156,27 @@ export interface GentleMcpConfig {
 
 /** Identifies which configuration rule a {@link ConfigError} violated. */
 export type ConfigErrorCode =
-  'invalid-gentle-shell-bin' | 'invalid-log-level' | 'invalid-workspace-roots' | 'invalid-limit';
+  | 'invalid-gentle-shell-bin'
+  | 'invalid-log-level'
+  | 'invalid-workspace-roots'
+  | 'invalid-limit'
+  | 'invalid-config-file';
+
+/** The only environment policy a config file may declare. */
+export interface EnvironmentPolicyDeclaration {
+  readonly mode: 'allowlist';
+  readonly providerCredentials: 'host-environment';
+  readonly interactiveHost: 'forced-rpc';
+}
+
+/** Validated values loaded from a JSON configuration file. */
+export interface ConfigFileValues {
+  readonly gentleShellBin?: string;
+  readonly logLevel?: LogLevel;
+  readonly workspaceRoots?: readonly string[];
+  readonly limits?: Readonly<Partial<OperationalLimits>>;
+  readonly environmentPolicy?: EnvironmentPolicyDeclaration;
+}
 
 export interface ConfigErrorOptions {
   readonly code: ConfigErrorCode;
@@ -236,9 +259,9 @@ function isLogLevel(value: string): value is LogLevel {
   return (LOG_LEVELS as readonly string[]).includes(value);
 }
 
-function parseLogLevel(raw: string | undefined): LogLevel {
+function parseLogLevel(raw: string | undefined, fileValue?: LogLevel): LogLevel {
   if (raw === undefined) {
-    return DEFAULT_LOG_LEVEL;
+    return fileValue ?? DEFAULT_LOG_LEVEL;
   }
 
   const trimmed = raw.trim();
@@ -255,9 +278,9 @@ function parseLogLevel(raw: string | undefined): LogLevel {
   });
 }
 
-function parseGentleShellBin(raw: string | undefined): string {
+function parseGentleShellBin(raw: string | undefined, fileValue?: string): string {
   if (raw === undefined) {
-    return DEFAULT_GENTLE_SHELL_BIN;
+    return fileValue ?? DEFAULT_GENTLE_SHELL_BIN;
   }
 
   const trimmed = raw.trim();
@@ -274,8 +297,14 @@ function parseGentleShellBin(raw: string | undefined): string {
   });
 }
 
-function parseWorkspaceRoots(raw: string | undefined): readonly string[] {
-  if (raw === undefined || raw.trim() === '') {
+function parseWorkspaceRoots(
+  raw: string | undefined,
+  fileValue?: readonly string[],
+): readonly string[] {
+  if (raw === undefined) {
+    return fileValue ?? [];
+  }
+  if (raw.trim() === '') {
     return [];
   }
 
@@ -303,10 +332,14 @@ function parseWorkspaceRoots(raw: string | undefined): readonly string[] {
   return roots;
 }
 
-function parseLimit(field: keyof OperationalLimits, raw: string | undefined): number {
+function parseLimit(
+  field: keyof OperationalLimits,
+  raw: string | undefined,
+  fileValue?: number,
+): number {
   const spec = LIMIT_SPECS[field];
   if (raw === undefined) {
-    return DEFAULT_LIMITS[field];
+    return fileValue ?? DEFAULT_LIMITS[field];
   }
 
   const trimmed = raw.trim();
@@ -326,37 +359,17 @@ function parseLimit(field: keyof OperationalLimits, raw: string | undefined): nu
   });
 }
 
-function parseLimits(env: Readonly<Record<string, string | undefined>>): OperationalLimits {
-  return {
-    maxSessions: parseLimit('maxSessions', env[CONFIG_VARIABLES.maxSessions]),
-    maxBufferedEvents: parseLimit('maxBufferedEvents', env[CONFIG_VARIABLES.maxBufferedEvents]),
-    eventCapacity: parseLimit('eventCapacity', env[CONFIG_VARIABLES.eventCapacity]),
-    maxRecordBytes: parseLimit('maxRecordBytes', env[CONFIG_VARIABLES.maxRecordBytes]),
-    stderrTailBytes: parseLimit('stderrTailBytes', env[CONFIG_VARIABLES.stderrTailBytes]),
-    maxPendingRequests: parseLimit('maxPendingRequests', env[CONFIG_VARIABLES.maxPendingRequests]),
-    requestTimeoutMs: parseLimit('requestTimeoutMs', env[CONFIG_VARIABLES.requestTimeoutMs]),
-    dialogTimeoutMs: parseLimit('dialogTimeoutMs', env[CONFIG_VARIABLES.dialogTimeoutMs]),
-    maxPendingDialogs: parseLimit('maxPendingDialogs', env[CONFIG_VARIABLES.maxPendingDialogs]),
-    maxSettledDialogs: parseLimit('maxSettledDialogs', env[CONFIG_VARIABLES.maxSettledDialogs]),
-    maxDialogEvents: parseLimit('maxDialogEvents', env[CONFIG_VARIABLES.maxDialogEvents]),
-    maxRetainedRuntimes: parseLimit(
-      'maxRetainedRuntimes',
-      env[CONFIG_VARIABLES.maxRetainedRuntimes],
-    ),
-    maxToolInputBytes: parseLimit('maxToolInputBytes', env[CONFIG_VARIABLES.maxToolInputBytes]),
-    maxToolResponseBytes: parseLimit(
-      'maxToolResponseBytes',
-      env[CONFIG_VARIABLES.maxToolResponseBytes],
-    ),
-    maxConcurrentRequests: parseLimit(
-      'maxConcurrentRequests',
-      env[CONFIG_VARIABLES.maxConcurrentRequests],
-    ),
-    maxRequestsPerSecond: parseLimit(
-      'maxRequestsPerSecond',
-      env[CONFIG_VARIABLES.maxRequestsPerSecond],
-    ),
-  };
+function parseLimits(
+  env: Readonly<Record<string, string | undefined>>,
+  fileLimits?: Readonly<Partial<OperationalLimits>>,
+): OperationalLimits {
+  const limits: Record<string, number> = {};
+  const fields = Object.keys(DEFAULT_LIMITS) as (keyof OperationalLimits)[];
+  for (const field of fields) {
+    const variable = CONFIG_VARIABLES[field];
+    limits[field] = parseLimit(field, env[variable], fileLimits?.[field]);
+  }
+  return limits as unknown as OperationalLimits;
 }
 
 /** Capability flag for managed RPC children (`docs/security.md` §3). */
@@ -592,16 +605,285 @@ export function buildChildEnvironment(
   return result;
 }
 
+/** Fields a JSON configuration file may contain. */
+const CONFIG_FILE_FIELDS = [
+  'gentleShellBin',
+  'logLevel',
+  'workspaceRoots',
+  'limits',
+  'environmentPolicy',
+] as const;
+
+const ENVIRONMENT_POLICY_FIELDS = ['mode', 'providerCredentials', 'interactiveHost'] as const;
+
+/** True for a plain JSON object, not an array or null. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** A bounded, safe preview of an invalid value for a startup error. */
+function previewValue(value: unknown): string {
+  const rendered = JSON.stringify(value) ?? String(value);
+  return rendered.length <= 120 ? rendered : `${rendered.slice(0, 117)}...`;
+}
+
+/** Builds an error naming the config source and field. */
+function configFileError(
+  source: string,
+  field: string,
+  detail: string,
+  accepted: string,
+  value: unknown,
+): ConfigError {
+  return new ConfigError({
+    code: 'invalid-config-file',
+    variable: `${source} (${field})`,
+    value: previewValue(value),
+    accepted,
+    detail,
+  });
+}
+
+function rejectUnknownFields(
+  source: string,
+  path: string,
+  record: Record<string, unknown>,
+  allowed: readonly string[],
+  accepted: string,
+): void {
+  const allowedSet = new Set(allowed);
+  for (const key of Object.keys(record)) {
+    if (!allowedSet.has(key)) {
+      throw configFileError(
+        source,
+        path === '' ? key : `${path}.${key}`,
+        `unknown configuration field ${JSON.stringify(key)}`,
+        accepted,
+        key,
+      );
+    }
+  }
+}
+
+function parseConfigFileGentleShellBin(source: string, value: unknown): string {
+  if (typeof value !== 'string') {
+    throw configFileError(
+      source,
+      'gentleShellBin',
+      `invalid value ${previewValue(value)}`,
+      GENTLE_SHELL_BIN_ACCEPTED_VALUES,
+      value,
+    );
+  }
+  const trimmed = value.trim();
+  if (trimmed === '') {
+    throw configFileError(
+      source,
+      'gentleShellBin',
+      `invalid value ${previewValue(value)}`,
+      GENTLE_SHELL_BIN_ACCEPTED_VALUES,
+      value,
+    );
+  }
+  return trimmed;
+}
+
+function parseConfigFileLogLevel(source: string, value: unknown): LogLevel {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (isLogLevel(trimmed)) {
+      return trimmed;
+    }
+  }
+  throw configFileError(
+    source,
+    'logLevel',
+    `invalid value ${previewValue(value)}`,
+    LOG_LEVEL_ACCEPTED_VALUES,
+    value,
+  );
+}
+
+function parseConfigFileWorkspaceRoots(source: string, value: unknown): readonly string[] {
+  if (!Array.isArray(value)) {
+    throw configFileError(
+      source,
+      'workspaceRoots',
+      `invalid value ${previewValue(value)}`,
+      'an array of absolute directory paths',
+      value,
+    );
+  }
+  const roots: string[] = [];
+  const seen = new Set<string>();
+  for (const [index, entry] of value.entries()) {
+    const field = `workspaceRoots[${index}]`;
+    if (typeof entry !== 'string' || entry.trim() === '' || !isAbsolute(entry.trim())) {
+      throw configFileError(
+        source,
+        field,
+        `entry ${previewValue(entry)} is not an absolute path`,
+        'an array of absolute directory paths',
+        entry,
+      );
+    }
+    const trimmed = entry.trim();
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      roots.push(trimmed);
+    }
+  }
+  return roots;
+}
+
+function parseConfigFileLimits(
+  source: string,
+  value: unknown,
+): Readonly<Partial<OperationalLimits>> {
+  if (!isRecord(value)) {
+    throw configFileError(
+      source,
+      'limits',
+      `invalid value ${previewValue(value)}`,
+      'an object of resource limit fields',
+      value,
+    );
+  }
+  const fields = Object.keys(DEFAULT_LIMITS) as (keyof OperationalLimits)[];
+  rejectUnknownFields(source, 'limits', value, fields, fields.join(', '));
+  const limits: Record<string, number> = {};
+  for (const field of fields) {
+    if (!Object.hasOwn(value, field)) {
+      continue;
+    }
+    const raw = value[field];
+    const spec = LIMIT_SPECS[field];
+    if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < spec.min || raw > spec.max) {
+      throw configFileError(
+        source,
+        `limits.${field}`,
+        `invalid value ${previewValue(raw)}`,
+        `an integer from ${spec.min} to ${spec.max}`,
+        raw,
+      );
+    }
+    limits[field] = raw;
+  }
+  return limits as Partial<OperationalLimits>;
+}
+
+function parseConfigFileEnvironmentPolicy(
+  source: string,
+  value: unknown,
+): EnvironmentPolicyDeclaration {
+  if (!isRecord(value)) {
+    throw configFileError(
+      source,
+      'environmentPolicy',
+      `invalid value ${previewValue(value)}`,
+      'the fixed allow-list environment policy declaration',
+      value,
+    );
+  }
+  rejectUnknownFields(
+    source,
+    'environmentPolicy',
+    value,
+    ENVIRONMENT_POLICY_FIELDS,
+    ENVIRONMENT_POLICY_FIELDS.join(', '),
+  );
+  const expected: EnvironmentPolicyDeclaration = {
+    mode: 'allowlist',
+    providerCredentials: 'host-environment',
+    interactiveHost: 'forced-rpc',
+  };
+  for (const field of ENVIRONMENT_POLICY_FIELDS) {
+    if (!Object.hasOwn(value, field) || value[field] !== expected[field]) {
+      throw configFileError(
+        source,
+        `environmentPolicy.${field}`,
+        `value ${previewValue(value[field])} does not match the shipped allow-list policy`,
+        JSON.stringify(expected[field]),
+        value[field],
+      );
+    }
+  }
+  return expected;
+}
+
 /**
- * Validates the environment and returns the typed gentle-mcp configuration.
+ * Parses and strictly validates JSON configuration file contents.
  *
- * @throws {ConfigError} when a present variable has an invalid value.
+ * Unknown fields, wrong types, out-of-range limits, relative workspace roots,
+ * malformed JSON, and any attempt to change the fixed environment policy are
+ * startup errors naming the source and field. There are no silent fallbacks.
+ *
+ * @throws {ConfigError} when the content violates a configuration rule.
  */
-export function parseConfig(env: Readonly<Record<string, string | undefined>>): GentleMcpConfig {
+export function parseConfigFile(content: string, source: string): ConfigFileValues {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(content);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : 'unknown parse failure';
+    throw configFileError(
+      source,
+      '$',
+      `malformed JSON: ${detail}`,
+      'a JSON object with gentle-mcp configuration fields',
+      content.slice(0, 120),
+    );
+  }
+  if (!isRecord(raw)) {
+    throw configFileError(
+      source,
+      '$',
+      `invalid value ${previewValue(raw)}`,
+      'a JSON object with gentle-mcp configuration fields',
+      raw,
+    );
+  }
+  rejectUnknownFields(source, '', raw, CONFIG_FILE_FIELDS, CONFIG_FILE_FIELDS.join(', '));
+
+  const gentleShellBin = Object.hasOwn(raw, 'gentleShellBin')
+    ? parseConfigFileGentleShellBin(source, raw.gentleShellBin)
+    : undefined;
+  const logLevel = Object.hasOwn(raw, 'logLevel')
+    ? parseConfigFileLogLevel(source, raw.logLevel)
+    : undefined;
+  const workspaceRoots = Object.hasOwn(raw, 'workspaceRoots')
+    ? parseConfigFileWorkspaceRoots(source, raw.workspaceRoots)
+    : undefined;
+  const limits = Object.hasOwn(raw, 'limits')
+    ? parseConfigFileLimits(source, raw.limits)
+    : undefined;
+  const environmentPolicy = Object.hasOwn(raw, 'environmentPolicy')
+    ? parseConfigFileEnvironmentPolicy(source, raw.environmentPolicy)
+    : undefined;
+
   return {
-    gentleShellBin: parseGentleShellBin(env[CONFIG_VARIABLES.gentleShellBin]),
-    logLevel: parseLogLevel(env[CONFIG_VARIABLES.logLevel]),
-    workspaceRoots: parseWorkspaceRoots(env[CONFIG_VARIABLES.workspaceRoots]),
-    limits: parseLimits(env),
+    ...(gentleShellBin === undefined ? {} : { gentleShellBin }),
+    ...(logLevel === undefined ? {} : { logLevel }),
+    ...(workspaceRoots === undefined ? {} : { workspaceRoots }),
+    ...(limits === undefined ? {} : { limits }),
+    ...(environmentPolicy === undefined ? {} : { environmentPolicy }),
+  };
+}
+
+/**
+ * Validates the environment and optional config-file values, with environment
+ * variables taking precedence over file values, and returns typed config.
+ *
+ * @throws {ConfigError} when a present variable or file value is invalid.
+ */
+export function parseConfig(
+  env: Readonly<Record<string, string | undefined>>,
+  file?: ConfigFileValues,
+): GentleMcpConfig {
+  return {
+    gentleShellBin: parseGentleShellBin(env[CONFIG_VARIABLES.gentleShellBin], file?.gentleShellBin),
+    logLevel: parseLogLevel(env[CONFIG_VARIABLES.logLevel], file?.logLevel),
+    workspaceRoots: parseWorkspaceRoots(env[CONFIG_VARIABLES.workspaceRoots], file?.workspaceRoots),
+    limits: parseLimits(env, file?.limits),
   };
 }
