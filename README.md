@@ -6,7 +6,14 @@ The intended design: the client speaks MCP over stdio, while one gentle-mcp proc
 long-lived Gentle Shell runtime per managed session and proxies requests to it. It is a bridge,
 not an orchestrator.
 
-## Status: Waves 1–5 shipped
+## Status: Waves 1–6 shipped
+
+Wave 6 (issue #12) adds deterministic end-to-end verification in [`docs/testing.md`](docs/testing.md):
+one fake `gentle-shell` executable emulating Pi RPC, Desktop RPC, dialogs, and failure scenarios;
+real-stack MCP lifecycle and failure-matrix suites; sanitized protocol fixture tests;
+external-controller policy examples; and an opt-in live smoke test that requires no provider
+credentials and makes no model calls by default. `pnpm test` still runs deterministically without
+Gentle Shell or credentials; the live smoke is opt-in with `GENTLE_MCP_LIVE_SMOKE=1`.
 
 Wave 5 (issue #10) adds the autonomous dialog contract in
 [`docs/autonomous-dialog-contract.md`](docs/autonomous-dialog-contract.md): the external bot
@@ -54,8 +61,9 @@ anything, and
 republishes each settlement on a bounded dialog event queue with a promise long poll. Its general
 per-session event stream, retention, and task waiters are issue #7.
 
-Design and policy documents live in [`docs/`](docs/): architecture, protocol, and security. They
-describe shipped transport behaviour alongside the target design of the later waves.
+Design, policy, and verification documents live in [`docs/`](docs/): architecture, protocols,
+security, the autonomous dialog contract, and testing. They describe shipped transport behaviour
+alongside the target design of the later waves.
 
 ## MCP tools
 
@@ -228,6 +236,10 @@ and `zod`; everything else is a dev dependency.
 | `pnpm test:watch`   | Runs vitest in watch mode.                                                          |
 | `pnpm clean`        | Removes `dist/` and `coverage/`.                                                    |
 
+The deterministic test suite needs neither a Gentle Shell installation nor model credentials.
+The live smoke test against an installed CLI is opt-in and documented in
+[`docs/testing.md`](docs/testing.md).
+
 `pnpm build` produces `dist/index.js` with a shebang, which is what the `gentle-mcp` bin entry
 points at. The stdio server waits for an MCP client; it is not an interactive CLI, and the only
 command-line arguments it accepts are `--help`/`-h` and `--version`/`-v`, which answer on stdout
@@ -274,10 +286,19 @@ src/
     dialog-queue.ts        bounded, sequenced dialog event queue with a promise long poll
     dialogs.ts             one session's controller: the table plus the queue, bound to one child
     index.ts               barrel: the single import surface of the dialog plane
-test/         vitest suites: the pure modules, plus transport, session, and rpc suites that spawn fakes
-  fixtures/fake-rpc-child.mjs     test double for `gentle-shell --mode rpc`
-  fixtures/fake-version-probe.mjs test double for `gentle-shell --version --json`
-docs/         architecture, protocol, security, and autonomous-dialog-contract documents
+test/         vitest suites: pure modules, unit planes, and real-stack end-to-end suites over fakes
+  e2e-harness.ts                    real MCP client/server + SessionManager over the fake executable
+  e2e-lifecycle.test.ts             lifecycle, acceptance-vs-completion, concurrency, capability tests
+  e2e-failures.test.ts              malformed/crash/timeout/cancel/overflow/gap/cleanup matrix
+  controller-policy.test.ts         external-controller dialog policy examples
+  protocol-fixtures.test.ts         sanitized protocol records through the shipped parsers
+  live-smoke.test.ts                opt-in live CLI smoke (`GENTLE_MCP_LIVE_SMOKE=1`)
+  fixtures/fake-gentle-shell.mjs    combined Pi RPC + Desktop RPC + dialog fake host
+  fixtures/fake-rpc-child.mjs       Pi RPC-focused fixture for unit suites
+  fixtures/fake-desktop-child.mjs   Desktop RPC-focused fixture for unit suites
+  fixtures/fake-version-probe.mjs   version-probe fixture for unit suites
+  fixtures/protocol/                sanitized contract-example JSON/JSONL records
+docs/         architecture, protocol, security, autonomous-dialog-contract, and testing documents
 .github/      CI workflow (format, lint, typecheck, test, build on Node 22 and 24)
 ```
 
