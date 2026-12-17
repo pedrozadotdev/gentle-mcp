@@ -18,9 +18,11 @@ function harness(options: { maxBufferedEvents?: number } = {}): {
   return { subscribers, errors, drops };
 }
 
-/** One macrotask, so a scheduled dispatch turn can run. */
+/** One check-phase turn, after a scheduled dispatch turn can run. */
 async function settle(): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise<void>((resolve) => {
+    setImmediate(resolve);
+  });
 }
 
 describe('Subscribers handoff', () => {
