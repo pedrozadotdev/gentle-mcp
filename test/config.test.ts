@@ -8,9 +8,13 @@ import {
   DEFAULT_GENTLE_SHELL_BIN,
   DEFAULT_LIMITS,
   DEFAULT_LOG_LEVEL,
+  GENTLE_SHELL_BIN_ACCEPTED_VALUES,
   INTERACTIVE_HOST_ENV,
   LOG_LEVELS,
+  LOG_LEVEL_ACCEPTED_VALUES,
+  LOG_LEVEL_RANK,
   MESSAGE_LEVELS,
+  WORKSPACE_ROOTS_ACCEPTED_VALUES,
   buildChildEnvironment,
   isLevelEnabled,
   parseConfig,
@@ -436,5 +440,14 @@ describe('isLevelEnabled', () => {
     for (const messageLevel of MESSAGE_LEVELS) {
       expect(isLevelEnabled('debug', messageLevel)).toBe(true);
     }
+  });
+});
+
+describe('config public surface', () => {
+  it('keeps the exported severity ranks and accepted-value descriptions', () => {
+    expect(LOG_LEVEL_RANK).toMatchObject({ silent: 0, error: 1, warn: 2, info: 3, debug: 4 });
+    expect(GENTLE_SHELL_BIN_ACCEPTED_VALUES).toContain('executable');
+    expect(LOG_LEVEL_ACCEPTED_VALUES).toBe(LOG_LEVELS.join(', '));
+    expect(WORKSPACE_ROOTS_ACCEPTED_VALUES).toContain('absolute directory paths');
   });
 });

@@ -87,7 +87,14 @@ export function createGentleMcpServer(options: GentleMcpServerOptions): McpServe
         try {
           limiter.checkInput(call.name, call.args);
         } catch (error) {
-          return toolErrorResult(error, undefined, options.redactor);
+          return toolErrorResult(
+            error,
+            (unexpected) => {
+              const cause = unexpected instanceof Error ? unexpected.message : 'an unknown failure';
+              options.log('error', `tool input validation failed unexpectedly: ${cause}`);
+            },
+            options.redactor,
+          );
         }
       }
       return await handler(request, extra);

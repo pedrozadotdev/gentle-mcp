@@ -35,6 +35,8 @@
 import { redactRawRecord, truncateText } from '../diagnostics.js';
 import { TransportError } from './errors.js';
 
+export { redactRawRecord };
+
 /**
  * Largest record the reader buffers, in bytes counted between LF terminators:
  * the terminator is not part of the record and a trailing CR is.

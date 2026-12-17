@@ -57,7 +57,7 @@ export const MESSAGE_LEVELS = [
 ] as const satisfies readonly MessageLevel[];
 
 /** Severity rank behind {@link isLevelEnabled}; a lower rank is more severe. */
-const LOG_LEVEL_RANK: Readonly<Record<LogLevel, number>> = {
+export const LOG_LEVEL_RANK: Readonly<Record<LogLevel, number>> = {
   silent: 0,
   error: 1,
   warn: 2,
@@ -84,13 +84,13 @@ export const DEFAULT_GENTLE_SHELL_BIN = 'gentle-shell';
 export const DEFAULT_LOG_LEVEL: LogLevel = 'info';
 
 /** Accepted-value description used in `GENTLE_SHELL_BIN` errors. */
-const GENTLE_SHELL_BIN_ACCEPTED_VALUES = 'a non-empty executable name or path';
+export const GENTLE_SHELL_BIN_ACCEPTED_VALUES = 'a non-empty executable name or path';
 
 /** Accepted-value description used in `GENTLE_MCP_LOG_LEVEL` errors. */
-const LOG_LEVEL_ACCEPTED_VALUES = LOG_LEVELS.join(', ');
+export const LOG_LEVEL_ACCEPTED_VALUES = LOG_LEVELS.join(', ');
 
 /** Accepted-value description used in `GENTLE_MCP_WORKSPACE_ROOTS` errors. */
-const WORKSPACE_ROOTS_ACCEPTED_VALUES = `absolute directory paths separated by "${delimiter}"`;
+export const WORKSPACE_ROOTS_ACCEPTED_VALUES = `absolute directory paths separated by "${delimiter}"`;
 
 /**
  * Every bounded resource setting parsed from `GENTLE_MCP_*`.

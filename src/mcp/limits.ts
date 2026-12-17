@@ -9,6 +9,7 @@
 import { Buffer } from 'node:buffer';
 
 import { DEFAULT_LIMITS } from '../config.js';
+import { describeArgument } from './describe.js';
 
 /** Stable codes for a request refused by the operational limits. */
 export type ToolLimitErrorCode =
@@ -75,7 +76,7 @@ function byteLength(value: unknown): number | null {
   } catch {
     return null;
   }
-  return text === undefined ? 0 : Buffer.byteLength(text, 'utf8');
+  return text === undefined ? null : Buffer.byteLength(text, 'utf8');
 }
 
 interface Bucket {
@@ -133,18 +134,19 @@ export function createToolLimiter(options: ToolLimiterOptions = {}): ToolLimiter
   };
 
   const checkInput = (toolName: string, args: unknown): void => {
+    const name = describeArgument(toolName);
     const inputBytes = byteLength(args);
     if (inputBytes === null) {
       throw new ToolLimitError({
         code: 'input_too_large',
-        message: `the ${toolName} input cannot be serialized for size validation`,
+        message: `the ${name} input cannot be serialized for size validation`,
         limit: maxInputBytes,
       });
     }
     if (inputBytes > maxInputBytes) {
       throw new ToolLimitError({
         code: 'input_too_large',
-        message: `the ${toolName} input is ${inputBytes} bytes, above the ${maxInputBytes} byte limit`,
+        message: `the ${name} input is ${inputBytes} bytes, above the ${maxInputBytes} byte limit`,
         limit: maxInputBytes,
         actual: inputBytes,
       });
@@ -168,7 +170,7 @@ export function createToolLimiter(options: ToolLimiterOptions = {}): ToolLimiter
       if (!consumeToken(toolName)) {
         throw new ToolLimitError({
           code: 'rate_limited',
-          message: `the ${toolName} rate limit of ${requestsPerSecond} request(s) per second is reached`,
+          message: `the ${describeArgument(toolName)} rate limit of ${requestsPerSecond} request(s) per second is reached`,
           limit: requestsPerSecond,
         });
       }
@@ -185,12 +187,13 @@ export function createToolLimiter(options: ToolLimiterOptions = {}): ToolLimiter
     checkResponse(toolName: string, result: unknown): void {
       const responseBytes = byteLength(result);
       if (responseBytes === null || responseBytes > maxResponseBytes) {
+        const name = describeArgument(toolName);
         throw new ToolLimitError({
           code: 'response_too_large',
           message:
             responseBytes === null
-              ? `the ${toolName} result cannot be serialized within the response bound`
-              : `the ${toolName} result is ${responseBytes} bytes, above the ${maxResponseBytes} byte response limit`,
+              ? `the ${name} result cannot be serialized within the response bound`
+              : `the ${name} result is ${responseBytes} bytes, above the ${maxResponseBytes} byte response limit`,
           limit: maxResponseBytes,
           ...(responseBytes === null ? {} : { actual: responseBytes }),
         });

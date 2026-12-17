@@ -8,6 +8,7 @@ import {
   encodeRecord,
 } from '../src/transport/jsonl.js';
 import { TransportError } from '../src/transport/errors.js';
+import { redactRawRecord as barrelRedactRawRecord } from '../src/transport/index.js';
 import type { JsonlReaderEvent } from '../src/transport/jsonl.js';
 
 /** The parsed values of every `record` event, in emission order. */
@@ -253,6 +254,12 @@ describe('encodeRecord', () => {
 });
 
 describe('describeRawRecord', () => {
+  it('keeps redactRawRecord on the transport public barrel', () => {
+    expect(barrelRedactRawRecord('Authorization: Bearer leak-token-123')).not.toContain(
+      'leak-token-123',
+    );
+  });
+
   it('redacts credential-looking values before a line reaches a log', () => {
     const raw = '{"apiKey":"sk-live-123","nested":{"token":"abc"},"message":"hello"}';
 

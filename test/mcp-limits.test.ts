@@ -80,6 +80,25 @@ describe('createToolLimiter', () => {
     second();
   });
 
+  it('refuses unserializable values and bounds hostile tool names in errors', () => {
+    const limiter = createToolLimiter({ maxInputBytes: 20, maxResponseBytes: 20 });
+
+    expect(() => limiter.checkInput('gentle_test', () => {})).toThrow(ToolLimitError);
+    expect(() => limiter.checkResponse('gentle_test', () => {})).toThrow(ToolLimitError);
+
+    const hostileName = `${'x'.repeat(10_000)}\ncontrol`;
+    try {
+      limiter.checkInput(hostileName, { message: 'y'.repeat(40) });
+      expect.unreachable('oversized input must be refused');
+    } catch (error) {
+      expect(error).toMatchObject({ code: 'input_too_large' });
+      const message = (error as Error).message;
+      expect(message.length).toBeLessThan(200);
+      expect(message).not.toContain('\n');
+      expect(message).not.toContain('x'.repeat(200));
+    }
+  });
+
   it('refuses a response above the configured byte ceiling', () => {
     const limiter = createToolLimiter({ maxResponseBytes: 20 });
 
