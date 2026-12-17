@@ -7,6 +7,7 @@
  * intentionally bounded timeout cases use a short timeout, and no test sleeps.
  */
 import { access } from 'node:fs/promises';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 
 import type {
   DialogView,
@@ -214,27 +215,6 @@ async function waitForEvent(
   );
   expect(payload.outcome).toBe('matched');
   return payload;
-}
-
-async function waitForOverflowDialog(harness: E2eHarness, sessionId: string): Promise<WaitPayload> {
-  // The burst can overflow before the waiter is registered; `cursor_lost` is
-  // the stream telling us the burst happened, so re-reading after it settles
-  // finds the retained protected dialog without a sleep.
-  for (let attempt = 0; attempt < 8; attempt += 1) {
-    const payload = harness.payloadOf<WaitPayload>(
-      await harness.callTool('gentle_wait_for_event', {
-        sessionId,
-        eventTypes: ['dialog_requested'],
-        afterSequence: 0,
-        timeoutMs: 2_000,
-      }),
-    );
-    if (payload.outcome === 'matched') {
-      return payload;
-    }
-    expect(payload.outcome).toBe('cursor_lost');
-  }
-  throw new Error('expected the protected dialog to remain waitable after overflow');
 }
 
 async function sessionPid(harness: E2eHarness, sessionId: string): Promise<number> {
@@ -579,13 +559,21 @@ describe('end-to-end failure matrix', () => {
     expect(started.accepted).toBe(true);
     expect(started.state).toBe('accepted');
 
-    const dialogWait = await waitForOverflowDialog(harness, sessionId);
-    const dialogEvent = dialogRequestedOf(first(dialogWait.events));
-    expect(dialogEvent.dialogId).toBe('dialog-overflow-O');
-
+    // The fake host writes the whole overflow burst, protected dialog, and only
+    // then the prompt response, so command acceptance proves all child records
+    // were parsed. Transport and session each defer their bounded subscriber
+    // handoff to a check-phase turn; yielding two check-phase turns drains both
+    // deterministic queues before reading the retained stream, with no polling
+    // or timer sleep.
+    await nextTurn();
+    await nextTurn();
     const page = harness.payloadOf<EventsPagePayload>(
       await harness.callTool('gentle_get_events', { sessionId }),
     );
+    const dialogEvent = dialogRequestedOf(
+      first(page.events.filter((event) => event.kind === 'dialog_requested')),
+    );
+    expect(dialogEvent.dialogId).toBe('dialog-overflow-O');
     expect(page.truncated).toBe(true);
     expect(page.lost.length).toBeGreaterThan(0);
     expect(page.lost.every((range) => range.count > 0 && range.from <= range.to)).toBe(true);

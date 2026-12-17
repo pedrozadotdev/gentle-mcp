@@ -217,6 +217,21 @@ function runRpc() {
     activityStatus = 'completed';
   }
 
+  function emitOverflow(tag) {
+    activityStatus = 'running';
+    for (let index = 0; index < 21; index += 1) {
+      write({ type: 'message_update', index });
+    }
+    write({
+      type: 'extension_ui_request',
+      id: `dialog-overflow-${tag}`,
+      method: 'confirm',
+      title: `Overflow confirmation ${tag}`,
+      message: `Human-only approval after event overflow for task ${tag}.`,
+    });
+    pendingDialogs.set(`dialog-overflow-${tag}`, { scenario: 'overflow', tag });
+  }
+
   function scriptedPrompt(command, scenario, tag) {
     if (scenario === 'hang') {
       // Stalls silently: no prompt response and no scripted record, so the
@@ -236,6 +251,20 @@ function runRpc() {
       process.stdout.write(line, () => {
         process.stderr.write(`fake-gentle-shell: simulated crash for tag ${tag}\n`);
         process.exit(7);
+      });
+      return;
+    }
+
+    if (scenario === 'overflow') {
+      emitOverflow(tag);
+      // The prompt response is written after the whole burst and protected
+      // dialog, so awaiting command acceptance synchronizes the overflow.
+      write({
+        id: command.id,
+        type: 'response',
+        command: 'prompt',
+        success: true,
+        data: { disposition: 'started' },
       });
       return;
     }
@@ -289,20 +318,6 @@ function runRpc() {
           placeholder: 'Enter the secret credential',
         });
         pendingDialogs.set(`dialog-${tag}`, { scenario, tag });
-        return;
-      case 'overflow':
-        activityStatus = 'running';
-        for (let index = 0; index < 21; index += 1) {
-          write({ type: 'message_update', index });
-        }
-        write({
-          type: 'extension_ui_request',
-          id: `dialog-overflow-${tag}`,
-          method: 'confirm',
-          title: `Overflow confirmation ${tag}`,
-          message: `Human-only approval after event overflow for task ${tag}.`,
-        });
-        pendingDialogs.set(`dialog-overflow-${tag}`, { scenario, tag });
         return;
       case 'malformed':
         activityStatus = 'running';

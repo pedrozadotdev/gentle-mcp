@@ -58,6 +58,18 @@ function payloadOf<T>(result: CallToolResult, tool: string): T {
 
 const describeLive = live ? describe : describe.skip;
 
+function processExists(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ESRCH') {
+      return false;
+    }
+    throw error;
+  }
+}
+
 describeLive('live Gentle Shell CLI smoke (opt-in)', () => {
   it('starts, observes, and closes one real session without a model call', async () => {
     if (resolvedBinary === null) {
@@ -145,8 +157,16 @@ describeLive('live Gentle Shell CLI smoke (opt-in)', () => {
         closedResult,
         'gentle_close_session',
       );
-      expect(closed.session?.state).toBe('stopped');
+      // A real Gentle Shell CLI may exit on stdin EOF (stopped) or ignore both
+      // EOF and SIGTERM and require the transport's forced termination (failed
+      // with a SIGKILL exit record). Both are honest terminal outcomes; the
+      // smoke requires a terminal state, a recorded exit, and no live child.
+      expect(['stopped', 'failed']).toContain(closed.session?.state);
       expect(closed.session?.exit).not.toBeNull();
+      const closedPid = closed.session?.pid ?? null;
+      if (closedPid !== null) {
+        expect(processExists(closedPid)).toBe(false);
+      }
     } finally {
       await client.close().catch(() => undefined);
       await server.close().catch(() => undefined);

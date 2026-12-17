@@ -260,3 +260,71 @@ T10/OCR evidence is appended when each slice is reviewed.
   `npx fallow audit` all green. Live smoke verified skipped by default and passing when enabled
   with `GENTLE_MCP_LIVE_SMOKE=1 GENTLE_SHELL_BIN=<fake executable>`.
 - All T1–T10 complete; accepted low OCR findings from slice 1 pass 2 remain documented above.
+
+### L8 — Follow-up verification (real CLI, CI, OCR reconciliation)
+
+#### Real Gentle Shell CLI
+
+- A real installed CLI is available at `/root/.local/bin/gentle-shell`. Its
+  `--version --json` output is `{"schema":"gentle-shell.version/v1","gentleShell":"5.4.0","pi":"1.10.0","home":{"mode":"isolated","dir":"/root/.gentle-shell/agent"}}`,
+  which `gentle-mcp`'s compat gate accepts as supported (`gentle-shell >=5.2.1`, `pi >=1.2.0`).
+- Running the live smoke against the real CLI initially exposed an assumption error in the test:
+  the real CLI outlived the drain grace and ignored SIGTERM, so the transport escalated to SIGKILL
+  and reported the honest terminal state `failed` with `exit.signal = "SIGKILL"` (not `stopped`).
+  The test now accepts a terminal `stopped` or forced-termination `failed` snapshot with a non-null
+  exit record and no live child, while still failing closed on a live pid. `docs/testing.md`
+  documents both terminal outcomes.
+- Verified through the real MCP server against the real CLI: version compat gate, session
+  creation, listing, reading, closing, and shutdown/cleanup. The test sends no prompt, Desktop
+  RPC request, or model call and requires no provider credentials; it passed both with the normal
+  shell environment and with `env -i HOME="$HOME" PATH="$PATH"` so no provider credential variables
+  existed.
+- Environmental scope: this verifies the locally installed Linux CLI version 5.4.0 with Pi 1.10.0
+  only. A real CLI is not installed in CI, so CI compatibility with other installed versions or
+  Windows remains an environmental limitation; the opt-in smoke is the manual check for those.
+
+#### CI verification
+
+- `.github/workflows/ci.yml` runs the deterministic suite on Ubuntu Node 22 and Node 24
+  (`pnpm install --frozen-lockfile`, `pnpm format:check`, `pnpm lint`, `pnpm typecheck`, `pnpm test`,
+  `pnpm build`) and a Windows Node 24 job (`pnpm typecheck` plus the Windows process-tree/probe
+  tests). No workflow step installs Gentle Shell or injects provider credentials/secrets.
+- `test/live-smoke.test.ts` is skipped when `GENTLE_MCP_LIVE_SMOKE` is unset, so CI runs the
+  deterministic suites without Gentle Shell or credentials (44 passed files, 1 skipped file; 771
+  passed tests, 3 skipped expected live-smoke/Windows skips).
+- CI run `50104249991` on prior PR head `552d3ef` completed with all three jobs successful: Ubuntu
+  `node 22`, Ubuntu `node 24`, and `windows node 24`. Follow-up commit CI verification is recorded
+  on PR #26 and in the final report.
+
+#### Deterministic overflow synchronization follow-up
+
+- Full-gate verification exposed a flake in the slice 2 event-overflow test: its helper retried
+  `gentle_wait_for_event` a fixed 8 times on immediate `cursor_lost` results and could exhaust
+  those retries before the child's burst records were processed under parallel suite load. The
+  fake host's `overflow` scenario now writes the 21 records and the protected dialog before its
+  prompt response; the test awaits `gentle_start_task`, yields two check-phase turns to drain the
+  transport and session deferred subscriber handoffs, and reads events once; the retry loop is
+  gone. No production source or runtime behavior changed.
+
+#### OCR ledger reconciliation
+
+- **Pass 1 (`16e8470`, with `--analysis`)**: review **completed** with 7 findings (1 medium, 6
+  low); analysis **failed/timed out** (`analysis timed out`, stop reason compression, declared
+  completion unknown), so behavior analysis is not claimed complete. All 7 findings were fixed in
+  `11e0e3e`.
+- **Pass 2 (`11e0e3e`, confirmation without `--analysis`)**: review **completed** with 5 findings
+  (1 medium, 4 low). The medium concurrent-cleanup finding was fixed in `b2198b5`. The four low
+  findings were accepted under the slice stop rule with rationale: (a) unreachable post-setup
+  guard branch — defensive dead check in a test harness, maintainability only, no runtime effect;
+  (b) repeated best-effort teardown try/catch blocks — readability only, each step already catches
+  independently so cleanup attempts are preserved; (c) split diagnostics import statement — style
+  consistency only, no behavior change; (d) `realpath` failure before the guarded setup region —
+  rare test-harness setup OSError could leave the raw temp directory, no production path affected.
+- **Pass 3 (`786bc14`)**: review **skipped** (0 items selected due OCR default path exclusions for
+  test-only files), while analysis completed. This is not a completed review and produced no
+  findings.
+- **Pass 4 (`8690fa5`)**: review **skipped** (0 items selected), and analysis **failed/timed out**.
+  Neither a completed review nor a completed analysis is claimed; it produced no findings.
+- No whole-branch pass was run. No further review passes were started for the follow-up
+  verification commit. No independent OCR confirmation is claimed for `b2198b5` or the follow-up
+  commits; they are verified by tests and cheap gates only. Total OCR passes remain 4 (2993s).

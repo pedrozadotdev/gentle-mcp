@@ -32,19 +32,19 @@ fixed sleeps or timing-based ordering.
 A prompt of the form `e2e:<scenario> [tag]` selects that child's scripted behavior. Each managed
 session is its own child process, so scenarios and state never leak across sessions.
 
-| Scenario       | Behavior                                                                                                                        |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `lifecycle`    | Accepts the prompt, emits `agent_start`, asks a `select` dialog (`Continue` / `Stop`), then emits `agent_end` on answer.        |
-| `accepted`     | Accepts the prompt and emits nothing else; proves prompt acceptance is not completion.                                          |
-| `progress`     | Accepts the prompt, emits `agent_start` then `agent_end`, and reports completed activity in snapshots. Ordinary prompts use it. |
-| `confirm`      | Asks a `confirm` dialog describing a human-only approval decision; completes after the answer.                                  |
-| `input`        | Asks an `input` dialog for a missing credential/secret; completes after the answer.                                             |
-| `overflow`     | Bursts more `message_update` records than the configured event capacity, followed by a dialog that must remain answerable.      |
-| `malformed`    | Accepts the prompt, then writes a malformed stdout line to trigger protocol desync and session failure.                         |
-| `crash`        | Accepts the prompt, then exits with code 7 without truncating the response that was already written.                            |
-| `gap`          | Enables Desktop events `seq 1` then `seq 4` on the next `list_jobs`, with a snapshot baseline proving resync.                   |
-| `desktop-hang` | Ignores Desktop `get_snapshot` prompts so the bounded Desktop request timeout is observed, while `capabilities` still answers.  |
-| `hang`         | Ignores the prompt entirely so the bounded Pi RPC command timeout yields an honest `unknown` result.                            |
+| Scenario       | Behavior                                                                                                                                                                                                                                                 |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lifecycle`    | Accepts the prompt, emits `agent_start`, asks a `select` dialog (`Continue` / `Stop`), then emits `agent_end` on answer.                                                                                                                                 |
+| `accepted`     | Accepts the prompt and emits nothing else; proves prompt acceptance is not completion.                                                                                                                                                                   |
+| `progress`     | Accepts the prompt, emits `agent_start` then `agent_end`, and reports completed activity in snapshots. Ordinary prompts use it.                                                                                                                          |
+| `confirm`      | Asks a `confirm` dialog describing a human-only approval decision; completes after the answer.                                                                                                                                                           |
+| `input`        | Asks an `input` dialog for a missing credential/secret; completes after the answer.                                                                                                                                                                      |
+| `overflow`     | Bursts more `message_update` records than the configured event capacity, followed by a dialog that must remain answerable; the prompt response is written after the burst and dialog, and the test drains both deferred subscriber turns before reading. |
+| `malformed`    | Accepts the prompt, then writes a malformed stdout line to trigger protocol desync and session failure.                                                                                                                                                  |
+| `crash`        | Accepts the prompt, then exits with code 7 without truncating the response that was already written.                                                                                                                                                     |
+| `gap`          | Enables Desktop events `seq 1` then `seq 4` on the next `list_jobs`, with a snapshot baseline proving resync.                                                                                                                                            |
+| `desktop-hang` | Ignores Desktop `get_snapshot` prompts so the bounded Desktop request timeout is observed, while `capabilities` still answers.                                                                                                                           |
+| `hang`         | Ignores the prompt entirely so the bounded Pi RPC command timeout yields an honest `unknown` result.                                                                                                                                                     |
 
 The fake host advertises a bounded Desktop capability set deliberately missing `get_changes`,
 `get_change_diff`, and `switch_session`, so unsupported-feature refusals are exercised over the
@@ -110,5 +110,7 @@ When the flag is unset (normal CI and `pnpm test`) the suite is skipped and spaw
 the flag is set but the executable is unavailable it also skips cleanly. The smoke requires no
 provider credentials and sends no prompt, Desktop RPC request, or model call: it verifies the real
 `--version --json` compatibility gate, creates a session in a temporary workspace through the MCP
-tool surface, lists and reads it, closes it, asserts a terminal stopped snapshot with an exit
-record, and shuts down cleanly.
+tool surface, lists and reads it, closes it, asserts a terminal session snapshot with an exit
+record and no live child, and shuts down cleanly. A real CLI may exit on stdin EOF (`stopped`), or
+ignore EOF/SIGTERM and reach forced termination (`failed` with a SIGKILL exit record); both are
+accepted as honest terminal shutdown evidence.
