@@ -105,16 +105,16 @@ reported as task completion.
 
 | ID | Specs | Route | Commit | Status |
 | --- | --- | --- | --- | --- |
-| T1 | S1, S2, S3, S5, S6 | inline | pending | pending |
-| T2 | S2, S3, S5, S6 | inline | pending | pending |
-| T3 | S2, S3, S5, S6 | inline | pending | pending |
-| T4 | S2, S3, S5, S6 | inline | pending | pending |
-| T5 | S2, S3, S5, S6 | inline | pending | pending |
-| T6 | S2, S3, S5, S6 | inline | pending | pending |
-| T7 | S2, S3, S5 | inline | pending | pending |
-| T8 | S2, S3, S5 | inline | pending | pending |
-| T9 | S2, S3, S5 | inline | pending | pending |
-| T10 | S3, S6 | inline | pending | pending |
+| T1 | S1, S2, S3, S5, S6 | inline | 16e8470 | done |
+| T2 | S2, S3, S5, S6 | inline | 16e8470, 11e0e3e, b2198b5 | done |
+| T3 | S2, S3, S5, S6 | inline | 16e8470 | done |
+| T4 | S2, S3, S5, S6 | inline | 786bc14 | done |
+| T5 | S2, S3, S5, S6 | inline | 8690fa5 | done |
+| T6 | S2, S3, S5, S6 | inline | 8690fa5 | done |
+| T7 | S2, S3, S5 | inline | 8690fa5 | done |
+| T8 | S2, S3, S5 | inline | 8690fa5 | done |
+| T9 | S2, S3, S5 | inline | 8690fa5 | done |
+| T10 | S3, S6 | inline | 8690fa5 + ODD log commit | done |
 
 - **T1** — `test/fixtures/fake-gentle-shell.mjs`: one executable supporting `--version --json`,
   Pi RPC, Desktop RPC, dialogs, and all deterministic failure scenarios (D1, D2, D3, D4).
@@ -198,3 +198,65 @@ Slice 1: T1, T2, T3 — fake host, E2E harness, lifecycle/concurrency/capability
 Slice 2: T4 — failure matrix E2E tests.
 Slice 3: T5, T6, T7, T8, T9 — protocol fixtures, controller policy tests, live smoke, docs.
 T10/OCR evidence is appended when each slice is reviewed.
+
+### L4 — Slice 1 commit and OCR evidence
+
+- Slice 1 commit `16e8470` (`test(e2e): add fake Gentle Shell host and lifecycle suite`): fake host
+  fixture, E2E harness, and lifecycle/concurrency/capability/shutdown tests; cheap gates
+  (`format:check`, `lint`, `typecheck`, `test`, `build`, `fallow audit`) green; focused suite 4/4.
+- OCR pass 1 on `16e8470` (`--analysis`, /tmp/ocr-12-16e8470-1.json): 15m00s measured (analysis
+  execution status failed: analysis timed out after compression/context limit; review_status
+  complete; 11m41s internal review elapsed). Seven findings in `test/e2e-harness.ts`: 1 medium —
+  unguarded setup after `mkdtemp` could leak scratch root/transports, verified and fixed with a
+  guarded try/catch cleanup path; 6 low — configurable startup/shutdown/kill grace timeouts,
+  workspace-name single-segment validation, `payloadOf` structuredContent assertion, manager-level
+  log wiring, log field formatting, and cleanup idempotency flag moved after success; all
+  verified and fixed in one batch.
+- Fix commit `11e0e3e` (`test(e2e): harden harness cleanup and diagnostics`): all seven findings
+  fixed; cheap gates green; focused suite 4/4. OCR confirmation pass 2 started on `11e0e3e`
+  without `--analysis`.
+- OCR pass 2 on `11e0e3e` (no `--analysis`, /tmp/ocr-12-11e0e3e-2.json): 9m08s measured;
+  5 findings in `test/e2e-harness.ts`, all low except 1 medium. Medium: moving `cleaned = true`
+  to the end lost concurrency safety for overlapping `cleanup()` calls — verified and fixed by
+  memoizing the teardown in one in-flight promise cleared only on rejection (retries preserved).
+  Low findings recorded as accepted per the slice stop rule (no third OCR pass): unreachable
+  post-setup guard branch; repeated best-effort try/catch teardown blocks could use a helper;
+  split diagnostics import statement; `realpath` failure before the guarded setup region could
+  leak the raw temp directory; these are test-harness style/edge polish, no product behaviour.
+- Slice 1 medium fix committed separately as `b2198b5` (`fix(e2e): make harness cleanup
+  concurrency-safe`) with cleanup memoized in one in-flight promise cleared only on rejection;
+  both E2E suites 13/13 and cheap gates green. No third OCR pass (slice cap reached).
+
+### L5 — Slice 2 commit and OCR evidence
+
+- Slice 2 commit `786bc14` (`test(e2e): add failure-matrix end-to-end suite`): deterministic
+  `hang` scenario in `test/fixtures/fake-gentle-shell.mjs` plus 9 E2E failure tests in
+  `test/e2e-failures.test.ts`; malformed desync uses actual stream-close semantics (wait resolves
+  `closed`, desync/failed/pendingRequests=0/cleanup asserted); full cheap gates green (42 files,
+  749 passed, 2 skipped; build; fallow audit green).
+- OCR pass 3 on `786bc14` (`--analysis`, /tmp/ocr-12-786bc14-1.json): 10m45s measured; review
+  status `skipped` — zero findings because OCR's default path exclusion excludes test-only files
+  (`test/e2e-failures.test.ts`, `test/fixtures/fake-gentle-shell.mjs`); analysis completed but
+  no review items selected. No rerun per the no-findings stop rule; pass recorded as skipped.
+
+### L6 — Slice 3 commit
+
+- Slice 3 commit `8690fa5` (`test(e2e): add protocol fixtures, policy examples, live smoke, and
+  testing docs`): sanitized `test/fixtures/protocol/` records + `test/protocol-fixtures.test.ts`
+  (16 tests), `test/controller-policy.test.ts` (6 policy examples, passive server only),
+  `test/live-smoke.test.ts` (skipped without flag; verified enabled against the fake executable),
+  `docs/testing.md`, and README status/layout/testing updates. Full cheap gates green (44 passed,
+  1 skipped file; 771 passed, 3 skipped tests; build; fallow audit green).
+- OCR pass 4 on `8690fa5` (`--analysis`, /tmp/ocr-12-8690fa5-1.json): 15m00s measured; review
+  status `skipped` with zero findings because OCR's default path exclusions exclude the test and
+  documentation files, and analysis reported failed (`analysis timed out`); no review items were
+  selected, so no rerun per the no-findings stop rule and no whole-branch pass because no concern
+  spans slices. Total OCR passes: 4 (2993s = 49m53s), within the 6-pass cap.
+
+### L7 — Final verification and close
+
+- Full cheap gates after slice 3 on `8690fa5`: `pnpm format:check`, `pnpm lint`, `pnpm typecheck`,
+  `pnpm test` (44 passed files + 1 skipped; 771 passed tests + 3 skipped), `pnpm build`, and
+  `npx fallow audit` all green. Live smoke verified skipped by default and passing when enabled
+  with `GENTLE_MCP_LIVE_SMOKE=1 GENTLE_SHELL_BIN=<fake executable>`.
+- All T1–T10 complete; accepted low OCR findings from slice 1 pass 2 remain documented above.
