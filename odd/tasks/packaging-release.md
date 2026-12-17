@@ -109,6 +109,11 @@ versioned artifacts with the changelog. `CHANGELOG.md` records each release.
 | T4 | S2, S3, S5, S6 | inline | 585c1bc | done |
 | T5 | S2, S3, S5 | inline | d8dd4a8, 081ea5f | done |
 | T6 | S3, S8 | inline | ODD log commit | done |
+| T7 | S2, S3, S8 | inline | 49a5ffc | done |
+| T8 | S2, S3, S5 | inline | 0da2afa | done |
+| T9 | S2, S3 | inline | d88f1bb | done |
+| T10 | S2, S3, S5, S6 | inline | 0da2afa | done |
+| T11 | S3, S8 | inline | fbca77f + ODD log commit | done |
 
 - **T1** — Config-file parsing, CLI `--config` selection, example configuration, startup-error
   tests, and configuration docs updates (D1, D2).
@@ -354,3 +359,190 @@ Do not push or open a pull request unless I ask.
 T1 pass1 12m15s + T2 pass1 7m33s + T1 pass2 9m35s + T2 pass2 5m32s + T5 pass1 15m39s +
 T5 pass2 7m22s = **57m56s** total (6 passes; 2 per reviewed slice T1/T2/T5; docs-only slices T3/T4
 skipped OCR by rule; no whole-branch pass needed).
+
+### L11 — Follow-up PR verification request (verbatim)
+
+# PR #27 — Final verification and remaining acceptance gaps
+
+Continue working on PR #27 (`issue-13`) in `pedrozadotdev/gentle-mcp`.
+
+The implementation is substantially complete. Do not rewrite working features or expand the scope unnecessarily.
+
+Address the following remaining requirements.
+
+## 1. Verify the GitHub Release workflow
+
+Review `.github/workflows/release.yml` and `scripts/build-release.sh`.
+
+Validate the complete release process, including:
+
+- Tag-to-package-version validation.
+- Frozen dependency installation.
+- Formatting, lint, typecheck, tests, and build.
+- Deterministic release artifact generation.
+- SHA-256 checksum generation.
+- GitHub Release creation.
+- Artifact upload.
+- Idempotent handling of an existing release.
+
+Use a safe integration-test approach. Do not publish an unintended production release.
+
+Add automated tests for any uncovered release-script behavior. Document which parts were tested locally and which were verified on GitHub Actions.
+
+## 2. Verify compatibility with real Gentle Shell
+
+The PR currently tests the complete MCP workflow using a fake Gentle Shell executable, but the live smoke test has not been executed.
+
+Run:
+
+`node examples/sample-client.mjs --live`
+
+Use an actual installed Gentle Shell binary and an isolated temporary workspace.
+
+Verify:
+
+- MCP server startup.
+- Server version reporting.
+- Session creation.
+- Session listing.
+- Status retrieval.
+- Clean session shutdown.
+
+Record the tested Gentle Shell version and actual results.
+
+Do not silently replace a failed real integration test with fake-host verification. Clearly report any environment limitation that prevents the test.
+
+## 3. Verify installation from the actual release artifact
+
+Build the release tarball and test it outside the repository checkout.
+
+Verify:
+
+- Global installation from the tarball.
+- `gentle-mcp --version`.
+- `gentle-mcp --help`.
+- Configuration file loading.
+- MCP stdio connection.
+- Protocol-clean stdout.
+- Diagnostic output on stderr.
+- Required documentation and examples are included in the package.
+
+Use a clean temporary environment to avoid relying on files available only in the source checkout.
+
+Add automated coverage where practical.
+
+## 4. Final acceptance review
+
+Compare the resulting implementation against every acceptance criterion in Issue #13.
+
+Check the documentation against the actual implementation, particularly:
+
+- Configuration defaults and precedence.
+- Gentle Shell prerequisites and supported-version limitations.
+- `GENTLE_SHELL_INTERACTIVE_HOST=1` behavior.
+- External-controller responsibilities.
+- Autonomous dialog answering and escalation boundaries.
+- All 30 MCP tool schemas.
+- Troubleshooting instructions.
+- Installation and upgrade procedures.
+
+Do not make unsupported capability or compatibility claims.
+
+## 5. Quality requirements
+
+- Preserve the existing architecture and security boundaries.
+- Do not introduce a second orchestrator or LLM integration.
+- Do not weaken workspace restrictions or child-process environment isolation.
+- Do not introduce unnecessary dependencies.
+- Keep the release reproducible.
+- Add regression tests for any fixes.
+- Run formatting, lint, typecheck, tests, build, and packaging verification.
+
+## Deliverable
+
+Update PR #27 with the necessary changes.
+
+Provide a concise final report containing:
+
+1. Findings addressed.
+2. Files changed.
+3. Commands executed and their results.
+4. Real Gentle Shell version tested.
+5. Release workflow verification results.
+6. Clean-package installation results.
+7. Any remaining limitations.
+
+Do not claim Issue #13 is complete until the acceptance criteria are actually verified.
+
+### L12 — PR #27 final verification and acceptance gaps
+
+**Findings/gaps addressed**
+
+1. **Release workflow verification and testability.** Extracted release-notes extraction and
+   idempotent publish orchestration into `scripts/extract-release-notes.mjs` and
+   `scripts/publish-release.sh`; `.github/workflows/release.yml` now invokes those scripts after
+   `pnpm release:pack`. Added `test/release-workflow.test.ts` (9 tests) running isolated temporary
+   fixtures:
+   - tag-to-package mismatch via `GITHUB_REF_NAME` and `RELEASE_TAG` (no release output);
+   - matching pack includes `package.json`, listed docs/examples/dist, nested paths, checksum
+     equals actual tarball SHA-256, normalized directory/file/bin permissions;
+   - repeated runs and `umask 002` produce byte-identical tarballs;
+   - missing/stale `dist` refusal;
+   - release-notes version-section extraction and missing/usage errors;
+   - publish script with stub `gh`: create path (`release create ... --title ... --notes-file`),
+     existing-release path (`release upload ... --clobber` + `release edit --notes-file`), and
+     missing asset/notes refusal before calling `gh`;
+   - workflow wiring/ordering, tag trigger, permissions/concurrency/timeout, pinned pnpm action,
+     frozen install, and shell/Node syntax checks.
+   Local-only limitation documented: actual GitHub API publication cannot be exercised on a PR
+   without risking an unintended production release; PR CI on GitHub Actions verifies quality
+   gates, while `gh` publish branches are integration-tested locally with a stub executable and
+   the workflow executes the full path only on an authorized version tag push.
+2. **Real Gentle Shell live verification.** Executed `node examples/sample-client.mjs --live` with
+   `/root/.local/bin/gentle-shell` (`gentle-shell --version --json` -> schema
+   `gentle-shell.version/v1`, **gentleShell 5.4.0**, **pi 1.10.0**, isolated home) against a fresh
+   temporary workspace. Result: `sample-client: live ok (server 0.1.0; session
+   sess-b6d145b1-0013-47a6-b1e3-414a082020e8; closed stopped)`, verifying MCP server startup,
+   server version, session creation, listing, status retrieval, and clean `stopped` shutdown.
+   `GENTLE_MCP_LIVE_SMOKE=1 GENTLE_SHELL_BIN=/root/.local/bin/gentle-shell pnpm exec vitest run
+   test/live-smoke.test.ts` also passed (1 test, 10.80s). No prompt, Desktop RPC request, provider
+   credential, or model call was used; full prompt/dialog coverage remains deterministic fake-host.
+3. **Clean-package installation verification.** Built the `0.1.0` tarball and installed it globally
+   with npm into a clean temporary prefix/cache/home outside the repository. Verified `gentle-mcp
+   --version` -> `0.1.0`, `--help` (config/tool list), config-file loading and invalid-config exit
+   1 with protocol-clean empty stdout and structured stderr JSON, MCP stdio connection and server
+   version, all 30 tools, real Gentle Shell session create/list/status/close, and package contents
+   (`package.json`, README, CHANGELOG, dist, docs/*, examples/gentle-mcp.config.json and
+   examples/sample-client.mjs). Added opt-in automated `test/release-install.test.ts` gated by
+   `GENTLE_MCP_RELEASE_TARBALL`; passed in 14.07s against the final tarball and gentle-shell 5.4.0.
+4. **Documentation acceptance review.** Added `test/docs-consistency.test.ts` pinning all 30 tool
+   headings in `docs/mcp-tools.md`, every config environment variable/default in README, supported
+   Gentle Shell/Pi floors, `GENTLE_SHELL_INTERACTIVE_HOST=1` wording, controller escalation
+   categories, troubleshooting symptoms, `ToolErrorBody`, and upgrade/release section presence.
+   Updated README/operations to record live-smoke verification on Gentle Shell 5.4.0 / Pi 1.10.0
+   as version/session lifecycle only (not full prompt workflow), and documented the blank
+   `GENTLE_MCP_WORKSPACE_ROOTS` config-file fallback precedence nuance. Documented local release
+   tests vs GitHub Actions verification in `docs/testing.md`.
+5. **Quality stabilization.** Fixed an occasional timing race in the existing
+   `test/subscribers.test.ts` handoff test by synchronizing on `setImmediate` (the check phase used
+   by the dispatcher) instead of `setTimeout(0)`; test passed 5 consecutive runs. No production
+   runtime behavior changed.
+
+**Final commands and evidence**
+
+- `pnpm format:check`, `pnpm lint`, `pnpm typecheck`, `pnpm test`, `pnpm build` — all passed;
+  Vitest: 48 files passed, 2 skipped; 804 tests passed, 4 skipped (opt-in suites skipped by
+  default).
+- `npx fallow audit` — exit 0; zero dead code/duplication; one warn-level complexity estimate for
+  `scripts/extract-release-notes.mjs` (exit 0).
+- `pnpm exec vitest run test/release-workflow.test.ts` — 9 passed.
+- `pnpm exec vitest run test/docs-consistency.test.ts` — 3 passed.
+- `GENTLE_MCP_RELEASE_TARBALL=release/gentle-mcp-0.1.0.tgz GENTLE_SHELL_BIN=/root/.local/bin/gentle-shell pnpm exec vitest run test/release-install.test.ts` — 1 passed (14.07s).
+- `node examples/sample-client.mjs --live` with isolated temp workspace — passed (`gentleShell 5.4.0`, `pi 1.10.0`).
+- `GENTLE_MCP_LIVE_SMOKE=1 GENTLE_SHELL_BIN=/root/.local/bin/gentle-shell pnpm exec vitest run test/live-smoke.test.ts` — 1 passed.
+- `pnpm build && pnpm release:pack` twice at final code commit — identical SHA-256
+  `3cf55b6444d4fab13e9affc7152aa6642ef6415d74b5af581d7e624c67e577ac`; tarball contains updated
+  docs/examples and `package.json`; tag mismatch rejected; clean install test passed.
+- No remaining acceptance gap known; actual GitHub Release publication remains intentionally
+  untriggered until an authorized tag push, and GitHub Actions CI is re-checked after pushing this
+  update.
