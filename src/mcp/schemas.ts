@@ -11,6 +11,7 @@ import { z } from 'zod';
 
 import { DESKTOP_SNAPSHOT_SECTIONS } from '../desktop/snapshot.js';
 import type { SessionEventKind } from '../events/types.js';
+import { DIALOG_EXACT_OPTION_POLICY } from './dialog-contract.js';
 
 /**
  * The event kinds this server can filter on.
@@ -187,7 +188,7 @@ export const dialogAnswerSchema = z
     z.object({ kind: z.literal('cancel') }),
   ])
   .describe(
-    'The answer to deliver. Use kind "value" for select/input/editor, "confirm" for confirmations, and "cancel" to dismiss.',
+    `The answer to deliver. Use kind "value" for select/input/editor, "confirm" for confirmations, and "cancel" to dismiss. For select, value must be an exact advertised option label. ${DIALOG_EXACT_OPTION_POLICY}`,
   );
 
 /** The workspace path one session is bound to. */
