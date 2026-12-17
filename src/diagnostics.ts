@@ -41,10 +41,10 @@ export const MAX_DIAGNOSTIC_MESSAGE_CHARS = 2_048;
 /** Longest scalar extra / environment replacement kept, in characters. */
 const MAX_DIAGNOSTIC_FIELD_CHARS = 512;
 
-/** Longest number of sensitive environment values considered by one redactor. */
+/** Maximum number of sensitive environment values collected by one redactor. */
 const MAX_ENVIRONMENT_VALUES = 512;
 
-/** Longest value substituted from the environment; longer values are still matched in full. */
+/** Minimum length of a sensitive environment value substituted by a redactor. */
 const MIN_ENVIRONMENT_VALUE_LENGTH = 4;
 
 /**
@@ -61,15 +61,26 @@ const SENSITIVE_ENV_NAME =
 const CREDENTIAL_JSON_MEMBER =
   /("(?:api[_-]?key|apiKey|token|access[_-]?token|accessToken|refresh[_-]?token|refreshToken|session[_-]?token|sessionToken|secret|client[_-]?secret|clientSecret|password|passwd|passphrase|authorization|credential|credentials|cookie|private[_-]?key|privateKey|prompt|steer|dialog[_-]?answer)"[ \t\r\n]*:[ \t\r\n]*)"(?:[^"\\]|\\.)*"/gi;
 
-/** Authorization- and cookie-style header values up to the end of the line/semicolon. */
+/** Credential-like JSON members whose quoted value is not closed before the end of text. */
+const CREDENTIAL_JSON_MEMBER_OPEN =
+  /("(?:api[_-]?key|apiKey|token|access[_-]?token|accessToken|refresh[_-]?token|refreshToken|session[_-]?token|sessionToken|secret|client[_-]?secret|clientSecret|password|passwd|passphrase|authorization|credential|credentials|cookie|private[_-]?key|privateKey|prompt|steer|dialog[_-]?answer)"[ \t\r\n]*:[ \t\r\n]*)"(?:[^"\\]|\\.)*$/gi;
+
+/** Authorization- and cookie-style header values through the end of the line. */
 const HEADER_VALUE =
-  /(?<![A-Za-z0-9])(authorization|cookie|set-cookie|x-api-key|api-key)\s*([:=])\s*[^\r\n;]+/gi;
+  /(?<![A-Za-z0-9])(authorization|cookie|set-cookie|x-api-key|api-key)\s*([:=])\s*[^\r\n]+/gi;
 
 /** Standalone bearer tokens. */
 const BEARER_TOKEN = /(?<![A-Za-z0-9])(Bearer)(\s+)([A-Za-z0-9._~+/=-]+)/gi;
 
 /** Credentials embedded in a URL (`scheme://user:pass@host`). */
 const URL_USERINFO = /(?<![A-Za-z0-9])([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+)(?::([^/\s@]+))?@/gi;
+
+/** URL userinfo that reaches the end of text before its closing `@`. */
+const URL_USERINFO_OPEN = /(?<![A-Za-z0-9])([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^/\s@]*)$/gi;
+
+/** Credential-like quoted values that have not closed yet at the end of the text. */
+const CREDENTIAL_KEY_QUOTED_OPEN =
+  /(?<![A-Za-z0-9])(api[_-]?key|access[_-]?key|token|secret|password|passwd|passphrase|authorization|cookie|private[_-]?key|client[_-]?secret|prompt|steer|dialog[_-]?answer)([ \t]*[:=][ \t\r\n]*)(?:"(?:[^"\\]|\\.)*|'(?:[^'\\]|\\.)*)$/gi;
 
 /** `name=value` and `name: value` forms for credential-like names (quoted or not). */
 const CREDENTIAL_KEY_VALUE =
@@ -104,6 +115,36 @@ export function redactRawRecord(raw: string): string {
   return redactPatterns(raw);
 }
 
+/** Counts Unicode code points without materializing an array of the whole string. */
+function countCodePoints(text: string): number {
+  let count = 0;
+  for (let index = 0; index < text.length;) {
+    const code = text.codePointAt(index) ?? 0;
+    index += code > 0xffff ? 2 : 1;
+    count += 1;
+  }
+  return count;
+}
+
+/** Scans code points up to the end, recording the end of the first `maxChars`. */
+function scanCodePoints(
+  text: string,
+  maxChars: number,
+): { readonly count: number; readonly prefixEnd: number } {
+  let count = 0;
+  let prefixEnd = text.length;
+  for (let index = 0; index < text.length;) {
+    const code = text.codePointAt(index) ?? 0;
+    const next = index + (code > 0xffff ? 2 : 1);
+    count += 1;
+    if (count === maxChars) {
+      prefixEnd = next;
+    }
+    index = next;
+  }
+  return { count, prefixEnd };
+}
+
 /** Truncates text to `maxChars` Unicode code points, preserving the full length as a suffix. */
 export function truncateText(text: string, maxChars: number): string {
   if (!Number.isSafeInteger(maxChars) || maxChars < 1) {
@@ -111,11 +152,14 @@ export function truncateText(text: string, maxChars: number): string {
       `maxChars must be a positive integer, received ${JSON.stringify(maxChars)}`,
     );
   }
-  const chars = [...text];
-  if (chars.length <= maxChars) {
+  if (text.length <= maxChars) {
     return text;
   }
-  return `${chars.slice(0, maxChars).join('')}… (${chars.length} chars)`;
+  const { count, prefixEnd } = scanCodePoints(text, maxChars);
+  if (count <= maxChars) {
+    return text;
+  }
+  return `${text.slice(0, prefixEnd)}… (${count} chars)`;
 }
 
 /** A scalar value safe to place in one structured diagnostic field. */
@@ -147,9 +191,12 @@ function redactFieldValue(
 function redactPatterns(text: string): string {
   return text
     .replace(CREDENTIAL_JSON_MEMBER, `$1"${REDACTED}"`)
-    .replace(HEADER_VALUE, `$1$2${REDACTED}`)
+    .replace(CREDENTIAL_JSON_MEMBER_OPEN, `$1"${REDACTED}`)
     .replace(BEARER_TOKEN, `$1$2${REDACTED}`)
+    .replace(HEADER_VALUE, `$1$2${REDACTED}`)
     .replace(URL_USERINFO, `$1${REDACTED}@`)
+    .replace(URL_USERINFO_OPEN, `$1${REDACTED}`)
+    .replace(CREDENTIAL_KEY_QUOTED_OPEN, `$1$2"${REDACTED}`)
     .replace(CREDENTIAL_KEY_VALUE, `$1$2${REDACTED}`)
     .replace(KNOWN_TOKEN_SHAPE, REDACTED);
 }
@@ -163,6 +210,35 @@ function redactWithSecrets(text: string, secretValues: readonly string[]): strin
     }
   }
   return result;
+}
+
+/** True when `text` ends with the first `length` code units of `secret`. */
+function endsWithSecretPrefix(text: string, secret: string, length: number): boolean {
+  const offset = text.length - length;
+  for (let index = 0; index < length; index += 1) {
+    if (text.charCodeAt(offset + index) !== secret.charCodeAt(index)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Longest suffix of `text` that is a proper prefix of one of `secrets`. */
+function partialSecretSuffixLength(text: string, secrets: readonly string[]): number {
+  let longest = 0;
+  for (const secret of secrets) {
+    const maxLength = Math.min(text.length, secret.length - 1);
+    for (let length = maxLength; length > longest; length -= 1) {
+      if (text.charCodeAt(text.length - length) !== secret.charCodeAt(0)) {
+        continue;
+      }
+      if (endsWithSecretPrefix(text, secret, length)) {
+        longest = length;
+        break;
+      }
+    }
+  }
+  return longest;
 }
 
 /** Sensitive environment values worth substituting, longest first. */
@@ -191,6 +267,8 @@ function collectEnvironmentSecrets(
 
 /** Redaction surface shared by log formatting, stderr exposure, and error mapping. */
 export interface Redactor {
+  /** Longest sensitive environment value substituted, used to bound partial-secret holdback. */
+  readonly maxSecretLength: number;
   /** Redacts patterns and exact sensitive environment values from free text. */
   redactText(text: string): string;
   /** Sanitizes structured fields, dropping non-scalar values. */
@@ -211,6 +289,7 @@ export function createRedactor(
 ): Redactor {
   const secrets = collectEnvironmentSecrets(environment);
   return {
+    maxSecretLength: secrets[0]?.length ?? 0,
     redactText(text: string): string {
       return redactWithSecrets(text, secrets);
     },
@@ -234,7 +313,40 @@ export function createRedactor(
       return result;
     },
     describeRecord(raw: string, maxChars: number = MAX_DIAGNOSTIC_FIELD_CHARS): string {
-      return truncateText(redactWithSecrets(raw, secrets), maxChars);
+      if (!Number.isSafeInteger(maxChars) || maxChars < 1) {
+        throw new TypeError(
+          `maxChars must be a positive integer, received ${JSON.stringify(maxChars)}`,
+        );
+      }
+      const inputLimit = maxChars * 2 + 256;
+      if (raw.length <= inputLimit) {
+        return truncateText(redactWithSecrets(raw, secrets), maxChars);
+      }
+
+      // Bound redaction input so a huge record cannot make every pattern and
+      // secret scan its full length. Anything that could enter the preview is
+      // inside this window; a suffix that is only a prefix of a secret is
+      // masked rather than emitted.
+      let sliceEnd = inputLimit;
+      const last = raw.charCodeAt(sliceEnd - 1);
+      const next = raw.charCodeAt(sliceEnd);
+      if (last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+        sliceEnd -= 1;
+      }
+      const bounded = raw.slice(0, sliceEnd);
+      let redacted = redactWithSecrets(bounded, secrets);
+      const partial = partialSecretSuffixLength(redacted, secrets);
+      if (partial > 0) {
+        redacted = `${redacted.slice(0, redacted.length - partial)}${REDACTED}`;
+      }
+      const preview =
+        redacted.length <= maxChars
+          ? redacted
+          : (() => {
+              const scan = scanCodePoints(redacted, maxChars);
+              return scan.count <= maxChars ? redacted : redacted.slice(0, scan.prefixEnd);
+            })();
+      return `${preview}… (${countCodePoints(raw)} chars)`;
     },
   };
 }

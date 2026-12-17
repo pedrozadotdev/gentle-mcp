@@ -56,6 +56,7 @@ export interface ToolErrorBody {
 
 const DEFAULT_REDACTOR = createRedactor();
 const MAX_ERROR_FIELD_CHARS = 512;
+const MAX_ERROR_CAPABILITY_ENTRIES = 32;
 
 /** The MCP error result, as the SDK expects it. */
 function errorResult(body: ToolErrorBody): CallToolResult {
@@ -83,8 +84,8 @@ function redactBody(body: ToolErrorBody, redactor: Redactor): ToolErrorBody {
       : {
           capabilities: {
             state: body.capabilities.state,
-            methods: body.capabilities.methods.map(field),
-            events: body.capabilities.events.map(field),
+            methods: body.capabilities.methods.slice(0, MAX_ERROR_CAPABILITY_ENTRIES).map(field),
+            events: body.capabilities.events.slice(0, MAX_ERROR_CAPABILITY_ENTRIES).map(field),
           },
         }),
   };

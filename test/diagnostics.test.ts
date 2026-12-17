@@ -39,6 +39,22 @@ describe('createRedactor', () => {
     );
   });
 
+  it('redacts full header lines including cookie tails and cross-line bearer values', () => {
+    const redactor = createRedactor();
+
+    const cookie = redactor.redactText('Cookie: a=1; session=cookie-session-secret; theme=dark');
+    expect(cookie).not.toContain('cookie-session-secret');
+    expect(cookie).not.toContain('a=1');
+    expect(cookie).toContain('[redacted]');
+
+    const crossLine = redactor.redactText(
+      'Authorization: Bearer\nheader-line-secret\nstatus: still readable',
+    );
+    expect(crossLine).not.toContain('header-line-secret');
+    expect(crossLine).toContain('status: still readable');
+    expect(crossLine).toContain('[redacted]');
+  });
+
   it('redacts headers, bearer tokens, URL userinfo, key values and token shapes', () => {
     const redactor = createRedactor();
 
@@ -132,6 +148,28 @@ describe('createRedactor', () => {
 
     const shorter = redactor.redactFields({ long: 'x'.repeat(50) }, 10);
     expect(String(shorter['long'])).toBe('xxxxxxxxxx… (50 chars)');
+  });
+
+  it('redacts an unfinished credential in describeRecord without leaking its value prefix', () => {
+    const redactor = createRedactor();
+    const raw = `"password":"${'S'.repeat(5_000)}`;
+
+    const described = redactor.describeRecord(raw, 40);
+
+    expect(described).not.toContain('SSSSSSSS');
+    expect(described).toContain('[redacted]');
+    expect(described).toContain('chars)');
+  });
+
+  it('redacts large records without leaking a secret at the preview boundary', () => {
+    const redactor = createRedactor(ENVIRONMENT);
+    const raw = `${'a'.repeat(49)}host-sentinel-token${'b'.repeat(100_000)}`;
+
+    const described = redactor.describeRecord(raw, 70);
+
+    expect(described).not.toContain('host-sentinel-token');
+    expect(described).not.toContain('host-sentinel');
+    expect(described).toContain('[redacted]');
   });
 
   it('truncates describeRecord with the full character count', () => {
@@ -286,6 +324,11 @@ describe('truncateText', () => {
     expect(truncateText('abcdef', 4)).toBe('abcd… (6 chars)');
     expect(() => truncateText('x', 0)).toThrow(TypeError);
   });
+
+  it('truncates large astral text by code point without splitting surrogate pairs', () => {
+    expect(truncateText('😀😀😀', 3)).toBe('😀😀😀');
+    expect(truncateText('😀'.repeat(100_000), 3)).toBe('😀😀😀… (100000 chars)');
+  });
 });
 
 describe('tool error redaction', () => {
@@ -330,5 +373,23 @@ describe('tool error redaction', () => {
     expect(parsed.error.capabilities.methods.join(' ')).not.toContain('method-token-123');
     expect(parsed.error.capabilities.events.join(' ')).not.toContain('event-secret-456');
     expect(parsed.error.capabilities.events).toContain('normal_event');
+  });
+
+  it('caps capability entries copied into an error body', () => {
+    const many: string[] = Array.from({ length: 200 }, (_, index) => `entry_${index}`);
+    const result = toolErrorResult(
+      new DesktopRpcError({
+        code: 'remote_error',
+        message: 'failed',
+        capabilities: { state: 'ready', methods: many, events: many },
+      }),
+    );
+    const parsed = result.structuredContent as {
+      error: { capabilities: { methods: string[]; events: string[] } };
+    };
+
+    expect(parsed.error.capabilities.methods).toHaveLength(32);
+    expect(parsed.error.capabilities.events).toHaveLength(32);
+    expect(parsed.error.capabilities.methods[0]).toBe('entry_0');
   });
 });

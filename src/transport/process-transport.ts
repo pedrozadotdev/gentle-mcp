@@ -158,6 +158,11 @@ export interface TransportOptions {
    * refused, so no caller can inject a denied variable or secret.
    */
   readonly environment?: Readonly<Record<string, string | undefined>>;
+  /**
+   * Removed arbitrary environment override from earlier transport options.
+   * Supplying it is rejected explicitly instead of being silently ignored.
+   */
+  readonly env?: never;
   readonly startupTimeoutMs?: number;
   readonly shutdownGraceMs?: number;
   readonly killGraceMs?: number;
@@ -240,6 +245,16 @@ function requirePositiveInteger(value: number, name: string): number {
   return value;
 }
 
+/** True for the first UTF-16 code unit of a surrogate pair. */
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+/** True for the second UTF-16 code unit of a surrogate pair. */
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
 /** Validates an optional bound and keeps `undefined` meaning "use the collaborator default". */
 function optionalPositiveInteger(value: number | undefined, name: string): number | undefined {
   return value === undefined ? undefined : requirePositiveInteger(value, name);
@@ -310,6 +325,12 @@ export class ProcessTransport {
   #exitInfo: ExitInfo | null = null;
 
   constructor(options: TransportOptions) {
+    if ('env' in options) {
+      throw new TypeError(
+        'env is not supported as an arbitrary child environment override; pass a sanitized host snapshot as environment',
+      );
+    }
+
     this.#executable = options.executable;
     this.#workspaceRoot = options.workspaceRoot;
     this.#args = options.args ?? [];
@@ -928,8 +949,21 @@ export class ProcessTransport {
     if (this.#stderrPending.length > MAX_PENDING_STDERR_CHARS) {
       // Redact the whole window before cutting so a token straddling the cut is
       // matched once; the retained carry is already redacted and safe to extend.
+      // Hold back at least the longest sensitive environment value so a partial
+      // secret at the end of the window is never emitted as a prefix.
       const redacted = this.#redactor.redactText(this.#stderrPending);
-      const cut = Math.max(0, redacted.length - STDERR_REDACTION_CARRY_CHARS);
+      const carryChars = Math.max(STDERR_REDACTION_CARRY_CHARS, this.#redactor.maxSecretLength);
+      let cut = Math.max(0, redacted.length - carryChars);
+      if (
+        cut > 0 &&
+        cut < redacted.length &&
+        isHighSurrogate(redacted.charCodeAt(cut - 1)) &&
+        isLowSurrogate(redacted.charCodeAt(cut))
+      ) {
+        // Keep both halves of a surrogate pair together rather than retaining
+        // half a code point in the carry/event boundary.
+        cut += 1;
+      }
       const piece = redacted.slice(0, cut);
       this.#stderrPending = redacted.slice(cut);
       this.#appendStderrEvent(piece);
@@ -940,14 +974,19 @@ export class ProcessTransport {
       return;
     }
 
-    const lineBreak = Math.max(
-      this.#stderrPending.lastIndexOf('\n', this.#stderrPending.length - 2),
-      this.#stderrPending.lastIndexOf('\r', this.#stderrPending.length - 2),
-    );
+    const terminatorLength = this.#stderrPending.endsWith('\r\n') ? 2 : 1;
+    const searchEnd = this.#stderrPending.length - terminatorLength - 1;
+    const lineBreak =
+      searchEnd < 0
+        ? -1
+        : Math.max(
+            this.#stderrPending.lastIndexOf('\n', searchEnd),
+            this.#stderrPending.lastIndexOf('\r', searchEnd),
+          );
     const lineStart = lineBreak + 1;
     const lastLine = this.#stderrPending.slice(lineStart);
-    const content = lastLine.replace(/(?:\r\n|\r|\n)$/, '');
-    if (/(?:[:=]|\bBearer|["']\s*:)\s*$/.test(content)) {
+    const content = lastLine.slice(0, lastLine.length - terminatorLength);
+    if (/(?:[:=]|\bBearer)\s*$/.test(content)) {
       if (lineStart > 0) {
         this.#emitStderrText(this.#stderrPending.slice(0, lineStart));
         this.#stderrPending = lastLine;

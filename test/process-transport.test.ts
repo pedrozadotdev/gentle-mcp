@@ -1089,6 +1089,146 @@ describe('ProcessTransport purity', () => {
     await transport.shutdown();
   });
 
+  it('redacts a cross-line Authorization Bearer header on stderr', async () => {
+    const { transport, events } = createHarness();
+    await transport.start();
+
+    await transport.request({
+      id: 'bearer-stderr',
+      type: 'stderr',
+      text: 'Authorization: Bearer\nheader-line-secret\nstatus: ok\n',
+    });
+    await expect
+      .poll(() => events.flatMap((event) => (event.kind === 'stderr' ? [event.text] : [])).join(''))
+      .toContain('status: ok');
+
+    const exposed = events
+      .flatMap((event) => (event.kind === 'stderr' ? [event.text] : []))
+      .join('');
+    expect(exposed).not.toContain('header-line-secret');
+    expect(exposed).toContain('[redacted]');
+    expect(transport.stderrTail().text).not.toContain('header-line-secret');
+
+    await transport.shutdown();
+  });
+
+  it('treats a CRLF credential line like LF when holding suspicious tails', async () => {
+    const fake = new FakeChild();
+    const { transport, events } = createHarness({
+      spawn: () => asChild(fake),
+      processGroup: false,
+    });
+
+    const started = transport.start();
+    fake.reportSpawn();
+    await started;
+
+    fake.stderr.write('password:\r\n');
+    await settleStreams();
+    fake.stderr.write('hunter2\r\n');
+    await settleStreams();
+
+    const exposed = events
+      .flatMap((event) => (event.kind === 'stderr' ? [event.text] : []))
+      .join('');
+    expect(exposed).not.toContain('hunter2');
+    expect(exposed).toContain('[redacted]');
+    expect(transport.stderrTail().text).not.toContain('hunter2');
+
+    await transport.shutdown();
+  });
+
+  it('keeps a UTF-16 surrogate pair intact across an oversized stderr cut', async () => {
+    const fake = new FakeChild();
+    const { transport, events } = createHarness({
+      spawn: () => asChild(fake),
+      processGroup: false,
+    });
+
+    const started = transport.start();
+    fake.reportSpawn();
+    await started;
+
+    fake.stderr.write(`${'a'.repeat(15_360)}😀`);
+    await settleStreams();
+    fake.stderr.write('b'.repeat(1_023));
+    await settleStreams();
+
+    const stderrEvents = events.flatMap((event) => (event.kind === 'stderr' ? [event.text] : []));
+    const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+    expect(stderrEvents.length).toBeGreaterThan(0);
+    expect(stderrEvents.every((text) => !loneSurrogate.test(text))).toBe(true);
+    expect(loneSurrogate.test(transport.stderrTail().text)).toBe(false);
+
+    await transport.shutdown();
+  });
+
+  it('does not emit prefixes of oversized unterminated credential values', async () => {
+    const fake = new FakeChild();
+    const { transport, events } = createHarness({
+      spawn: () => asChild(fake),
+      processGroup: false,
+    });
+
+    const started = transport.start();
+    fake.reportSpawn();
+    await started;
+
+    const secret = 'J'.repeat(20_000);
+    fake.stderr.write(`"password":"${secret.slice(0, 10_000)}`);
+    await settleStreams();
+    fake.stderr.write(secret.slice(10_000));
+    await settleStreams();
+
+    const emitted = events
+      .flatMap((event) => (event.kind === 'stderr' ? [event.text] : []))
+      .join('');
+    expect(emitted).not.toContain('JJJJJJJJ');
+    expect(transport.stderrTail().text).not.toContain('JJJJJJJJ');
+
+    fake.stderr.write('"\n');
+    await settleStreams();
+    const completed = events
+      .flatMap((event) => (event.kind === 'stderr' ? [event.text] : []))
+      .join('');
+    expect(completed).not.toContain('JJJJJJJJ');
+    expect(completed).toContain('[redacted]');
+
+    await transport.shutdown();
+  });
+
+  it('keeps a partial oversized environment secret out of emitted stderr', async () => {
+    const fake = new FakeChild();
+    const envSecret = 'E'.repeat(5_000);
+    const { transport, events } = createHarness({
+      spawn: () => asChild(fake),
+      processGroup: false,
+      environment: { PATH: process.env.PATH, SECRET_TOKEN: envSecret },
+    });
+
+    const started = transport.start();
+    fake.reportSpawn();
+    await started;
+
+    fake.stderr.write(`${'a'.repeat(15_000)}${envSecret.slice(0, 2_000)}`);
+    await settleStreams();
+    const emitted = events
+      .flatMap((event) => (event.kind === 'stderr' ? [event.text] : []))
+      .join('');
+    expect(emitted).not.toContain('EEEEEEEE');
+
+    fake.stderr.write(`${envSecret.slice(2_000)}\n`);
+    await settleStreams();
+    const completed = events
+      .flatMap((event) => (event.kind === 'stderr' ? [event.text] : []))
+      .join('');
+    expect(completed).not.toContain('EEEEEEEE');
+    expect(completed).toContain('[redacted]');
+    expect(transport.stderrTail().text).not.toContain('EEEEEEEE');
+
+    await transport.shutdown();
+  });
+
   it('redacts a secret split across stderr chunks and preserves split UTF-8', async () => {
     const { transport, events } = createHarness({
       environment: { PATH: process.env.PATH, SECRET_TOKEN: 'split-secret-value-123' },
@@ -1174,6 +1314,16 @@ describe('ProcessTransport defaults', () => {
     for (const options of unusable) {
       expect(() => new ProcessTransport(createOptions(options))).toThrow(TypeError);
     }
+  });
+
+  it('rejects the removed env override option explicitly instead of ignoring it', () => {
+    expect(
+      () =>
+        new ProcessTransport({
+          ...createOptions(),
+          env: { SECRET_TOKEN: 'override-secret' },
+        } as unknown as TransportOptions),
+    ).toThrow(TypeError);
   });
 
   it('reports a refusal as a transport error with a stable code and outcome', async () => {
