@@ -22,7 +22,8 @@
 >   and the MCP dialog tool descriptions/tests.
 > - `shipped (Wave 5, #11)` — security hardening shipped with issue #11 (limits wiring, environment
 >   allow/deny, redaction, process-tree safety, MCP throttling, and race revalidation).
-> - `planned (#N)` — not implemented; the named roadmap issue delivers it (notably packaging #13).
+> - `shipped (Wave 6, #13)` — package distribution, strict config-file support, operator docs, and release workflow.
+> - `planned (#N)` — not implemented; the named roadmap issue delivers it.
 >
 > Related documents: [`./architecture.md`](./architecture.md) owns components, process ownership,
 > and lifecycle. [`./protocols.md`](./protocols.md) owns frames and correlation channels.
