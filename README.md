@@ -206,7 +206,7 @@ before every spawn):
 
 | Component    | Supported | Notes                                                         |
 | ------------ | --------- | ------------------------------------------------------------- |
-| gentle-shell | >= 5.2.1  | verified with 5.2.1-1.10.0 and 5.3.0-1.10.0                   |
+| gentle-shell | >= 5.2.1  | verified 5.2.1/5.3.0; live smoke passed on 5.4.0 (pi 1.10.0)  |
 | pi           | >= 1.2.0  | matches the launcher's own `MIN_PI_VERSION`; `pi: null` fails |
 
 Both ranges are floors with no upper ceiling. An unrecognized CLI payload is reported as
@@ -217,8 +217,11 @@ unknown, never assumed compatible.
 Configuration comes from an optional strict JSON config file plus environment variables.
 Select the file with `--config <path>` / `--config=<path>` or `GENTLE_MCP_CONFIG`; the CLI option
 wins when both are present, and a relative path resolves from the current directory. Environment
-variables override individual file values. Invalid values stop startup with an error naming the
-source, field or variable, and accepted values; there are no silent fallbacks. Unknown fields,
+variables override individual file values, except that a blank `GENTLE_MCP_WORKSPACE_ROOTS`
+falls back to config-file roots (or an empty list, which startup refuses when neither source sets
+a root); other present-but-blank or invalid values are errors. Invalid values stop startup with
+an error naming the source, field or variable, and accepted values; there are no silent
+fallbacks. Unknown fields,
 wrong types, relative workspace roots, out-of-range limits, and malformed JSON are rejected.
 Start from [`examples/gentle-mcp.config.json`](examples/gentle-mcp.config.json), which includes
 the executable path, absolute workspace allowlist, every resource/timeout limit, log level, and

@@ -11,10 +11,10 @@ see [`./mcp-tools.md`](./mcp-tools.md).
 - **pnpm 12** for source builds; the lockfile is frozen with `pnpm install --frozen-lockfile`.
 - A supported **Gentle Shell** executable on `PATH` or an absolute path in `gentleShellBin`:
 
-  | Component    | Supported floor | Verified reference | Notes                                   |
-  | ------------ | --------------- | ------------------ | --------------------------------------- |
-  | gentle-shell | `>= 5.2.1`      | `5.3.0`            | launcher/report schema checked at spawn |
-  | pi           | `>= 1.2.0`      | `1.10.0`           | missing/older Pi fails the version gate |
+  | Component    | Supported floor | Verified reference | Notes                                                                                           |
+  | ------------ | --------------- | ------------------ | ----------------------------------------------------------------------------------------------- |
+  | gentle-shell | `>= 5.2.1`      | `5.3.0` / `5.4.0`  | launcher/report schema checked at spawn; live smoke verified version/session lifecycle on 5.4.0 |
+  | pi           | `>= 1.2.0`      | `1.10.0`           | missing/older Pi fails the version gate; live smoke verified pi 1.10.0                          |
 
 The version probe runs `gentle-shell --version --json` and accepts only the
 `gentle-shell.version/v1` report. A missing, foreign, or unparseable report is reported as
@@ -96,7 +96,9 @@ Startup health checks that every prerequisite is usable before claiming success:
 Configuration comes from an optional **strict JSON config file** plus environment variables.
 Select the file with `--config` (wins) or `GENTLE_MCP_CONFIG`; a relative path resolves from the
 current working directory. Environment variables override individual file values; file values
-override the safe defaults. Unknown fields, wrong types, relative workspace roots, out-of-range
+override the safe defaults. A blank `GENTLE_MCP_WORKSPACE_ROOTS` falls back to config-file roots
+(or an empty list, which startup refuses when neither source sets a root); other present-but-blank
+or invalid values stop startup. Unknown fields, wrong types, relative workspace roots, out-of-range
 limits, malformed JSON, and any attempt to change the fixed environment policy are startup errors
 naming the source and field. There are no silent fallbacks.
 
@@ -316,6 +318,12 @@ unknown.
 - **Rollback:** keep the previous verified tarball/checksum and install it the same way. Session
   children are process-local and are not migrated across server restarts; close or recreate
   sessions after switching versions.
+- **Verification evidence:** [`./testing.md`](./testing.md) records the local integration tests
+  for the release scripts, release-notes extraction, idempotent publish commands with a stub
+  `gh`, deterministic packing, and the clean-package install check. PR CI on GitHub Actions
+  verifies the frozen install and format/lint/typecheck/test/build gates; the tag-triggered
+  release workflow itself is not run on pull requests to avoid publishing an unintended production
+  release.
 
 ## 9. Security, limits, and non-goals
 
