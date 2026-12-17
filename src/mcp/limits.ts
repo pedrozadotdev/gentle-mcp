@@ -38,6 +38,9 @@ export class ToolLimitError extends Error {
   }
 }
 
+/** Default bound on live per-tool token buckets held by one limiter. */
+export const DEFAULT_MAX_LIMITER_BUCKETS = 128;
+
 /** Construction options for a tool limiter; absent fields use safe defaults. */
 export interface ToolLimiterOptions {
   /** Largest UTF-8 JSON tool input accepted before the handler runs. */
@@ -48,6 +51,8 @@ export interface ToolLimiterOptions {
   readonly maxConcurrentRequests?: number;
   /** Token-bucket rate per tool name, in requests per second. */
   readonly requestsPerSecond?: number;
+  /** Maximum live per-tool token buckets; oldest buckets are evicted first. */
+  readonly maxBuckets?: number;
   /** Injectable clock for rate-limit tests. */
   readonly now?: () => number;
 }
@@ -60,6 +65,8 @@ export interface ToolLimiter {
   begin(toolName: string, args: unknown): () => void;
   /** Refuses a result that would exceed the configured response byte cap. */
   checkResponse(toolName: string, result: unknown): void;
+  /** Number of live per-tool token buckets currently retained (bounded by maxBuckets). */
+  bucketCount(): number;
 }
 
 function requirePositiveInteger(value: number, name: string): number {
@@ -107,6 +114,10 @@ export function createToolLimiter(options: ToolLimiterOptions = {}): ToolLimiter
     options.requestsPerSecond ?? DEFAULT_LIMITS.maxRequestsPerSecond,
     'requestsPerSecond',
   );
+  const maxBuckets = requirePositiveInteger(
+    options.maxBuckets ?? DEFAULT_MAX_LIMITER_BUCKETS,
+    'maxBuckets',
+  );
   const now = options.now ?? (() => Date.now());
   const buckets = new Map<string, Bucket>();
   let inFlight = 0;
@@ -115,7 +126,15 @@ export function createToolLimiter(options: ToolLimiterOptions = {}): ToolLimiter
     const current = now();
     const existing = buckets.get(toolName);
     const bucket = existing ?? { tokens: requestsPerSecond, updatedAt: current };
-    if (!existing) {
+    if (existing) {
+      // Refresh insertion order so the least-recently-used bucket is evicted.
+      buckets.delete(toolName);
+      buckets.set(toolName, bucket);
+    } else {
+      if (buckets.size >= maxBuckets) {
+        const oldest = buckets.keys().next().value;
+        if (oldest !== undefined) buckets.delete(oldest);
+      }
       buckets.set(toolName, bucket);
     }
     const elapsed = Math.max(0, current - bucket.updatedAt);
@@ -198,6 +217,10 @@ export function createToolLimiter(options: ToolLimiterOptions = {}): ToolLimiter
           ...(responseBytes === null ? {} : { actual: responseBytes }),
         });
       }
+    },
+
+    bucketCount(): number {
+      return buckets.size;
     },
   };
 }

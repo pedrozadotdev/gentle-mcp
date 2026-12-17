@@ -189,10 +189,11 @@ stdin and reads a child's stdout. These two rules are what keep the two protocol
   session.
 - The child command line is fixed at `gentle-shell --mode rpc`. Tool input, prompts, and client
   data are never interpolated into the command line or argv.
-- The child environment is assembled by `src/config.ts` from an allow/deny-filtered allow-list and
+- The child environment is assembled by `src/config.ts` from an explicit, case-insensitive
+  allow-list (no provider-prefix matching; deny wins) applied to host and transport snapshots, and
   includes `GENTLE_SHELL_INTERACTIVE_HOST=1` only for managed RPC sessions (S6); the probe receives
-  no flag. The flag is a capability flag, not authentication; see [`./security.md`](./security.md)
-  §3 and §5.4.
+  no flag and no MCP caller can supply an environment value. The flag is a capability flag, not
+  authentication; see [`./security.md`](./security.md) §3 and §5.4.
 - The child's working directory is the canonical workspace root of its session.
 - The session manager is the only component allowed to create or destroy children. Tools request
   session operations; they never call `spawn` or signal a pid themselves.
@@ -634,8 +635,9 @@ The shipped transport defaults (paths relative to `src/transport/`):
   issues it ships in `src/rpc/` (#4) and returns `accepted` for exactly that reason.
 - When a transport write is aborted or times out and the transport is unhealthy, the server may
   escalate to session termination: close stdin, wait a bounded grace period, send `SIGTERM`, wait a
-  second bounded grace period, then `SIGKILL` (POSIX process group or Windows `taskkill /T /F`)
-  `shipped (Wave 5, #11)`. The child handle is then closed and its exit status recorded. The
+  second bounded grace period, then `SIGKILL` (POSIX process group, or Windows
+  `%SystemRoot%\System32\taskkill.exe /PID <pid> /T /F` with `shell: false` and direct-child
+  fallback) `shipped (Wave 5, #11)`. The child handle is then closed and its exit status recorded. The
   transport durations ship with the transport plane (§8.1).
 - Process termination is a lifecycle action owned by the session manager. No tool, and no rpc
   client, may signal a pid.

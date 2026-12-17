@@ -36,6 +36,13 @@ vi.mock('node:child_process', async (importOriginal) => {
 const FIXTURE = fileURLToPath(new URL('./fixtures/fake-version-probe.mjs', import.meta.url));
 const created: string[] = [];
 
+/** Runs the Node fixture explicitly so the same script works on Windows too. */
+const spawnNodeFixture: SpawnFunction = (executable, args, options) =>
+  nodeSpawn(process.execPath, [executable, ...args], {
+    ...options,
+    stdio: [...options.stdio],
+  });
+
 async function probe(
   mode: string,
   overrides: Partial<VersionProbeOptions> = {},
@@ -45,8 +52,9 @@ async function probe(
   const argvFile = join(directory, 'argv.json');
   const result = await probeShellVersion({
     executable: FIXTURE,
-    env: { ANTHROPIC_PROBE_MODE: mode, ANTHROPIC_PROBE_ARGV_FILE: argvFile },
+    env: { ANTHROPIC_API_KEY: mode, OPENAI_API_KEY: argvFile },
     timeoutMs: 5_000,
+    ...(process.platform === 'win32' ? { spawn: spawnNodeFixture } : {}),
     ...overrides,
   });
   return { result, argvFile };
@@ -174,7 +182,7 @@ describe('probeShellVersion', () => {
     const children: ChildProcess[] = [];
     const closed: Promise<unknown>[] = [];
     const spawnSeam: SpawnFunction = (executable, args, options) => {
-      const child = nodeSpawn(executable, [...args], { ...options, stdio: [...options.stdio] });
+      const child = spawnNodeFixture(executable, args, options);
       children.push(child);
       closed.push(new Promise((resolve) => child.once('close', resolve)));
       return child;
@@ -196,7 +204,7 @@ describe('probeShellVersion', () => {
     const spawnSeam: SpawnFunction = (executable, args, options) => {
       seen = options.env;
       seenOptions = options;
-      return nodeSpawn(executable, [...args], { ...options, stdio: [...options.stdio] });
+      return spawnNodeFixture(executable, args, options);
     };
 
     const { result } = await probe('ok', {
@@ -205,31 +213,44 @@ describe('probeShellVersion', () => {
         SECRET_TOKEN: 'host-secret',
         NODE_OPTIONS: '--require ./evil.cjs',
         GENTLE_SHELL_INTERACTIVE_HOST: '1',
-        ANTHROPIC_PROBE_MODE: 'ok',
+        ANTHROPIC_API_KEY: 'ok',
+        OPENAI_UNEXPECTED_SECRET: 'must-not-pass',
       },
       spawn: spawnSeam,
     });
 
     expect(verdictOf(result).kind).toBe('compatible');
-    expect(seen['ANTHROPIC_PROBE_MODE']).toBe('ok');
+    expect(seen['ANTHROPIC_API_KEY']).toBe('ok');
     expect(seen['PATH']).toBe(process.env.PATH);
     expect(seen).not.toHaveProperty('SECRET_TOKEN');
     expect(seen).not.toHaveProperty('NODE_OPTIONS');
     expect(seen).not.toHaveProperty('GENTLE_SHELL_INTERACTIVE_HOST');
+    expect(seen).not.toHaveProperty('OPENAI_UNEXPECTED_SECRET');
     expect(seenOptions?.shell).toBe(false);
     // The test injects a spawn seam, so the probe must not claim a process group.
     expect(seenOptions?.detached).toBe(false);
   });
 
-  it('bounds the payload instead of truncating it into a verdict', async () => {
+  it('bounds the payload instead of truncating it into a verdict and reaps the child', async () => {
+    const children: ChildProcess[] = [];
+    const closed: Promise<unknown>[] = [];
+    const spawnSeam: SpawnFunction = (executable, args, options) => {
+      const child = spawnNodeFixture(executable, args, options);
+      children.push(child);
+      closed.push(new Promise((resolve) => child.once('close', resolve)));
+      return child;
+    };
     const { result } = await probe('flood', {
       maxOutputBytes: 1_024,
-      env: { ANTHROPIC_PROBE_MODE: 'flood', ANTHROPIC_PROBE_FLOOD_BYTES: '65536' },
+      env: { ANTHROPIC_API_KEY: 'flood', GEMINI_API_KEY: '65536' },
+      spawn: spawnSeam,
     });
 
     expect(failureOf(result)).toEqual({
       code: 'probe_output_too_large',
       reason: 'the version probe wrote more than 1024 bytes to stdout',
     });
+    expect(children).toHaveLength(1);
+    await expect(closed[0]).resolves.toBeDefined();
   });
 });

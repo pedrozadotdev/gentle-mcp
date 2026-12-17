@@ -170,14 +170,18 @@ unknown, never assumed compatible.
 The server reads these environment variables at startup. Invalid values stop startup with an
 error naming the variable and the accepted values; there are no silent fallbacks.
 
-Managed children receive a filtered environment assembled by `src/config.ts` from the host
-variables: shell basics (`PATH`, `HOME`, temp directories, locale, terminal and XDG settings,
-Windows process essentials), explicitly named provider/auth variables, and
-`GENTLE_SHELL_INTERACTIVE_HOST=1` forced onto RPC children (never inherited from the host, and
-omitted from the non-RPC version probe). Everything else is dropped, including arbitrary host
-secrets, `NODE_OPTIONS`, loader variables (`LD_PRELOAD`, `DYLD_*`), shell startup hooks, and any
-`GENTLE_MCP_*` setting. The operator decides which provider credentials the children may use by
-deciding which variables exist in the server's own environment.
+Managed children receive a filtered environment assembled by `src/config.ts` from an explicit,
+case-insensitive allow-list: shell basics (`PATH`, `HOME`, temp directories, standard locale,
+terminal and XDG settings, Windows process essentials), the exact provider/auth variables Gentle
+Shell actually reads (no broad provider-prefix matching; unexpected siblings sharing a provider
+prefix are dropped), and `GENTLE_SHELL_INTERACTIVE_HOST=1` forced onto RPC children (never
+inherited from the host, and omitted from the non-RPC version probe). The deny list wins and drops
+arbitrary host secrets, `NODE_*`/`LD_*`/`DYLD_*` loader/runtime variables, shell startup hooks, any
+`GENTLE_MCP_*`/`GENTLE_SHELL_*` setting, and provider-prefixed unsafe switches such as
+`AWS_BEDROCK_SKIP_AUTH`. Environment snapshots passed to the transport or probe are filtered through
+the same policy; the legacy arbitrary `TransportOptions.env` override is rejected. The operator
+decides which provider credentials the children may use by deciding which variables exist in the
+server's own environment.
 
 `src/sessions/` consumes `GENTLE_SHELL_BIN` and `GENTLE_MCP_WORKSPACE_ROOTS` through its
 constructor and fails closed: an empty root list opens no workspace at all, and a root that does

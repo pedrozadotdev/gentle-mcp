@@ -188,6 +188,36 @@ describe('ProcessTransport spawn', () => {
     expect(extraProbe).toMatchObject({ data: { argv: ['--mode', 'rpc', '--extra'] } });
   });
 
+  it('filters an environment snapshot through the explicit allow-list and forces the RPC flag', async () => {
+    const plain = createHarness({
+      environment: {
+        PATH: process.env.PATH,
+        LANG: 'snapshot-locale',
+        OPENAI_API_KEY: 'sk-allowed-provider-key',
+        OPENAI_UNEXPECTED_SECRET: 'must-not-reach-child',
+        AWS_BEDROCK_SKIP_AUTH: '1',
+        SECRET_TOKEN: 'host-secret',
+        NODE_OPTIONS: '--require ./evil.cjs',
+        GENTLE_MCP_LOG_LEVEL: 'debug',
+        [INTERACTIVE_HOST_ENV]: '0',
+      },
+    });
+    await plain.transport.start();
+    const probe = await plain.transport.request({ id: 'snapshot-probe', type: 'probe' });
+
+    expect(probe).toMatchObject({
+      data: {
+        interactive: '1',
+        locale: 'snapshot-locale',
+        openaiKey: 'sk-allowed-provider-key',
+        openaiUnexpected: null,
+        awsSkipAuth: null,
+        secret: null,
+        nodeOptions: null,
+      },
+    });
+  });
+
   it('spawns directly without a shell and keeps hostile prompt text out of argv', async () => {
     const seen: {
       executable?: string;

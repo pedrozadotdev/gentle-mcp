@@ -149,6 +149,9 @@ function handle(command) {
         locale: process.env.LANG ?? null,
         secret: process.env.SECRET_TOKEN ?? null,
         nodeOptions: process.env.NODE_OPTIONS ?? null,
+        openaiKey: process.env.OPENAI_API_KEY ?? null,
+        openaiUnexpected: process.env.OPENAI_UNEXPECTED_SECRET ?? null,
+        awsSkipAuth: process.env.AWS_BEDROCK_SKIP_AUTH ?? null,
       });
       return;
 

@@ -6,7 +6,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createRedactor } from '../src/diagnostics.js';
 import { SessionError } from '../src/sessions/errors.js';
 import { toToolErrorBody, toolErrorResult } from '../src/mcp/errors.js';
-import { ToolLimitError, createToolLimiter, type ToolLimiterOptions } from '../src/mcp/limits.js';
+import {
+  DEFAULT_MAX_LIMITER_BUCKETS,
+  ToolLimitError,
+  createToolLimiter,
+  type ToolLimiterOptions,
+} from '../src/mcp/limits.js';
 import { createGentleMcpServer } from '../src/mcp/server.js';
 import type { SessionRuntimeRegistry } from '../src/mcp/runtime.js';
 
@@ -152,12 +157,46 @@ describe('createToolLimiter', () => {
     );
   });
 
+  it('bounds token-bucket state for arbitrary tool names and evicts least-recently-used tools', () => {
+    const limiter = createToolLimiter({ requestsPerSecond: 1, maxBuckets: 4 });
+
+    for (let index = 0; index < 1_000; index += 1) {
+      limiter.begin(`untrusted_${index}`, {})();
+    }
+
+    expect(limiter.bucketCount()).toBe(4);
+    expect(() => limiter.begin('untrusted_999', {})).toThrow(
+      expect.objectContaining({ code: 'rate_limited' }),
+    );
+    const revived = limiter.begin('untrusted_0', {});
+    revived();
+    expect(limiter.bucketCount()).toBe(4);
+  });
+
+  it('applies the default bucket bound and does not create buckets for rejected inputs', () => {
+    const defaultBound = createToolLimiter({ requestsPerSecond: 100 });
+    for (let index = 0; index < 2_000; index += 1) {
+      defaultBound.begin(`arbitrary_${index}`, {})();
+    }
+    expect(defaultBound.bucketCount()).toBeLessThanOrEqual(DEFAULT_MAX_LIMITER_BUCKETS);
+
+    const checkedOnly = createToolLimiter({ maxInputBytes: 20, maxBuckets: 2 });
+    for (let index = 0; index < 100; index += 1) {
+      checkedOnly.checkInput(`checked_${index}`, { ok: 1 });
+    }
+    expect(() => checkedOnly.checkInput('oversized', { message: 'x'.repeat(40) })).toThrow(
+      expect.objectContaining({ code: 'input_too_large' }),
+    );
+    expect(checkedOnly.bucketCount()).toBe(0);
+  });
+
   it('validates its options instead of accepting an unusable bound', () => {
     for (const bad of [0, -1, 1.5, Number.NaN]) {
       expect(() => createToolLimiter({ maxInputBytes: bad })).toThrow(TypeError);
       expect(() => createToolLimiter({ maxResponseBytes: bad })).toThrow(TypeError);
       expect(() => createToolLimiter({ maxConcurrentRequests: bad })).toThrow(TypeError);
       expect(() => createToolLimiter({ requestsPerSecond: bad })).toThrow(TypeError);
+      expect(() => createToolLimiter({ maxBuckets: bad })).toThrow(TypeError);
     }
   });
 });

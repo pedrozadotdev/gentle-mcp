@@ -368,13 +368,15 @@ const INTERACTIVE_HOST_ENV_VALUE = '1';
 /**
  * Host variables a managed child may inherit, case-insensitively.
  *
- * The list covers a working shell environment (PATH, HOME, temp directories,
- * locale, terminal metadata, XDG locations), Windows process essentials, and
- * the exact provider tokens some providers read by name. Anything not listed is
- * dropped, so arbitrary host secrets (database URLs, cloud service tokens,
- * unrelated API keys) never reach a child.
+ * The list is explicit rather than prefix-based: a working shell environment
+ * (PATH, HOME, temp directories, locale, terminal metadata, XDG locations),
+ * Windows process essentials, GitHub tokens used by delegated git operations,
+ * and only the provider/auth variables Gentle Shell actually reads. Anything
+ * not listed is dropped, so arbitrary host secrets (database URLs, unrelated
+ * cloud tokens, suffix-sharing credentials) never reach a child.
  */
 const ALLOWED_ENV_NAMES: ReadonlySet<string> = new Set([
+  // Shell, locale, terminal and platform basics.
   'PATH',
   'HOME',
   'USER',
@@ -386,6 +388,19 @@ const ALLOWED_ENV_NAMES: ReadonlySet<string> = new Set([
   'TZ',
   'LANG',
   'LANGUAGE',
+  'LC_ALL',
+  'LC_COLLATE',
+  'LC_CTYPE',
+  'LC_MESSAGES',
+  'LC_MONETARY',
+  'LC_NUMERIC',
+  'LC_TIME',
+  'LC_PAPER',
+  'LC_NAME',
+  'LC_ADDRESS',
+  'LC_TELEPHONE',
+  'LC_MEASUREMENT',
+  'LC_IDENTIFICATION',
   'TERM',
   'COLORTERM',
   'NO_COLOR',
@@ -408,54 +423,107 @@ const ALLOWED_ENV_NAMES: ReadonlySet<string> = new Set([
   'PROGRAMDATA',
   'PROGRAMFILES',
   'PROGRAMFILES(X86)',
+  // GitHub credentials for delegated git-related work and Copilot auth.
   'GITHUB_TOKEN',
   'GH_TOKEN',
+  'COPILOT_GITHUB_TOKEN',
+  // Anthropic (API key, bearer token, OAuth, workload identity federation).
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_AUTH_TOKEN',
+  'ANTHROPIC_OAUTH_TOKEN',
+  'ANTHROPIC_FEDERATION_RULE_ID',
+  'ANTHROPIC_ORGANIZATION_ID',
+  'ANTHROPIC_SERVICE_ACCOUNT_ID',
+  'ANTHROPIC_IDENTITY_TOKEN_FILE',
+  'ANTHROPIC_WORKSPACE_ID',
+  // OpenAI and Azure OpenAI.
+  'OPENAI_API_KEY',
+  'AZURE_OPENAI_API_KEY',
+  'AZURE_OPENAI_BASE_URL',
+  'AZURE_OPENAI_RESOURCE_NAME',
+  'AZURE_OPENAI_API_VERSION',
+  'AZURE_OPENAI_DEPLOYMENT_NAME_MAP',
+  // Google Gemini and Vertex AI.
+  'GEMINI_API_KEY',
+  'GOOGLE_CLOUD_API_KEY',
+  'GOOGLE_APPLICATION_CREDENTIALS',
+  'GOOGLE_CLOUD_PROJECT',
+  'GCLOUD_PROJECT',
+  'GOOGLE_CLOUD_LOCATION',
+  // Amazon Bedrock and the standard AWS credential chain.
+  'AWS_PROFILE',
+  'AWS_ACCESS_KEY_ID',
+  'AWS_SECRET_ACCESS_KEY',
+  'AWS_SESSION_TOKEN',
+  'AWS_BEARER_TOKEN_BEDROCK',
+  'AWS_CONTAINER_CREDENTIALS_RELATIVE_URI',
+  'AWS_CONTAINER_CREDENTIALS_FULL_URI',
+  'AWS_WEB_IDENTITY_TOKEN_FILE',
+  'AWS_ROLE_ARN',
+  'AWS_ROLE_SESSION_NAME',
+  'AWS_REGION',
+  'AWS_DEFAULT_REGION',
+  'AWS_CONFIG_FILE',
+  'AWS_SHARED_CREDENTIALS_FILE',
+  // Other providers supported by Gentle Shell/Pi, one explicit variable each.
+  'OPENROUTER_API_KEY',
+  'GROQ_API_KEY',
+  'MISTRAL_API_KEY',
+  'XAI_API_KEY',
+  'DEEPSEEK_API_KEY',
+  'CEREBRAS_API_KEY',
+  'TOGETHER_API_KEY',
+  'FIREWORKS_API_KEY',
+  'HF_TOKEN',
+  'ANT_LING_API_KEY',
+  'NVIDIA_API_KEY',
+  'AI_GATEWAY_API_KEY',
+  'ZAI_API_KEY',
+  'ZAI_CODING_CN_API_KEY',
+  'OPENCODE_API_KEY',
+  'RADIUS_API_KEY',
+  'TYPESAFE_API_KEY',
+  'BASETEN_API_KEY',
+  'KIMI_API_KEY',
+  'META_API_KEY',
+  'MINIMAX_API_KEY',
+  'MINIMAX_CN_API_KEY',
+  'MOONSHOT_API_KEY',
+  'QWEN_TOKEN_PLAN_API_KEY',
+  'QWEN_TOKEN_PLAN_CN_API_KEY',
+  'QWEN_TOKEN_PLAN_TEAM_API_KEY',
+  'QWEN_TOKEN_PLAN_TEAM_CN_API_KEY',
+  'QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY',
+  'QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY',
+  'XIAOMI_API_KEY',
+  'XIAOMI_TOKEN_PLAN_CN_API_KEY',
+  'XIAOMI_TOKEN_PLAN_AMS_API_KEY',
+  'XIAOMI_TOKEN_PLAN_SGP_API_KEY',
+  // Cloudflare Workers AI / AI Gateway configuration.
+  'CLOUDFLARE_API_KEY',
+  'CLOUDFLARE_ACCOUNT_ID',
+  'CLOUDFLARE_GATEWAY_ID',
 ]);
 
 /**
- * Provider/auth prefixes that may pass from the operator environment.
- *
- * The operator explicitly provides these credentials to the server so Gentle
- * Shell can reach its model provider; they are allowed by name family and never
- * supplied by an MCP client.
- */
-const ALLOWED_ENV_PREFIXES: readonly string[] = [
-  'LC_',
-  'ANTHROPIC_',
-  'OPENAI_',
-  'AZURE_OPENAI_',
-  'GOOGLE_',
-  'GEMINI_',
-  'VERTEX_',
-  'OPENROUTER_',
-  'GROQ_',
-  'MISTRAL_',
-  'XAI_',
-  'DEEPSEEK_',
-  'CEREBRAS_',
-  'TOGETHER_',
-  'FIREWORKS_',
-  'COHERE_',
-  'PERPLEXITY_',
-  'HUGGINGFACE_',
-  'OLLAMA_',
-  'AWS_',
-  'CLAUDE_',
-];
-
-/**
- * Explicit deny list; deny wins over any allow entry or prefix.
+ * Explicit deny list; deny wins over any allow entry.
  *
  * These variables can change runtime behavior or inject a preloaded library or
  * shell startup file into a child, and the capability flag is never inherited.
+ * `AWS_BEDROCK_SKIP_AUTH` is a provider-prefixed unsafe runtime switch that must
+ * never pass even if a future allow entry were to name it.
  */
 const DENIED_ENV_NAMES: ReadonlySet<string> = new Set([
   'NODE_OPTIONS',
   'NODE_PATH',
   'LD_PRELOAD',
   'LD_LIBRARY_PATH',
+  'LD_AUDIT',
   'DYLD_INSERT_LIBRARIES',
   'DYLD_LIBRARY_PATH',
+  'DYLD_FALLBACK_LIBRARY_PATH',
+  'DYLD_FALLBACK_FRAMEWORK_PATH',
+  'DYLD_FRAMEWORK_PATH',
   'BASH_ENV',
   'ENV',
   'SHELLOPTS',
@@ -465,11 +533,20 @@ const DENIED_ENV_NAMES: ReadonlySet<string> = new Set([
   'GLOBIGNORE',
   'PS4',
   'PROMPT_COMMAND',
+  'AWS_BEDROCK_SKIP_AUTH',
   INTERACTIVE_HOST_ENV,
 ]);
 
-/** Prefixes that are always denied, even if an allow prefix could match. */
-const DENIED_ENV_PREFIXES: readonly string[] = ['GENTLE_MCP_', 'NPM_CONFIG_'];
+/** Prefixes that are always denied, even if an allow entry could match. */
+const DENIED_ENV_PREFIXES: readonly string[] = [
+  'NODE_',
+  'LD_',
+  'DYLD_',
+  'BASH_FUNC_',
+  'GENTLE_MCP_',
+  'GENTLE_SHELL_',
+  'NPM_CONFIG_',
+];
 
 /** True when `name` is on the child environment allow-list and not denied. */
 function isAllowedChildEnvName(name: string): boolean {
@@ -477,9 +554,7 @@ function isAllowedChildEnvName(name: string): boolean {
   if (DENIED_ENV_NAMES.has(key) || DENIED_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))) {
     return false;
   }
-  return (
-    ALLOWED_ENV_NAMES.has(key) || ALLOWED_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))
-  );
+  return ALLOWED_ENV_NAMES.has(key);
 }
 
 /** Options for {@link buildChildEnvironment}. */

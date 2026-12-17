@@ -407,6 +407,175 @@ describe('buildChildEnvironment', () => {
     expect(env).not.toHaveProperty('node_options');
     expect(env).not.toHaveProperty('Gentle_MCP_Log_Level');
   });
+
+  it('preserves explicit credentials for every supported provider', () => {
+    const credentials = [
+      'ANTHROPIC_API_KEY',
+      'ANTHROPIC_AUTH_TOKEN',
+      'ANTHROPIC_OAUTH_TOKEN',
+      'ANTHROPIC_FEDERATION_RULE_ID',
+      'ANTHROPIC_ORGANIZATION_ID',
+      'ANTHROPIC_SERVICE_ACCOUNT_ID',
+      'ANTHROPIC_IDENTITY_TOKEN_FILE',
+      'ANTHROPIC_WORKSPACE_ID',
+      'OPENAI_API_KEY',
+      'AZURE_OPENAI_API_KEY',
+      'AZURE_OPENAI_BASE_URL',
+      'AZURE_OPENAI_RESOURCE_NAME',
+      'AZURE_OPENAI_API_VERSION',
+      'AZURE_OPENAI_DEPLOYMENT_NAME_MAP',
+      'GEMINI_API_KEY',
+      'GOOGLE_CLOUD_API_KEY',
+      'GOOGLE_APPLICATION_CREDENTIALS',
+      'GOOGLE_CLOUD_PROJECT',
+      'GCLOUD_PROJECT',
+      'GOOGLE_CLOUD_LOCATION',
+      'AWS_PROFILE',
+      'AWS_ACCESS_KEY_ID',
+      'AWS_SECRET_ACCESS_KEY',
+      'AWS_SESSION_TOKEN',
+      'AWS_BEARER_TOKEN_BEDROCK',
+      'AWS_CONTAINER_CREDENTIALS_RELATIVE_URI',
+      'AWS_CONTAINER_CREDENTIALS_FULL_URI',
+      'AWS_WEB_IDENTITY_TOKEN_FILE',
+      'AWS_ROLE_ARN',
+      'AWS_ROLE_SESSION_NAME',
+      'AWS_REGION',
+      'AWS_DEFAULT_REGION',
+      'AWS_CONFIG_FILE',
+      'AWS_SHARED_CREDENTIALS_FILE',
+      'OPENROUTER_API_KEY',
+      'GROQ_API_KEY',
+      'MISTRAL_API_KEY',
+      'XAI_API_KEY',
+      'DEEPSEEK_API_KEY',
+      'CEREBRAS_API_KEY',
+      'TOGETHER_API_KEY',
+      'FIREWORKS_API_KEY',
+      'HF_TOKEN',
+      'COPILOT_GITHUB_TOKEN',
+      'ANT_LING_API_KEY',
+      'NVIDIA_API_KEY',
+      'AI_GATEWAY_API_KEY',
+      'ZAI_API_KEY',
+      'ZAI_CODING_CN_API_KEY',
+      'OPENCODE_API_KEY',
+      'RADIUS_API_KEY',
+      'TYPESAFE_API_KEY',
+      'BASETEN_API_KEY',
+      'KIMI_API_KEY',
+      'META_API_KEY',
+      'MINIMAX_API_KEY',
+      'MINIMAX_CN_API_KEY',
+      'MOONSHOT_API_KEY',
+      'QWEN_TOKEN_PLAN_API_KEY',
+      'QWEN_TOKEN_PLAN_CN_API_KEY',
+      'QWEN_TOKEN_PLAN_TEAM_API_KEY',
+      'QWEN_TOKEN_PLAN_TEAM_CN_API_KEY',
+      'QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY',
+      'QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY',
+      'XIAOMI_API_KEY',
+      'XIAOMI_TOKEN_PLAN_CN_API_KEY',
+      'XIAOMI_TOKEN_PLAN_AMS_API_KEY',
+      'XIAOMI_TOKEN_PLAN_SGP_API_KEY',
+      'CLOUDFLARE_API_KEY',
+      'CLOUDFLARE_ACCOUNT_ID',
+      'CLOUDFLARE_GATEWAY_ID',
+    ];
+    const input = Object.fromEntries(
+      credentials.map((name, index) => [name, `credential-${index}`]),
+    );
+
+    const env = buildChildEnvironment(input);
+
+    for (const name of credentials) {
+      expect(env[name], name).toBe(input[name]);
+    }
+  });
+
+  it('rejects unexpected variables that merely share a provider prefix', () => {
+    const input: Record<string, string> = {
+      ANTHROPIC_UNEXPECTED_SECRET: 'no',
+      OPENAI_UNEXPECTED_SECRET: 'no',
+      GOOGLE_UNEXPECTED_SECRET: 'no',
+      GEMINI_UNEXPECTED_SECRET: 'no',
+      VERTEX_UNEXPECTED_SECRET: 'no',
+      AWS_UNEXPECTED_SECRET: 'no',
+      AZURE_OPENAI_UNEXPECTED_SECRET: 'no',
+      OPENROUTER_UNEXPECTED_SECRET: 'no',
+      CLAUDE_AGENT_SDK: 'no',
+      COHERE_API_KEY: 'no',
+      PERPLEXITY_API_KEY: 'no',
+      OLLAMA_HOST: 'no',
+      HUGGINGFACE_API_KEY: 'no',
+      PATH: '/usr/bin',
+    };
+
+    expect(buildChildEnvironment(input)).toEqual({ PATH: '/usr/bin' });
+  });
+
+  it('denies provider-prefixed runtime switches and runtime/shell injection vectors case-insensitively', () => {
+    const input: Record<string, string> = {
+      PATH: '/usr/bin',
+      OPENAI_API_KEY: 'allowed',
+      AWS_BEDROCK_SKIP_AUTH: '1',
+      aws_bedrock_skip_auth: '1',
+      NODE_OPTIONS: '--require ./evil.cjs',
+      node_options: '--inspect',
+      NODE_PATH: '/evil',
+      LD_PRELOAD: '/evil.so',
+      ld_audit: '/evil.so',
+      DYLD_FALLBACK_LIBRARY_PATH: '/evil',
+      BASH_ENV: '/evil.sh',
+      'BASH_FUNC_foo%%': '() { evil; }',
+      GENTLE_MCP_WORKSPACE_ROOTS: '/',
+      gentle_mcp_log_level: 'debug',
+      GENTLE_SHELL_INTERACTIVE_HOST: '1',
+      gentle_shell_interactive_host: '1',
+      npm_config_registry: 'https://evil.example',
+    };
+
+    const env = buildChildEnvironment(input, { interactiveHost: true });
+
+    expect(env).toEqual({
+      PATH: '/usr/bin',
+      OPENAI_API_KEY: 'allowed',
+      [INTERACTIVE_HOST_ENV]: '1',
+    });
+  });
+
+  it('preserves the key case of allowed provider variables while denying mixed-case variants', () => {
+    const env = buildChildEnvironment({
+      openai_api_key: 'allowed-openai',
+      Anthropic_Auth_Token: 'allowed-anthropic',
+      aws_secret_access_key: 'allowed-aws',
+      HF_TOKEN: 'allowed-hf',
+      Openai_Extra_Secret: 'denied',
+      Aws_Bedrock_Skip_Auth: 'denied',
+      Node_Options: 'denied',
+    });
+
+    expect(env).toEqual({
+      openai_api_key: 'allowed-openai',
+      Anthropic_Auth_Token: 'allowed-anthropic',
+      aws_secret_access_key: 'allowed-aws',
+      HF_TOKEN: 'allowed-hf',
+    });
+  });
+
+  it('ignores inherited snapshot properties and never exposes the interactive flag to non-RPC callers', () => {
+    const inherited = Object.create({ OPENAI_API_KEY: 'inherited', PATH: '/inherited' });
+    inherited.SECRET_TOKEN = 'host-secret';
+    inherited[INTERACTIVE_HOST_ENV] = '1';
+
+    expect(buildChildEnvironment(inherited)).toEqual({});
+    expect(buildChildEnvironment({ OPENAI_API_KEY: 'allowed' }, { interactiveHost: true })).toEqual(
+      {
+        OPENAI_API_KEY: 'allowed',
+        [INTERACTIVE_HOST_ENV]: '1',
+      },
+    );
+  });
 });
 
 describe('isLevelEnabled', () => {
