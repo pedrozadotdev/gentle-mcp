@@ -218,6 +218,13 @@ function runRpc() {
   }
 
   function scriptedPrompt(command, scenario, tag) {
+    if (scenario === 'hang') {
+      // Stalls silently: no prompt response and no scripted record, so the
+      // caller's bounded command timeout yields an unknown outcome.
+      activityStatus = 'running';
+      return;
+    }
+
     if (scenario === 'crash') {
       const line = `${JSON.stringify({
         id: command.id,
