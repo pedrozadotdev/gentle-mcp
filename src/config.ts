@@ -138,6 +138,11 @@ export const DEFAULT_LIMITS: OperationalLimits = {
   maxRequestsPerSecond: 120,
 };
 
+/** Environment variables that configure resource limits, in documentation order. */
+export const LIMIT_VARIABLES: readonly string[] = (
+  Object.keys(DEFAULT_LIMITS) as (keyof OperationalLimits)[]
+).map((field) => CONFIG_VARIABLES[field]);
+
 /** Validated configuration of the gentle-mcp server. */
 export interface GentleMcpConfig {
   readonly gentleShellBin: string;

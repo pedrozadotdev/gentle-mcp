@@ -11,6 +11,7 @@ import {
   CONFIG_VARIABLES,
   DEFAULT_GENTLE_SHELL_BIN,
   DEFAULT_LOG_LEVEL,
+  LIMIT_VARIABLES,
   LOG_LEVELS,
 } from './config.js';
 import { SERVER_NAME } from './mcp/server.js';
@@ -62,10 +63,6 @@ export function renderToolNames(toolNames: readonly string[] = TOOL_NAMES): stri
 /** The usage text `--help` prints. */
 export function renderHelpText(version: string): string {
   const levels = LOG_LEVELS.join(' | ');
-  const nonLimitKeys = new Set(['gentleShellBin', 'logLevel', 'workspaceRoots']);
-  const limitVariables = Object.entries(CONFIG_VARIABLES)
-    .filter(([key]) => !nonLimitKeys.has(key))
-    .map(([, variable]) => variable);
   return `${SERVER_NAME} ${version}
 
 An MCP server that lets an MCP client drive Gentle Shell sessions over stdio.
@@ -84,7 +81,7 @@ Environment:
                               by the OS path list separator (":" on POSIX, ";"
                               on Windows). Startup is refused when it is unset.
   Resource limits (integers; defaults and ranges in README):
-${renderToolNames(limitVariables)}
+${renderToolNames(LIMIT_VARIABLES)}
 
 Tools:
 ${renderToolNames()}

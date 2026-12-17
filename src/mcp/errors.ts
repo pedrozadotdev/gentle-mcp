@@ -55,6 +55,7 @@ export interface ToolErrorBody {
 }
 
 const DEFAULT_REDACTOR = createRedactor();
+const MAX_ERROR_FIELD_CHARS = 512;
 
 /** The MCP error result, as the SDK expects it. */
 function errorResult(body: ToolErrorBody): CallToolResult {
@@ -69,20 +70,21 @@ function errorResult(body: ToolErrorBody): CallToolResult {
 function redactBody(body: ToolErrorBody, redactor: Redactor): ToolErrorBody {
   const bounded = (text: string, limit: number = MAX_DIAGNOSTIC_MESSAGE_CHARS): string =>
     truncateText(redactor.redactText(text), limit);
+  const field = (text: string): string => bounded(text, MAX_ERROR_FIELD_CHARS);
   return {
     ...body,
     message: bounded(body.message),
-    ...(body.sessionId === undefined ? {} : { sessionId: bounded(body.sessionId, 512) }),
-    ...(body.dialogId === undefined ? {} : { dialogId: bounded(body.dialogId, 512) }),
-    ...(body.method === undefined ? {} : { method: bounded(body.method, 512) }),
-    ...(body.remoteCode === undefined ? {} : { remoteCode: bounded(body.remoteCode, 512) }),
+    ...(body.sessionId === undefined ? {} : { sessionId: field(body.sessionId) }),
+    ...(body.dialogId === undefined ? {} : { dialogId: field(body.dialogId) }),
+    ...(body.method === undefined ? {} : { method: field(body.method) }),
+    ...(body.remoteCode === undefined ? {} : { remoteCode: field(body.remoteCode) }),
     ...(body.capabilities === undefined
       ? {}
       : {
           capabilities: {
             state: body.capabilities.state,
-            methods: body.capabilities.methods.map((method) => bounded(method, 512)),
-            events: body.capabilities.events.map((event) => bounded(event, 512)),
+            methods: body.capabilities.methods.map(field),
+            events: body.capabilities.events.map(field),
           },
         }),
   };

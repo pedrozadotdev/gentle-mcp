@@ -1061,6 +1061,34 @@ describe('ProcessTransport purity', () => {
     await transport.shutdown();
   });
 
+  it('emits CR-only stderr lines before a newline arrives', async () => {
+    const { transport, events } = createHarness();
+    await transport.start();
+
+    await transport.request({ id: 'cr-progress', type: 'stderr', text: 'loading\rready\r' });
+    await expect
+      .poll(() => events.flatMap((event) => (event.kind === 'stderr' ? [event.text] : [])).join(''))
+      .toContain('ready');
+
+    await transport.request({
+      id: 'cr-secret',
+      type: 'stderr',
+      text: 'password:\rhunter2\r',
+      split: true,
+      splitAt: Buffer.byteLength('password:\r', 'utf8'),
+    });
+    await expect
+      .poll(() => events.flatMap((event) => (event.kind === 'stderr' ? [event.text] : [])).join(''))
+      .toContain('password:');
+    const exposed = events
+      .flatMap((event) => (event.kind === 'stderr' ? [event.text] : []))
+      .join('');
+    expect(exposed).not.toContain('hunter2');
+    expect(transport.stderrTail().text).not.toContain('hunter2');
+
+    await transport.shutdown();
+  });
+
   it('redacts a secret split across stderr chunks and preserves split UTF-8', async () => {
     const { transport, events } = createHarness({
       environment: { PATH: process.env.PATH, SECRET_TOKEN: 'split-secret-value-123' },

@@ -936,13 +936,17 @@ export class ProcessTransport {
       return;
     }
 
-    if (!this.#stderrPending.endsWith('\n')) {
+    if (!/[\r\n]$/.test(this.#stderrPending)) {
       return;
     }
 
-    const lineStart = this.#stderrPending.lastIndexOf('\n', this.#stderrPending.length - 2) + 1;
+    const lineBreak = Math.max(
+      this.#stderrPending.lastIndexOf('\n', this.#stderrPending.length - 2),
+      this.#stderrPending.lastIndexOf('\r', this.#stderrPending.length - 2),
+    );
+    const lineStart = lineBreak + 1;
     const lastLine = this.#stderrPending.slice(lineStart);
-    const content = lastLine.replace(/\r?\n$/, '');
+    const content = lastLine.replace(/(?:\r\n|\r|\n)$/, '');
     if (/(?:[:=]|\bBearer|["']\s*:)\s*$/.test(content)) {
       if (lineStart > 0) {
         this.#emitStderrText(this.#stderrPending.slice(0, lineStart));
