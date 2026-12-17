@@ -86,6 +86,14 @@ describe('parseConfigFile', () => {
     expect(unknownLimit.message).toContain('unknown configuration field "maxSession"');
   });
 
+  it('reports the index of an invalid whitespace-padded workspace root', () => {
+    const error = captureConfigError(() =>
+      parseConfigFile(JSON.stringify({ workspaceRoots: ['rel/path'] }), SOURCE),
+    );
+    expect(error.variable).toBe(`${SOURCE} (workspaceRoots[0])`);
+    expect(error.message).toContain('entry "rel/path" is not an absolute path');
+  });
+
   it('rejects wrong types, empty executable, relative roots, and invalid levels', () => {
     for (const [field, value] of [
       ['gentleShellBin', '   '],

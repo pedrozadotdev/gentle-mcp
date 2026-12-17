@@ -19,7 +19,7 @@
  * `src/cli.ts`, and the shutdown controller lives in `src/mcp/shutdown.ts`, so both
  * are covered by tests instead of only by a manual run.
  */
-import { readFileSync, statSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -66,6 +66,38 @@ function messageOf(error: unknown): string {
 /** The largest config file accepted at startup (1 MiB). */
 const MAX_CONFIG_FILE_BYTES = 1_048_576;
 
+/** Reads a regular file from one descriptor with an explicit byte ceiling. */
+function readBoundedConfigFile(path: string): string {
+  const fd = openSync(path, 'r');
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile()) {
+      throw new Error('not a regular file');
+    }
+    if (info.size > MAX_CONFIG_FILE_BYTES) {
+      throw new Error(`file is larger than ${MAX_CONFIG_FILE_BYTES} bytes`);
+    }
+    const chunks: Buffer[] = [];
+    const buffer = Buffer.alloc(16_384);
+    let total = 0;
+    for (;;) {
+      const remaining = MAX_CONFIG_FILE_BYTES + 1 - total;
+      const bytes = readSync(fd, buffer, 0, Math.min(buffer.length, remaining), null);
+      if (bytes === 0) {
+        break;
+      }
+      total += bytes;
+      if (total > MAX_CONFIG_FILE_BYTES) {
+        throw new Error(`file is larger than ${MAX_CONFIG_FILE_BYTES} bytes`);
+      }
+      chunks.push(Buffer.from(buffer.subarray(0, bytes)));
+    }
+    return Buffer.concat(chunks).toString('utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /** Reads and parses the selected config file, or reports the failure on stderr. */
 function readConfigFile(configPath: string): ConfigFileValues | null {
   const trimmed = configPath.trim();
@@ -77,14 +109,7 @@ function readConfigFile(configPath: string): ConfigFileValues | null {
   const displaySource = describeArgument(absolute);
   let content: string;
   try {
-    const info = statSync(absolute);
-    if (!info.isFile()) {
-      throw new Error('not a regular file');
-    }
-    if (info.size > MAX_CONFIG_FILE_BYTES) {
-      throw new Error(`file is larger than ${MAX_CONFIG_FILE_BYTES} bytes`);
-    }
-    content = readFileSync(absolute, 'utf8');
+    content = readBoundedConfigFile(absolute);
   } catch (error) {
     log(
       'error',

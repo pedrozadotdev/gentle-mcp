@@ -303,15 +303,15 @@ function workspaceRootKey(root: string): string {
 
 function collectWorkspaceRoots(
   entries: readonly string[],
-  invalid: (entry: string) => ConfigError,
+  invalid: (entry: string, index: number) => ConfigError,
 ): readonly string[] {
   const roots: string[] = [];
   const seen = new Set<string>();
 
-  for (const entry of entries) {
+  for (const [index, entry] of entries.entries()) {
     const trimmed = entry.trim();
     if (!isAbsolute(trimmed)) {
-      throw invalid(trimmed);
+      throw invalid(trimmed, index);
     }
     const key = workspaceRootKey(trimmed);
     if (!seen.has(key)) {
@@ -648,6 +648,12 @@ const CONFIG_FILE_FIELDS = [
 
 const ENVIRONMENT_POLICY_FIELDS = ['mode', 'providerCredentials', 'interactiveHost'] as const;
 
+const EXPECTED_ENVIRONMENT_POLICY: EnvironmentPolicyDeclaration = {
+  mode: 'allowlist',
+  providerCredentials: 'host-environment',
+  interactiveHost: 'forced-rpc',
+};
+
 /** True for a plain JSON object, not an array or null. */
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -759,8 +765,7 @@ function parseConfigFileWorkspaceRoots(source: string, value: unknown): readonly
     }
     entries.push(entry);
   }
-  return collectWorkspaceRoots(entries, (entry) => {
-    const index = entries.indexOf(entry);
+  return collectWorkspaceRoots(entries, (entry, index) => {
     return configFileError(
       source,
       `workspaceRoots[${index}]`,
@@ -827,32 +832,27 @@ function parseConfigFileEnvironmentPolicy(
     ENVIRONMENT_POLICY_FIELDS,
     ENVIRONMENT_POLICY_FIELDS.join(', '),
   );
-  const expected: EnvironmentPolicyDeclaration = {
-    mode: 'allowlist',
-    providerCredentials: 'host-environment',
-    interactiveHost: 'forced-rpc',
-  };
   for (const field of ENVIRONMENT_POLICY_FIELDS) {
     if (!Object.hasOwn(value, field)) {
       throw configFileError(
         source,
         `environmentPolicy.${field}`,
         `missing required environment policy field ${JSON.stringify(field)}`,
-        JSON.stringify(expected[field]),
+        JSON.stringify(EXPECTED_ENVIRONMENT_POLICY[field]),
         undefined,
       );
     }
-    if (value[field] !== expected[field]) {
+    if (value[field] !== EXPECTED_ENVIRONMENT_POLICY[field]) {
       throw configFileError(
         source,
         `environmentPolicy.${field}`,
         `value ${previewValue(value[field])} does not match the shipped allow-list policy`,
-        JSON.stringify(expected[field]),
+        JSON.stringify(EXPECTED_ENVIRONMENT_POLICY[field]),
         value[field],
       );
     }
   }
-  return expected;
+  return EXPECTED_ENVIRONMENT_POLICY;
 }
 
 /**
@@ -924,18 +924,13 @@ function assertEnvironmentPolicy(policy: EnvironmentPolicyDeclaration | undefine
   if (policy === undefined) {
     return;
   }
-  const expected: EnvironmentPolicyDeclaration = {
-    mode: 'allowlist',
-    providerCredentials: 'host-environment',
-    interactiveHost: 'forced-rpc',
-  };
   for (const field of ENVIRONMENT_POLICY_FIELDS) {
-    if (policy[field] !== expected[field]) {
+    if (policy[field] !== EXPECTED_ENVIRONMENT_POLICY[field]) {
       throw new ConfigError({
         code: 'invalid-config-file',
         variable: `environmentPolicy.${field}`,
         value: previewValue(policy[field]),
-        accepted: JSON.stringify(expected[field]),
+        accepted: JSON.stringify(EXPECTED_ENVIRONMENT_POLICY[field]),
         detail: `value ${previewValue(policy[field])} does not match the shipped allow-list policy`,
       });
     }
