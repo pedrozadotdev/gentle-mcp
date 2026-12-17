@@ -65,6 +65,11 @@ Wave 1 session/process manager; Wave 4 MCP server.
 | T7 | S2, S3, S4 | delegated worker | 90516cc | done |
 | T8 | S2, S3, S4 | delegated worker | 72ec897 | done |
 | T9 | S2, S3, S4 | inline | ac8eb8a | done |
+| T10 | S2, S3, S4 | inline | a5d9469 | done |
+| T11 | S2, S3, S4 | inline | a5d9469 | done |
+| T12 | S2, S3, S4 | inline | a5d9469 | done |
+| T13 | S2, S3, S4 | inline | a5d9469 | done |
+| T14 | S2, S3, S4 | inline | a5d9469 + ODD log commit | done |
 
 ## Log
 
@@ -196,3 +201,163 @@ Whole-branch OCR pass on `main..HEAD` (authorized by the user's explicit request
 - `72ec897 fix(security): harden Windows termination and restore probe exports` (T8): restored public `PROBE_ARGS`, `DEFAULT_PROBE_TIMEOUT_MS`, `DEFAULT_PROBE_MAX_OUTPUT_BYTES` exports with sessions-barrel contract test; `windowsTaskkill` resolves only absolute `SystemRoot` paths and returns null/direct fallback when missing; version-probe `treeAllowed = options.spawn === undefined` so injected spawn seams receive direct-child signalling on Windows (no real taskkill with fake pid). Tests: process-tree/version-probe 21 tests.
 - `ac8eb8a fix(security): restore public exports and close limit accounting gaps` (T9): restored `LOG_LEVEL_RANK` and accepted-value description exports; restored transport-barrel `redactRawRecord`; `byteLength` treats `JSON.stringify` `undefined` as unserializable refusal; limiter messages sanitize/bound untrusted tool names via `describeArgument`; raw-handler unexpected failures now log through the `onUnexpected` sink; cap test covers 100-entry capability snapshots. Tests: config/jsonl/mcp-limits/servers full suite.
 - Verification after all fixes: `pnpm format:check`, `pnpm lint`, `pnpm typecheck`, `pnpm test` (**40 files / 720 tests**), `pnpm build`, `npx fallow audit --base main` exit 0 (warnings only: inherited complexity/duplication plus process-transport constructor and index main worsened line/complexity notes). No OCR confirmation pass run after the whole-branch pass; Windows-host run remains unavailable.
+
+### L10 — PR #25 final security hardening review (a5d9469)
+
+User request (verbatim):
+
+    # PR #25 — Final Security Hardening Review
+
+    Repository: `pedrozadotdev/gentle-mcp`
+
+    Branch: `issue-11`
+
+    Related issue: #11
+
+    Pull request: #25
+
+    Review the current implementation of PR #25 and address the remaining security hardening concerns below. Preserve the existing architecture and all accepted decisions from Issue #11.
+
+    Do not rewrite working components or introduce unnecessary abstractions.
+
+    ## 1. P1 — Strengthen the child environment allow-list
+
+    File: `src/config.ts`
+
+    The current provider allow-list relies on broad prefixes such as:
+
+    - `ANTHROPIC_`
+    - `OPENAI_`
+    - `GOOGLE_`
+    - `AWS_`
+    - `AZURE_OPENAI_`
+    - `GEMINI_`
+    - `VERTEX_`
+
+    Review every supported provider variable and identify which variables are actually required by Gentle Shell.
+
+    Replace broad prefix matching with explicit variable allow-lists wherever practical.
+
+    Requirements:
+
+    - Preserve all supported provider authentication capabilities.
+    - Preserve required shell and platform environment variables.
+    - Never inherit arbitrary host variables.
+    - Keep deny-wins semantics.
+    - Ensure `NODE_OPTIONS`, loader variables, shell startup hooks, `GENTLE_MCP_*`, and `GENTLE_SHELL_INTERACTIVE_HOST` remain protected.
+    - Ensure the interactive-host flag is only explicitly injected into managed RPC children.
+    - Do not allow an MCP caller to influence the child environment.
+
+    Add tests covering:
+    - Supported credentials for each provider.
+    - Unexpected variables sharing an allowed provider prefix.
+    - Denied variables matching an allowed provider prefix.
+    - Case-insensitive matching.
+    - The interactive-host flag for RPC children and version probes.
+    - Attempts to bypass the policy through environment snapshots.
+
+    Update `docs/security.md` to describe the resulting policy accurately.
+
+    ## 2. P1 — Workspace TOCTOU regression coverage
+
+    Files:
+    - `src/sessions/workspace.ts`
+    - `src/sessions/manager.ts`
+    - `test/managed-sessions.test.ts`
+
+    Review the complete workspace validation sequence.
+
+    The workspace must be validated against the canonical allow-list before probing and revalidated immediately before spawning the child.
+
+    Add tests for:
+    - A workspace symlink changing during the compatibility probe.
+    - A workspace being redirected outside the permitted roots.
+    - A workspace changing to a different canonical directory.
+    - No child being spawned after any failed revalidation.
+    - Shutdown being requested during the asynchronous probe.
+
+    Investigate whether stronger protections against symlink replacement between final validation and spawn are practical without compromising cross-platform compatibility.
+
+    Do not claim that a normal `realpath()` check makes validation and spawning atomic.
+
+    Document any residual TOCTOU limitation and the OS-level protections needed for stronger isolation.
+
+    ## 3. P2 — Bound rate-limiter state
+
+    File: `src/mcp/limits.ts`
+
+    The current token-bucket map has no eviction policy.
+
+    Although the registered MCP tool names are currently fixed, ensure that untrusted request names cannot cause unbounded limiter state.
+
+    Prefer validating requests against the registered tool surface or implementing an appropriate bounded lifecycle for bucket entries.
+
+    Add tests proving that arbitrary tool names cannot grow limiter state without bounds.
+
+    Preserve:
+    - Per-tool token buckets.
+    - Configurable request rate.
+    - Existing concurrency limits.
+    - Deterministic clock injection for tests.
+    - Correct token accounting when requests are refused.
+
+    ## 4. P2 — Verify Windows process termination
+
+    Files:
+    - `src/transport/process-tree.ts`
+    - `src/sessions/version-probe.ts`
+    - `test/process-tree.test.ts`
+    - Relevant CI workflow files.
+
+    Review Windows child-process termination and fallback behavior.
+
+    Verify:
+    - The executable path is derived from a trusted absolute SystemRoot.
+    - `taskkill` uses an argument vector and `shell: false`.
+    - A process tree cannot be targeted through an injected spawn seam.
+    - Failures to terminate the tree fall back safely to the direct child.
+    - Startup timeout and oversized probe output trigger cleanup.
+    - No child or descendant is left running after shutdown.
+
+    Ensure the actual Windows CI runner executes these tests. Mocks alone are not sufficient evidence of real-platform behavior.
+
+    ## 5. Full regression and documentation verification
+
+    After implementing the fixes:
+
+    Run:
+
+    - `pnpm format:check`
+    - `pnpm lint`
+    - `pnpm typecheck`
+    - `pnpm test`
+    - `pnpm build`
+    - `npx fallow audit --base main`
+
+    Run the relevant Windows CI tests and report their actual result.
+
+    Review `docs/security.md`, `README.md`, `docs/architecture.md`, and `docs/protocols.md` for consistency with the final implementation.
+
+    Do not claim tests passed unless they were actually executed.
+
+    ## 6. Final report
+
+    Provide:
+
+    1. Every finding addressed, with file and line references.
+    2. Any finding that cannot be fully eliminated, including the reason.
+    3. New tests and what security property each test establishes.
+    4. Complete verification results.
+    5. Updated commit SHA.
+
+    Do not merge the PR.
+
+    Keep the changes restricted to Issue #11. Do not implement Issue #12 or Issue #13 as part of this work.
+
+`a5d9469 fix(security): close final PR hardening review findings`
+
+- T10: `src/config.ts` replaced broad provider prefixes with explicit, case-insensitive provider/auth and configuration names (Anthropic API/bearer/OAuth/workload identity; OpenAI/Azure; Gemini/Vertex; AWS credential chain; Cloudflare; all other Pi-supported single-key providers; GitHub/Copilot tokens) and explicit shell/locale/platform names; removed `ALLOWED_ENV_PREFIXES`; deny-wins checks now cover `NODE_*`, `LD_*`, `DYLD_*`, `BASH_FUNC_*`, provider-prefixed `AWS_BEDROCK_SKIP_AUTH`, `GENTLE_MCP_*`, `GENTLE_SHELL_*`, and `npm_config_*`; `buildChildEnvironment` keeps snapshots unmutated and forces the interactive flag only when opted in. Tests cover every explicit provider variable, unexpected same-prefix variables, denied provider/runtime variants, case-insensitive match, non-RPC omission/RPC forcing, inherited snapshot properties, and transport/manager snapshot bypass attempts. `docs/security.md` §5.4, `README.md`, and `docs/architecture.md` updated.
+- T11: `src/sessions/manager.ts` revalidation sequence reviewed; `test/managed-sessions.test.ts` covers probe-time symlink retarget outside roots, retarget to a different canonical directory, reservation release/retry after failed revalidation, and shutdown winning during the async probe even when the workspace changes; all assert no child spawn. `docs/security.md` §5.1 now documents the residual path-check-to-spawn TOCTOU limitation and OS-level protections required for stronger isolation (no atomicity claim).
+- T12: `src/mcp/limits.ts` adds explicit `DEFAULT_MAX_LIMITER_BUCKETS = 128`, configurable `maxBuckets`, LRU eviction on insertion/touch, and `bucketCount()` observability. `test/mcp-limits.test.ts` proves arbitrary names stay bounded, LRU eviction revives old buckets, rejected inputs create no buckets, and option validation rejects unusable bounds; existing rate/concurrency/token-accounting tests unchanged. `docs/security.md` §7 updated.
+- T13: `.github/workflows/ci.yml` adds a real `windows-latest` job (Node 24) running typecheck and `pnpm exec vitest run test/process-tree.test.ts test/version-probe.test.ts`. `test/process-tree.test.ts` adds Windows-only real-process tests using `nodeSpawn(process.execPath, ...)`: actual `%SystemRoot%\System32\taskkill.exe /PID <pid> /T /F` kills a child plus descendant with no errors, and a missing taskkill path falls back to direct child termination. `test/version-probe.test.ts` runs the Node fixture through an explicit `process.execPath` seam on Windows; timeout and oversized-output tests assert child close/reap. Actual CI run `50069735650` (PR #25): `node 22` success, `node 24` success, `windows node 24` success; Windows job ran **23 tests passed** including the two real Windows process-tree tests (no skipped Windows tests).
+- T14 verification: local `pnpm format:check`, `pnpm lint`, `pnpm typecheck`, `pnpm test` (**40 files / 736 passed, 2 Windows-only skipped on Linux**), `pnpm build`, `npx fallow audit --base main` exit 0 (warnings only: inherited complexity/duplication and two worsened inherited notes). `docs/security.md`, `README.md`, `docs/architecture.md` updated; `docs/protocols.md` reviewed and consistent (no change needed). PR #25 updated, not merged.
