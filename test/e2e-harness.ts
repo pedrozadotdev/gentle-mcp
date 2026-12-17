@@ -217,7 +217,7 @@ export async function openE2eHarness(options: E2eHarnessOptions = {}): Promise<E
   ] as const;
 
   let sequence = 0;
-  let cleaned = false;
+  let pendingCleanup: Promise<void> | undefined;
 
   const callTool = async (
     name: string,
@@ -246,39 +246,46 @@ export async function openE2eHarness(options: E2eHarnessOptions = {}): Promise<E
   };
 
   const cleanup = async (): Promise<void> => {
-    if (cleaned) {
-      return;
-    }
-    let failure: unknown;
-    const remember = (error: unknown): void => {
-      if (failure === undefined) {
-        failure = error;
+    pendingCleanup ??= (async () => {
+      let failure: unknown;
+      const remember = (error: unknown): void => {
+        if (failure === undefined) {
+          failure = error;
+        }
+      };
+      try {
+        await openedClient.close();
+      } catch (error) {
+        remember(error);
       }
-    };
+      try {
+        await openedRegistry.dispose();
+      } catch (error) {
+        remember(error);
+      }
+      try {
+        await openedServer.close();
+      } catch (error) {
+        remember(error);
+      }
+      try {
+        await rm(root, { recursive: true, force: true });
+      } catch (error) {
+        remember(error);
+      }
+      if (failure !== undefined) {
+        throw failure;
+      }
+    })();
+    const attempt = pendingCleanup;
     try {
-      await openedClient.close();
+      await attempt;
     } catch (error) {
-      remember(error);
+      if (pendingCleanup === attempt) {
+        pendingCleanup = undefined;
+      }
+      throw error;
     }
-    try {
-      await openedRegistry.dispose();
-    } catch (error) {
-      remember(error);
-    }
-    try {
-      await openedServer.close();
-    } catch (error) {
-      remember(error);
-    }
-    try {
-      await rm(root, { recursive: true, force: true });
-    } catch (error) {
-      remember(error);
-    }
-    if (failure !== undefined) {
-      throw failure;
-    }
-    cleaned = true;
   };
 
   return {
