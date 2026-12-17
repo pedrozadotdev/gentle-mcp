@@ -211,8 +211,13 @@ them in the config file. A workspace-only environment configuration looks like:
 
 MCP clients that support `npx` can launch the local package tarball or source entry point; set
 `BROWSER`/`HOME`/provider credentials in the client's environment only if the child needs them.
-See [`../examples/sample-client.mjs`](../examples/sample-client.mjs) for a runnable protocol
-verification client that uses the MCP SDK over stdio.
+[`../examples/sample-client.mjs`](../examples/sample-client.mjs) is a runnable protocol
+verification client that uses the MCP SDK over stdio: `node examples/sample-client.mjs` runs the
+deterministic default against `dist/index.js` and the fake host fixture in a scratch temp workspace
+(no credentials or model calls; override the server entry with `GENTLE_MCP_SERVER_ENTRY`), and
+`GENTLE_MCP_SAMPLE_WORKSPACE=/absolute/path/to/workspace node examples/sample-client.mjs --live`
+uses `GENTLE_SHELL_BIN` (or `gentle-shell`) to verify version, session create/list/status/close
+without sending a prompt.
 
 ## 5. First task walkthrough
 
