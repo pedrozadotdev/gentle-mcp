@@ -62,6 +62,9 @@ Wave 1 session/process manager; Wave 4 MCP server.
 | T4 | S2, S3, S4 | inline | 0781eeb, e1e0cc4 | done |
 | T5 | S1, S2, S3, S4 | inline | 6a791c9 | done |
 | T6 | S2, S3, S4 | inline | b25044d | done |
+| T7 | S2, S3, S4 | delegated worker | 90516cc | done |
+| T8 | S2, S3, S4 | delegated worker | 72ec897 | done |
+| T9 | S2, S3, S4 | inline | ac8eb8a | done |
 
 ## Log
 
@@ -180,3 +183,16 @@ User request (verbatim):
 - T2 accepted low (CR-only stderr): `ProcessTransport.#flushStderrAvailable` now treats both `\r` and `\n` as line endings when deciding whether to hold or emit complete stderr lines, while retaining the credential-suffix holdback and batch redaction; new transport test proves CR-only progress lines emit before a newline and a split CR-terminated `password:\rhunter2\r` is redacted (not exposed in events/tail).
 - T2 accepted low (repeated 512): `src/mcp/errors.ts` now has one `MAX_ERROR_FIELD_CHARS` constant and shared `field` truncation helper for identifier and capability fields.
 - Verification: `pnpm test` 40 files / 703 tests pass; `pnpm format:check`, `pnpm lint`, `pnpm typecheck`, `pnpm build`, `npx fallow audit --base main` exit 0 (1 inherited complexity warning plus 5 inherited duplication clone groups remain excluded/non-blocking). OCR pass cap remains exhausted at 6 total passes; no new OCR pass run. Whole-branch OCR and Windows-host checks remain unavailable.
+
+### L9 — Whole-branch OCR rerun and fixes (90516cc, 72ec897, ac8eb8a)
+
+User request (verbatim):
+
+    Run OCR again
+
+Whole-branch OCR pass on `main..HEAD` (authorized by the user's explicit request after the 6-pass cap): 19 source files reviewed, **28m 36s**, **18 findings** (3 HIGH, 10 MEDIUM, 5 LOW), 12,070,035 tokens total. All 18 findings were verified against the code and fixed; none rejected. Fix commits:
+
+- `90516cc fix(security): harden redaction and stderr boundary handling` (T7): misdescribed env redaction comments; `HEADER_VALUE` now redacts to EOL so multi-pair `Cookie` headers cannot leak tails; `BEARER_TOKEN` runs before headers so `Authorization: Bearer` + newline + secret redacts; open-ended JSON/quoted/URL credential patterns handle unterminated values; `describeRecord` bounds redaction window and masks partial env-secret suffixes; `truncateText` adds fast path and allocation-free code-point scan; legacy `TransportOptions.env` is explicitly rejected instead of silently ignored; stderr redaction cut avoids splitting surrogate pairs, holds back at least `maxSecretLength` (partial secret holdback), uses CRLF-aware terminator length for credential-tail detection, and removes dead quote-colon alternative; error capability arrays capped at 32 entries per list with fixed `MAX_ERROR_CAPABILITY_ENTRIES` (also covers the errors.ts finding). Tests: diagnostics/process-transport focused suite (72 tests) plus full suite.
+- `72ec897 fix(security): harden Windows termination and restore probe exports` (T8): restored public `PROBE_ARGS`, `DEFAULT_PROBE_TIMEOUT_MS`, `DEFAULT_PROBE_MAX_OUTPUT_BYTES` exports with sessions-barrel contract test; `windowsTaskkill` resolves only absolute `SystemRoot` paths and returns null/direct fallback when missing; version-probe `treeAllowed = options.spawn === undefined` so injected spawn seams receive direct-child signalling on Windows (no real taskkill with fake pid). Tests: process-tree/version-probe 21 tests.
+- `ac8eb8a fix(security): restore public exports and close limit accounting gaps` (T9): restored `LOG_LEVEL_RANK` and accepted-value description exports; restored transport-barrel `redactRawRecord`; `byteLength` treats `JSON.stringify` `undefined` as unserializable refusal; limiter messages sanitize/bound untrusted tool names via `describeArgument`; raw-handler unexpected failures now log through the `onUnexpected` sink; cap test covers 100-entry capability snapshots. Tests: config/jsonl/mcp-limits/servers full suite.
+- Verification after all fixes: `pnpm format:check`, `pnpm lint`, `pnpm typecheck`, `pnpm test` (**40 files / 720 tests**), `pnpm build`, `npx fallow audit --base main` exit 0 (warnings only: inherited complexity/duplication plus process-transport constructor and index main worsened line/complexity notes). No OCR confirmation pass run after the whole-branch pass; Windows-host run remains unavailable.
