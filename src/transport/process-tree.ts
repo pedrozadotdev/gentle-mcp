@@ -49,14 +49,25 @@ export interface TerminationPlanOptions {
   readonly treeAllowed?: boolean;
 }
 
-/** Resolves `%SystemRoot%\System32\taskkill.exe` without relying on PATH. */
-function windowsTaskkill(environment: Readonly<Record<string, string | undefined>>): string {
+/**
+ * Resolves `%SystemRoot%\System32\taskkill.exe` without relying on PATH.
+ *
+ * Returns null when no absolute SystemRoot is available so the caller falls
+ * back to the direct child handle instead of invoking a PATH-resolved
+ * executable.
+ */
+function windowsTaskkill(environment: Readonly<Record<string, string | undefined>>): string | null {
   for (const [name, value] of Object.entries(environment)) {
-    if (name.toUpperCase() === 'SYSTEMROOT' && typeof value === 'string' && value !== '') {
+    if (
+      name.toUpperCase() === 'SYSTEMROOT' &&
+      typeof value === 'string' &&
+      value !== '' &&
+      win32.isAbsolute(value)
+    ) {
       return win32.join(value, 'System32', 'taskkill.exe');
     }
   }
-  return 'taskkill';
+  return null;
 }
 
 /**
@@ -75,12 +86,15 @@ export function planTermination(
 ): TerminationPlan {
   const treeAllowed = options.treeAllowed ?? true;
   if (platform === 'win32' && treeAllowed && pid !== undefined && pid > 0) {
-    return {
-      kind: 'windows_tree',
-      pid,
-      executable: windowsTaskkill(options.environment ?? {}),
-      args: ['/PID', String(pid), '/T', '/F'],
-    };
+    const executable = windowsTaskkill(options.environment ?? {});
+    if (executable !== null) {
+      return {
+        kind: 'windows_tree',
+        pid,
+        executable,
+        args: ['/PID', String(pid), '/T', '/F'],
+      };
+    }
   }
   if (platform !== 'win32' && treeAllowed && processGroup && pid !== undefined && pid > 0) {
     return { kind: 'posix_group', pid };

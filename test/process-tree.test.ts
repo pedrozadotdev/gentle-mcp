@@ -8,6 +8,8 @@ import {
   type SignalableChild,
 } from '../src/transport/process-tree.js';
 
+const WINDOWS_TASKKILL = 'C:\\Windows\\System32\\taskkill.exe';
+
 afterEach(() => {
   vi.restoreAllMocks();
 });
@@ -19,19 +21,36 @@ describe('planTermination', () => {
     expect(planTermination('linux', true, undefined)).toEqual({ kind: 'direct' });
   });
 
-  it('uses the system shell-free taskkill tree on Windows', () => {
-    expect(planTermination('win32', false, 4321, { environment: {} })).toEqual({
-      kind: 'windows_tree',
-      pid: 4321,
-      executable: 'taskkill',
-      args: ['/PID', '4321', '/T', '/F'],
-    });
+  it('uses the system shell-free taskkill tree on Windows from an absolute SystemRoot', () => {
     expect(
       planTermination('win32', false, 4321, {
         environment: { SystemRoot: 'C:\\Windows' },
       }),
-    ).toMatchObject({ executable: 'C:\\Windows\\System32\\taskkill.exe' });
+    ).toEqual({
+      kind: 'windows_tree',
+      pid: 4321,
+      executable: WINDOWS_TASKKILL,
+      args: ['/PID', '4321', '/T', '/F'],
+    });
+    expect(
+      planTermination('win32', false, 4321, {
+        environment: { systemroot: 'C:\\Windows' },
+      }),
+    ).toMatchObject({ executable: WINDOWS_TASKKILL });
     expect(planTermination('win32', true, undefined)).toEqual({ kind: 'direct' });
+  });
+
+  it('never falls back to a PATH-resolved taskkill without a trusted SystemRoot', () => {
+    expect(planTermination('win32', false, 4321)).toEqual({ kind: 'direct' });
+    expect(planTermination('win32', false, 4321, { environment: {} })).toEqual({
+      kind: 'direct',
+    });
+    expect(planTermination('win32', false, 4321, { environment: { SystemRoot: '' } })).toEqual({
+      kind: 'direct',
+    });
+    expect(
+      planTermination('win32', false, 4321, { environment: { SystemRoot: 'Windows' } }),
+    ).toEqual({ kind: 'direct' });
   });
 
   it('never targets a tree for an unattributable child', () => {
@@ -63,7 +82,12 @@ describe('sendTerminationSignal', () => {
     sendTerminationSignal(
       child,
       'SIGKILL',
-      { kind: 'windows_tree', pid: 4321, executable: 'taskkill', args: ['/PID', '4321'] },
+      {
+        kind: 'windows_tree',
+        pid: 4321,
+        executable: WINDOWS_TASKKILL,
+        args: ['/PID', '4321'],
+      },
       (message) => errors.push(message),
       spawnProcess as never,
     );
@@ -88,7 +112,7 @@ describe('sendTerminationSignal', () => {
       {
         kind: 'windows_tree',
         pid: 4321,
-        executable: 'taskkill',
+        executable: WINDOWS_TASKKILL,
         args: ['/PID', '4321', '/T', '/F'],
       },
       () => {},
@@ -98,7 +122,7 @@ describe('sendTerminationSignal', () => {
     expect(sent).toBe(true);
     expect(calls).toEqual([
       {
-        executable: 'taskkill',
+        executable: WINDOWS_TASKKILL,
         args: ['/PID', '4321', '/T', '/F'],
         options: { shell: false, stdio: 'ignore', windowsHide: true },
       },

@@ -1,17 +1,37 @@
 import { spawn as nodeSpawn, type ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { CompatibilityResult } from '../src/compat.js';
 import type { SpawnFunction, SpawnOptionsShape } from '../src/transport/index.js';
 import {
+  DEFAULT_PROBE_MAX_OUTPUT_BYTES,
+  DEFAULT_PROBE_TIMEOUT_MS,
+  PROBE_ARGS,
   probeShellVersion,
   type VersionProbeOptions,
   type VersionProbeResult,
-} from '../src/sessions/version-probe.js';
+} from '../src/sessions/index.js';
+
+const childProcessCalls = vi.hoisted(() => ({ spawn: [] as unknown[][] }));
+
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return {
+    ...actual,
+    spawn: (...args: unknown[]) => {
+      childProcessCalls.spawn.push(args);
+      if (typeof args[0] === 'string' && args[0].toLowerCase().includes('taskkill')) {
+        return { on: () => undefined, unref: () => undefined };
+      }
+      return (actual.spawn as (...spawnArgs: unknown[]) => unknown)(...args);
+    },
+  };
+});
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/fake-version-probe.mjs', import.meta.url));
 const created: string[] = [];
@@ -47,10 +67,19 @@ function failureOf(result: VersionProbeResult): { code: string; reason: string }
 }
 
 afterEach(async () => {
+  childProcessCalls.spawn.splice(0);
   const directories = created.splice(0);
   await Promise.all(
     directories.map(async (directory) => rm(directory, { recursive: true, force: true })),
   );
+});
+
+describe('version probe public contract', () => {
+  it('re-exports the probe arguments and defaults through the sessions barrel', () => {
+    expect(PROBE_ARGS).toEqual(['--version', '--json']);
+    expect(DEFAULT_PROBE_TIMEOUT_MS).toBe(10_000);
+    expect(DEFAULT_PROBE_MAX_OUTPUT_BYTES).toBe(64 * 1024);
+  });
 });
 
 describe('probeShellVersion', () => {
@@ -107,6 +136,38 @@ describe('probeShellVersion', () => {
     const failure = failureOf(result);
     expect(failure.code).toBe('binary_missing');
     expect(failure.reason).toContain(executable);
+  });
+
+  it('kills an injected-spawn probe directly on Windows instead of spawning taskkill', async () => {
+    const kill = vi.fn(() => true);
+    const child = Object.assign(new EventEmitter(), {
+      pid: 4321,
+      stdout: new EventEmitter(),
+      stdin: { end: vi.fn() },
+      kill,
+    });
+    let seenOptions: SpawnOptionsShape | undefined;
+    const spawnSeam: SpawnFunction = (_executable, _args, options) => {
+      seenOptions = options;
+      return child as unknown as ChildProcess;
+    };
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    try {
+      const result = await probeShellVersion({
+        executable: 'gentle-shell',
+        timeoutMs: 25,
+        spawn: spawnSeam,
+      });
+      expect(failureOf(result).code).toBe('probe_timeout');
+      expect(kill).toHaveBeenCalledWith('SIGKILL');
+      expect(seenOptions).toMatchObject({ detached: false, shell: false });
+      expect(childProcessCalls.spawn).toEqual([]);
+    } finally {
+      if (originalPlatform !== undefined) {
+        Object.defineProperty(process, 'platform', originalPlatform);
+      }
+    }
   });
 
   it('bounds the wait, then kills and reaps a probe that never finishes', async () => {
