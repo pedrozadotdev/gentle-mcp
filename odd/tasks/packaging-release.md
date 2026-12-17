@@ -103,12 +103,12 @@ versioned artifacts with the changelog. `CHANGELOG.md` records each release.
 
 | ID | Specs | Route | Commit | Status |
 | --- | --- | --- | --- | --- |
-| T1 | S1, S2, S3, S7 | inline | pending | pending |
-| T2 | S1, S2, S3, S8 | inline | pending | pending |
-| T3 | S2, S3, S5, S6 | inline | pending | pending |
-| T4 | S2, S3, S5, S6 | inline | pending | pending |
-| T5 | S2, S3, S5 | inline | pending | pending |
-| T6 | S3, S8 | inline | pending | pending |
+| T1 | S1, S2, S3, S7 | inline | 076a1d2, f2a6047, 6ca19f4 | done |
+| T2 | S1, S2, S3, S8 | inline | 64385f7, f23c60d, d7dcd29 | done |
+| T3 | S2, S3, S5, S6 | inline | e5ea150 | done |
+| T4 | S2, S3, S5, S6 | inline | 585c1bc | done |
+| T5 | S2, S3, S5 | inline | d8dd4a8, 081ea5f | done |
+| T6 | S3, S8 | inline | ODD log commit | done |
 
 - **T1** — Config-file parsing, CLI `--config` selection, example configuration, startup-error
   tests, and configuration docs updates (D1, D2).
@@ -172,3 +172,185 @@ Implement Issue #${1} following the roadmap (Issue #14) in this repository.
 4. Any finding left open, and any check that could not run.
 
 Do not push or open a pull request unless I ask.
+
+### L2 — Slice plan and implementation evidence
+
+- **T1 (076a1d2):** strict JSON config parsing, `--config`/`--config=<path>` and
+  `GENTLE_MCP_CONFIG`, env-over-file precedence, example configuration with fixed allow-list
+  policy declaration, bounded/regular-file config read, clear startup errors, docs. Tests:
+  `test/config-file.test.ts`, updated `test/config.test.ts` and `test/mcp-cli.test.ts`; full suite
+  below (792 passed).
+- **T1 first-pass fix (f2a6047):** shared workspace-root validation/dedupe, typed limit object,
+  runtime environment-policy assertion, missing-vs-mismatched policy errors, blank env fallback to
+  file roots, CLI rejection of flag-like `--config` values, bounded regular-file check, sanitized
+  config path diagnostics.
+- **T1 second-pass fix (6ca19f4):** callback index propagation for workspace-root errors, single
+  shared expected-policy constant, descriptor-based bounded read (fstat + read at 1 MiB + 1).
+- **T2 (64385f7):** runtime version from `package.json`, version `0.1.0`, package metadata/files,
+  `CHANGELOG.md`, deterministic release tar/gzip script + SHA-256, tag-triggered release workflow.
+- **T2 first-pass fix (f23c60d):** version read moved under `main()` guarded startup path, strict
+  SemVer prerelease/newline handling and actionable missing-version errors, reproducible
+  permission normalization, `files`-driven staging, stale-build guard, workflow concurrency,
+  timeout, idempotent publish, version-section notes, pinned pnpm action SHA, architecture drift.
+- **T2 second-pass fix (d7dcd29):** always include `package.json` in staged tarball; replace
+  `find | grep -q` stale check with `find -print -quit` avoiding pipefail/SIGPIPE.
+- **T3 (e5ea150):** `docs/operations.md` plus README quick start, configuration/release/script
+  table, architecture/security status links. Docs-only slice; OCR skipped by rule.
+- **T4 (585c1bc):** `docs/controller-guide.md` and `docs/mcp-tools.md` (30 tools exactly once,
+  shared envelopes/errors/result shapes, controller loop and escalation policy). Docs-only
+  slice; OCR skipped by rule.
+- **T5 (d8dd4a8):** `examples/sample-client.mjs` deterministic fake-host protocol verification and
+  `--live` mode, operations usage.
+- **T5 first-pass fix (081ea5f):** explicit after-sequence cursor for first wait, shared scratch
+  lifecycle helper, derived tool count, `--live` fallback documentation/error for repo-only POSIX
+  fixture, Windows guard, `logLevel: error`, sample verification flow split for fallow gate.
+
+### L3 — T1 OCR pass 1 (076a1d2, analysis, 12m15s)
+
+9 findings; all verified.
+- [low/maintainability] duplicate workspace-root validation/dedupe: verified, fixed in f2a6047
+  with shared `collectWorkspaceRoots` and platform-aware dedupe key.
+- [low/maintainability] untyped limits record/cast: verified, fixed in f2a6047 with typed explicit
+  fields via `limitValue`.
+- [low/maintainability] dead `environmentPolicy`: verified, fixed in f2a6047 with runtime
+  assertion in `parseConfig`.
+- [low/bug] `--config --help` consumed as path (reported twice): verified, fixed in f2a6047 by
+  rejecting flag tokens as config values.
+- [low/performance] unbounded `readFileSync` of arbitrary path: verified, fixed in f2a6047 with
+  size cap and regular-file check (then hardened in 6ca19f4).
+- [low/security] raw config path in fs/parse errors: verified, fixed in f2a6047 by rendering the
+  path and error message through `describeArgument`.
+- [low/maintainability] missing vs mismatched policy fields conflated: verified, fixed in f2a6047
+  with separate diagnostic branches.
+- [medium/bug] blank `GENTLE_MCP_WORKSPACE_ROOTS` silently dropped file roots: verified, fixed in
+  f2a6047 by falling back to file roots; test added.
+
+### L4 — T2 OCR pass 1 (64385f7, analysis, 7m33s)
+
+14 findings; 13 fixed, 1 rejected.
+- [low/bug] SemVer prerelease leading-zero acceptance: verified, fixed in f23c60d with strict
+  identifier pattern + tests (`1.2.3-01`, `1.2.3-alpha.01`).
+- [low/bug] trailing newline accepted by `$`: verified, fixed in f23c60d with explicit end anchor
+  + test (`1.2.3\n`).
+- [low/maintainability] missing version rendered `undefined`: verified, fixed in f23c60d with
+  explicit missing/non-string messages + tests.
+- [low/security] mutable `pnpm/action-setup@v4` in write-token job: verified, fixed in f23c60d by
+  pinning commit `fc06bc1257f339d1d5d8b3a19a8cae5388b55320` (`v4.4.0`).
+- [low/maintainability] no license/LICENSE for public package: **rejected** — repository has no
+  chosen license and adding one is an unauthorized legal product decision; metadata remains
+  unlicensed rather than inventing terms.
+- [low/maintainability] staged file list duplicated `package.json` `files` and script not shipped:
+  verified; file list derived from manifest in f23c60d; `release:pack` remains documented as a
+  source checkout workflow (not runtime package API).
+- [low/bug] release script packs stale/missing `dist`: verified, fixed in f23c60d with missing and
+  newer-src guards.
+- [medium/bug] `readPackageVersion()` at module load bypassed `main().catch` structured fatal path:
+  verified, fixed in f23c60d moving version resolution inside `main()` and passing to CLI/server.
+- [medium/maintainability] no workflow concurrency group: verified, added per-ref
+  `cancel-in-progress: false` in f23c60d.
+- [medium/maintainability] no job timeout: verified, added `timeout-minutes: 30` in f23c60d.
+- [medium/bug] non-idempotent release publish/full changelog notes: verified, fixed in f23c60d
+  with existing-release upload `--clobber`, release edit/create branch, and version-section notes
+  extraction.
+- [medium/bug] umask/permission-dependent tarball: verified, fixed in f23c60d by normalizing staged
+  directory 0755/files 0644 and bin 0755 before tar.
+- [medium/test] tag mismatch guard untested: verified, added spawn test in `test/version.test.ts`
+  asserting non-zero and mismatch diagnostic (`GITHUB_REF_NAME=v9.9.9`).
+- [high/bug] `pnpm/action-setup` rejects dual `version: 12` + `packageManager`: verified, fixed by
+  removing `packageManager` so workflow/CI `version: 12` is the single pnpm setup mechanism
+  (no dual declaration).
+
+### L5 — T1 OCR pass 2 (f2a6047, no analysis, 9m35s)
+
+8 findings; 3 medium fixed in 6ca19f4, 5 low accepted per stop rule.
+- [low/documentation] `assertEnvironmentPolicy` inserted before `parseConfig` JSDoc: accepted
+  (low; documentation placement only).
+- [low/bug] padded flag-like `--config ' --help'` accepted: accepted (low; path is trimmed on
+  read and startup fails cleanly).
+- [low/test] file size/non-regular validation lives in entrypoint: accepted (low; startup behavior
+  manually verified, pure parsing already tested).
+- [low/maintainability] `process.platform` read in config module: accepted (low; Windows-only
+  case-fold branch, POSIX behavior unchanged).
+- [low/bug] unknown flag-like value `--config --nope` read as path: accepted (low; startup reports
+  could-not-read-config instead of invalid argument).
+- [medium/bug] invalid whitespace-padded workspace root reported `workspaceRoots[-1]` due
+  `entries.indexOf`: verified, fixed in 6ca19f4 by passing loop index + test.
+- [medium/maintainability] duplicated environment-policy literal: verified, fixed in 6ca19f4 with
+  shared `EXPECTED_ENVIRONMENT_POLICY`.
+- [medium/security] stat-by-path then reopen bypassed 1 MiB cap (growth/procfs): verified, fixed in
+  6ca19f4 with single descriptor `openSync`/`fstatSync`/bounded `readSync`.
+- Fix commit `6ca19f4` was not sent to a third OCR pass (hard limit 2 passes per slice).
+
+### L6 — T2 OCR pass 2 (f23c60d, no analysis, 5m32s)
+
+6 findings; 1 critical + 1 medium fixed in d7dcd29, 4 low accepted per stop rule.
+- [low/maintainability] regex cleanup/readability: accepted (low; behavior covered by tests).
+- [low/maintainability] pnpm workflow input floats `12` vs exact version: accepted (low; CI and
+  release both use pnpm 12 with frozen lockfile, and packageManager conflict is resolved).
+- [low/maintainability] changelog heading marker requires date suffix: accepted (low; repository
+  changelog format includes it and extraction is tested by release smoke/format).
+- [low/test] stale-dist/files-driven staging guards lack dedicated tests: accepted (low; mismatch
+  guard is tested and release pack was run twice for reproducibility).
+- [medium/bug] `find | grep -q` under `pipefail` can SIGPIPE and skip stale-dist check: verified,
+  fixed in d7dcd29 with `find ... -print -quit` command substitution.
+- [critical/bug] staged tarball omitted `package.json` after deriving from `files`: verified,
+  fixed in d7dcd29 by copying `package.json` explicitly (and preserving nested `files` paths).
+  Re-verified tarball contains `package/package.json`, README, CHANGELOG, examples, dist; two
+  consecutive builds produced identical SHA-256 `3607020ce5ea829b64d0d5634a61bb4a61b5d59dcd665b8ae276678ed7c928d0`
+  for commit `081ea5f`.
+- Fix commit `d7dcd29` was not sent to a third OCR pass (hard limit 2 passes per slice).
+
+### L7 — T5 OCR pass 1 (d8dd4a8, analysis, 15m39s)
+
+6 findings; all verified and fixed in 081ea5f.
+- [low/maintainability] hardcoded tool count `30`: fixed to derive from `EXPECTED_TOOL_NAMES.length`.
+- [medium/maintainability] duplicated scratch/config/cleanup lifecycle: fixed with shared
+  `runWithScratchConfig` helper for deterministic and live modes.
+- [medium/maintainability] packaged example lacks `test/fixtures/fake-gentle-shell.mjs`: fixed by
+  documenting deterministic mode as repository-checkout/POSIX-only and adding an explicit fixture
+  check/message; installed package uses `--live`.
+- [medium/bug] `.mjs` fixture rejected on Windows by startup health check: fixed with explicit
+  POSIX-only guard/message directing Windows users to `--live`.
+- [medium/maintainability] `logLevel: silent` hid startup failure diagnostics while stderr
+  captured: fixed to `logLevel: error` (quiet success, preserved errors).
+- [high/bug] first wait omitted cursor (defaulted to current last sequence, racing same-turn
+  dialog event): fixed by passing explicit `afterSequence: 0` for the initial `dialog_requested`
+  wait, then continuing from event `seq`.
+
+### L8 — T5 OCR pass 2 (081ea5f, no analysis, 7m22s)
+
+3 low findings; all accepted per stop rule (no medium/high findings, no further fix/pass).
+- [low/maintainability] tool-surface failure message still hardcodes `30` even though the
+  assertion uses `EXPECTED_TOOL_NAMES.length`: accepted (low; message-only drift, assertion itself
+  uses the derived count).
+- [low/maintainability] deterministic fixture pre-flight discards underlying error/cause and does
+  not check execute bit: accepted (low; missing fixture message is actionable, successful path
+  verified, repo fixture is executable).
+- [low/maintainability] literal `afterSequence: 0` cursor lacks explanatory comment: accepted
+  (low; behavior covered and finding itself confirms it is load-bearing).
+
+### L9 — Cheap gates and final verification
+
+- `pnpm format:check`, `pnpm lint`, `pnpm typecheck`, `pnpm test`, `pnpm build`,
+  `npx fallow audit` all green (exit 0). Test suite: 46 files passed, 1 skipped; 792 tests passed,
+  3 skipped. One transient pre-existing `test/subscribers.test.ts` timing failure occurred during
+  a full run; isolated rerun and subsequent full run passed (no Issue #13 code touches it).
+- `npx fallow audit`: 0 dead code, 0 duplication, complexity/diff-risk findings remain warn only
+  (exit 0). The lone file-level unused-file suppression marks the standalone runnable
+  `examples/sample-client.mjs` entry point.
+- `pnpm release:pack` twice at commit `081ea5f` produced identical SHA-256
+  `3607020ce5ea829b64d0d5634a61bb4a61b5d59dcd665b8ae276678ed7c928d0`; tarball includes
+  `package.json`, README, CHANGELOG, dist, docs, examples (including sample client/config). Tag
+  mismatch test exits non-zero before packing.
+- `node examples/sample-client.mjs` deterministic output passed (30 tools; dialog answered; activity
+  completed; stopped). `--live` without workspace exits 1 with clear message; no real Gentle Shell
+  binary available for live execution.
+- CLI smoke: `node dist/index.js --version` -> `0.1.0`; `--help` includes `--config`/config/limits;
+  invalid config file exits 1 with structured stderr and zero stdout; missing `--config` value
+  exits 2 with clear message.
+
+### L10 — Total OCR time
+
+T1 pass1 12m15s + T2 pass1 7m33s + T1 pass2 9m35s + T2 pass2 5m32s + T5 pass1 15m39s +
+T5 pass2 7m22s = **57m56s** total (6 passes; 2 per reviewed slice T1/T2/T5; docs-only slices T3/T4
+skipped OCR by rule; no whole-branch pass needed).
