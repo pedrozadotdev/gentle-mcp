@@ -21,6 +21,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
 import { createRedactor } from '../src/diagnostics.js';
+import type { DiagnosticFields } from '../src/diagnostics.js';
 import type { ToolErrorBody } from '../src/mcp/errors.js';
 import { SessionRuntimeRegistry } from '../src/mcp/runtime.js';
 import { createGentleMcpServer } from '../src/mcp/server.js';
@@ -38,6 +39,11 @@ export interface E2eHarnessOptions {
   readonly commandTimeoutMs?: number;
   /** Ceiling for one Desktop RPC round trip and status probe. */
   readonly desktopRequestTimeoutMs?: number;
+  /** Ceiling for spawning the fake child and completing its startup handshake. */
+  readonly startupTimeoutMs?: number;
+  /** Grace before a shutdown escalates, and before escalation becomes SIGKILL. */
+  readonly shutdownGraceMs?: number;
+  readonly killGraceMs?: number;
   /** Dialog table bounds passed through to every session's controller. */
   readonly dialogs?: ManagedSessionDialogsOptions;
   /** Whether several sessions may share one workspace. */
@@ -74,6 +80,9 @@ function payloadOf<T>(result: CallToolResult): T {
       `expected a successful tool result, received ${JSON.stringify(result.structuredContent)}`,
     );
   }
+  if (result.structuredContent === undefined) {
+    throw new Error('the successful tool result carried no structuredContent');
+  }
   return result.structuredContent as T;
 }
 
@@ -101,50 +110,111 @@ export async function openE2eHarness(options: E2eHarnessOptions = {}): Promise<E
   const directory = await mkdtemp(join(tmpdir(), 'gentle-mcp-e2e-'));
   const root = await realpath(directory);
   const logs: string[] = [];
-  const log = (level: string, message: string): void => {
-    logs.push(`${level}: ${message}`);
+  const log = (level: string, message: string, fields?: DiagnosticFields): void => {
+    const context =
+      fields === undefined || Object.keys(fields).length === 0 ? '' : ` ${JSON.stringify(fields)}`;
+    logs.push(`${level}: ${message}${context}`);
   };
 
   const commandTimeoutMs = options.commandTimeoutMs ?? 2_000;
   const desktopRequestTimeoutMs = options.desktopRequestTimeoutMs ?? 2_000;
+  const startupTimeoutMs = options.startupTimeoutMs ?? 2_000;
+  const shutdownGraceMs = options.shutdownGraceMs ?? 500;
+  const killGraceMs = options.killGraceMs ?? 500;
 
-  const manager = await SessionManager.open({
-    executable: FIXTURE,
-    workspaceRoots: [root],
-    transport: {
-      startupTimeoutMs: 2_000,
-      shutdownGraceMs: 500,
-      killGraceMs: 500,
-      requestTimeoutMs: commandTimeoutMs,
+  let manager: SessionManager | undefined;
+  let registry: SessionRuntimeRegistry | undefined;
+  let server: ReturnType<typeof createGentleMcpServer> | undefined;
+  let client: Client | undefined;
+
+  try {
+    manager = await SessionManager.open({
+      executable: FIXTURE,
+      workspaceRoots: [root],
       log,
-    },
-    ...(options.maxSessions === undefined ? {} : { maxSessions: options.maxSessions }),
-    ...(options.allowSharedWorkspace === undefined
-      ? {}
-      : { allowSharedWorkspace: options.allowSharedWorkspace }),
-    ...(options.dialogs === undefined ? {} : { dialogs: options.dialogs }),
-  });
+      transport: {
+        startupTimeoutMs,
+        shutdownGraceMs,
+        killGraceMs,
+        requestTimeoutMs: commandTimeoutMs,
+      },
+      ...(options.maxSessions === undefined ? {} : { maxSessions: options.maxSessions }),
+      ...(options.allowSharedWorkspace === undefined
+        ? {}
+        : { allowSharedWorkspace: options.allowSharedWorkspace }),
+      ...(options.dialogs === undefined ? {} : { dialogs: options.dialogs }),
+    });
 
-  const registry = new SessionRuntimeRegistry({
-    sessions: manager,
-    bounds: {
-      ...(options.eventCapacity === undefined ? {} : { eventCapacity: options.eventCapacity }),
-      commandTimeoutMs,
-      desktopRequestTimeoutMs,
-    },
-    log,
-  });
+    registry = new SessionRuntimeRegistry({
+      sessions: manager,
+      bounds: {
+        ...(options.eventCapacity === undefined ? {} : { eventCapacity: options.eventCapacity }),
+        commandTimeoutMs,
+        desktopRequestTimeoutMs,
+      },
+      log,
+    });
 
-  const server = createGentleMcpServer({
-    runtimes: registry,
-    log,
-    version: '0.0.0',
-    redactor: createRedactor(),
-  });
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  await server.connect(serverTransport);
-  const client = new Client({ name: 'gentle-mcp-e2e', version: '1.0.0' });
-  await client.connect(clientTransport);
+    server = createGentleMcpServer({
+      runtimes: registry,
+      log,
+      version: '0.0.0',
+      redactor: createRedactor(),
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    client = new Client({ name: 'gentle-mcp-e2e', version: '1.0.0' });
+    await client.connect(clientTransport);
+  } catch (error) {
+    if (client !== undefined) {
+      try {
+        await client.close();
+      } catch {
+        // Cleanup is best-effort while propagating the setup failure.
+      }
+    }
+    if (registry !== undefined) {
+      try {
+        await registry.dispose();
+      } catch {
+        // Cleanup is best-effort while propagating the setup failure.
+      }
+    } else if (manager !== undefined) {
+      try {
+        await manager.shutdown();
+      } catch {
+        // Cleanup is best-effort while propagating the setup failure.
+      }
+    }
+    if (server !== undefined) {
+      try {
+        await server.close();
+      } catch {
+        // Cleanup is best-effort while propagating the setup failure.
+      }
+    }
+    try {
+      await rm(root, { recursive: true, force: true });
+    } catch {
+      // Cleanup is best-effort while propagating the setup failure.
+    }
+    throw error;
+  }
+
+  if (
+    manager === undefined ||
+    registry === undefined ||
+    server === undefined ||
+    client === undefined
+  ) {
+    throw new Error('end-to-end harness setup did not complete');
+  }
+  const [openedManager, openedRegistry, openedServer, openedClient] = [
+    manager,
+    registry,
+    server,
+    client,
+  ] as const;
 
   let sequence = 0;
   let cleaned = false;
@@ -153,11 +223,20 @@ export async function openE2eHarness(options: E2eHarnessOptions = {}): Promise<E
     name: string,
     args: Record<string, unknown> = {},
   ): Promise<CallToolResult> =>
-    (await client.callTool({ name, arguments: args })) as CallToolResult;
+    (await openedClient.callTool({ name, arguments: args })) as CallToolResult;
 
   const createSession = async (name?: string): Promise<string> => {
     sequence += 1;
     const workspaceName = name ?? `workspace-${String(sequence)}`;
+    if (
+      workspaceName === '' ||
+      workspaceName === '.' ||
+      workspaceName === '..' ||
+      workspaceName.includes('/') ||
+      workspaceName.includes('\\')
+    ) {
+      throw new Error(`workspace name must be a single path segment: ${workspaceName}`);
+    }
     const workspacePath = join(root, workspaceName);
     await mkdir(workspacePath, { recursive: true });
     const workspace = await realpath(workspacePath);
@@ -170,7 +249,6 @@ export async function openE2eHarness(options: E2eHarnessOptions = {}): Promise<E
     if (cleaned) {
       return;
     }
-    cleaned = true;
     let failure: unknown;
     const remember = (error: unknown): void => {
       if (failure === undefined) {
@@ -178,17 +256,17 @@ export async function openE2eHarness(options: E2eHarnessOptions = {}): Promise<E
       }
     };
     try {
-      await client.close();
+      await openedClient.close();
     } catch (error) {
       remember(error);
     }
     try {
-      await registry.dispose();
+      await openedRegistry.dispose();
     } catch (error) {
       remember(error);
     }
     try {
-      await server.close();
+      await openedServer.close();
     } catch (error) {
       remember(error);
     }
@@ -200,12 +278,13 @@ export async function openE2eHarness(options: E2eHarnessOptions = {}): Promise<E
     if (failure !== undefined) {
       throw failure;
     }
+    cleaned = true;
   };
 
   return {
-    client,
-    manager,
-    registry,
+    client: openedClient,
+    manager: openedManager,
+    registry: openedRegistry,
     root,
     logs,
     createSession,
