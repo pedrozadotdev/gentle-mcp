@@ -61,6 +61,7 @@ Wave 1 session/process manager; Wave 4 MCP server.
 | T3 | S2, S3, S4 | inline | a9e8e4f, 351b356 | done |
 | T4 | S2, S3, S4 | inline | 0781eeb, e1e0cc4 | done |
 | T5 | S1, S2, S3, S4 | inline | 6a791c9 | done |
+| T6 | S2, S3, S4 | inline | b25044d | done |
 
 ## Log
 
@@ -166,3 +167,16 @@ Branch `issue-11` at `6fc13f4` (merge of issue #9). Baseline gates green: `pnpm 
 - `README.md`: Waves 1–5 status + Wave 5 summary, MCP input/response/rate/concurrency limits and no MCP-side FS/Git primitives, config table complete, updated project layout, deployment warning and security note.
 - `docs/architecture.md`: Wave 5 status, config/diagnostics/transport/sessions/mcp module responsibilities and limits wiring, process-tree and race revalidation reflected.
 - `docs/protocols.md`: dialog bound wiring and per-record/response caps status updated. Docs-only commit; OCR skipped per workflow.
+
+### L8 — Follow-up accepted low findings fixed (b25044d)
+
+User request (verbatim):
+
+    Fix the remaining problems
+
+`b25044d fix(security): close accepted low findings in limits and stderr`
+
+- T1 accepted low: moved the limit-variable source of truth into `LIMIT_VARIABLES` exported from `src/config.ts`, derived from `DEFAULT_LIMITS` keys so `src/cli.ts` no longer keeps a non-limit key set; CLI tests assert the exported list matches the defaults and every limit appears in help.
+- T2 accepted low (CR-only stderr): `ProcessTransport.#flushStderrAvailable` now treats both `\r` and `\n` as line endings when deciding whether to hold or emit complete stderr lines, while retaining the credential-suffix holdback and batch redaction; new transport test proves CR-only progress lines emit before a newline and a split CR-terminated `password:\rhunter2\r` is redacted (not exposed in events/tail).
+- T2 accepted low (repeated 512): `src/mcp/errors.ts` now has one `MAX_ERROR_FIELD_CHARS` constant and shared `field` truncation helper for identifier and capability fields.
+- Verification: `pnpm test` 40 files / 703 tests pass; `pnpm format:check`, `pnpm lint`, `pnpm typecheck`, `pnpm build`, `npx fallow audit --base main` exit 0 (1 inherited complexity warning plus 5 inherited duplication clone groups remain excluded/non-blocking). OCR pass cap remains exhausted at 6 total passes; no new OCR pass run. Whole-branch OCR and Windows-host checks remain unavailable.
