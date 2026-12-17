@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// fallow-ignore-file unused-file
 /**
  * Minimal runnable MCP protocol verification client for gentle-mcp.
  *
@@ -154,13 +155,66 @@ async function runWithServer(options) {
   return value;
 }
 
-async function verifyDeterministicSession(client, workspace) {
-  const requestTimeoutMs = 15_000;
-  const waitTimeoutMs = 10_000;
+async function assertDeterministicFixture() {
+  if (process.platform === 'win32') {
+    throw new Error(
+      'deterministic mode requires a POSIX executable fixture; use --live with a real gentle-shell binary on Windows',
+    );
+  }
+  try {
+    const info = await stat(FIXTURE_PATH);
+    if (!info.isFile()) {
+      throw new Error('not a file');
+    }
+  } catch (error) {
+    throw new Error(
+      `deterministic fixture is missing at ${FIXTURE_PATH}; run from a repository checkout or use --live`,
+      { cause: error },
+    );
+  }
+}
 
+async function runWithScratchConfig(options) {
+  let scratchDirectory;
+  let failure;
+  let summary;
+  try {
+    scratchDirectory = await mkdtemp(join(tmpdir(), options.prefix));
+    const root = await realpath(scratchDirectory);
+    const prepared = await options.prepare(root);
+    const configPath = join(root, 'gentle-mcp.config.json');
+    await writeFile(configPath, `${JSON.stringify(prepared.config, null, 2)}\n`, 'utf8');
+    summary = await runWithServer({
+      serverEntry: options.serverEntry,
+      configPath,
+      connectTimeoutMs: options.connectTimeoutMs,
+      body: async (client) => options.body(client, prepared.context),
+    });
+  } catch (error) {
+    failure = error;
+  } finally {
+    if (scratchDirectory !== undefined) {
+      try {
+        await rm(scratchDirectory, { recursive: true, force: true });
+      } catch (error) {
+        failure ??= error;
+      }
+    }
+  }
+  if (failure !== undefined) {
+    throw failure;
+  }
+  return summary;
+}
+
+async function verifyToolSurface(client, requestTimeoutMs) {
   const listed = await client.listTools(undefined, { timeout: requestTimeoutMs });
   const names = listed.tools.map((tool) => tool.name).sort();
-  assert.equal(names.length, 30, `expected 30 tools, received ${names.length}`);
+  assert.equal(
+    names.length,
+    EXPECTED_TOOL_NAMES.length,
+    `expected 30 tools, received ${names.length}`,
+  );
   const expected = [...EXPECTED_TOOL_NAMES].sort();
   const missing = expected.filter((name) => !names.includes(name));
   const unexpected = names.filter((name) => !expected.includes(name));
@@ -169,7 +223,9 @@ async function verifyDeterministicSession(client, workspace) {
       `tool surface mismatch: missing=[${missing.join(', ')}] unexpected=[${unexpected.join(', ')}]`,
     );
   }
+}
 
+async function createSampleSession(client, requestTimeoutMs, workspace) {
   const created = await callTool(client, requestTimeoutMs, 'gentle_create_session', { workspace });
   const session = created.session;
   assert.ok(
@@ -181,38 +237,32 @@ async function verifyDeterministicSession(client, workspace) {
     'gentle_create_session returned no session state',
   );
   const sessionId = session.id;
-
   const started = await callTool(client, requestTimeoutMs, 'gentle_start_task', {
     sessionId,
     prompt: 'e2e:lifecycle sample',
   });
   assert.equal(started.accepted, true, 'gentle_start_task was not accepted');
   assert.equal(started.state, 'accepted', `expected accepted state, received ${started.state}`);
+  return sessionId;
+}
 
-  const waitForEvent = async (eventTypes, afterSequence) => {
-    const args = { sessionId, eventTypes, timeoutMs: waitTimeoutMs };
-    if (afterSequence !== undefined) {
-      args.afterSequence = afterSequence;
-    }
-    const wait = await callTool(client, requestTimeoutMs, 'gentle_wait_for_event', args);
-    assert.equal(
-      wait.outcome,
-      'matched',
-      `wait for ${eventTypes.join(', ')} ended with ${wait.outcome}`,
-    );
-    assert.ok(
-      Array.isArray(wait.events) && wait.events.length > 0,
-      'matched wait carried no events',
-    );
-    return wait;
-  };
+async function waitForSampleEvent(client, sessionId, timeouts, eventTypes, afterSequence) {
+  const args = { sessionId, eventTypes, timeoutMs: timeouts.waitTimeoutMs };
+  if (afterSequence !== undefined) {
+    args.afterSequence = afterSequence;
+  }
+  const wait = await callTool(client, timeouts.requestTimeoutMs, 'gentle_wait_for_event', args);
+  assert.equal(
+    wait.outcome,
+    'matched',
+    `wait for ${eventTypes.join(', ')} ended with ${wait.outcome}`,
+  );
+  assert.ok(Array.isArray(wait.events) && wait.events.length > 0, 'matched wait carried no events');
+  return wait;
+}
 
-  const dialogWait = await waitForEvent(['dialog_requested']);
-  const [dialogEvent] = dialogWait.events;
-  assert.equal(dialogEvent.kind, 'dialog_requested');
-  assert.equal(typeof dialogEvent.dialogId, 'string', 'dialog_requested event carried no dialogId');
-
-  const pending = await callTool(client, requestTimeoutMs, 'gentle_get_pending_dialogs', {
+async function inspectPendingDialog(client, sessionId, timeouts, dialogEvent) {
+  const pending = await callTool(client, timeouts.requestTimeoutMs, 'gentle_get_pending_dialogs', {
     sessionId,
   });
   assert.equal(
@@ -221,63 +271,77 @@ async function verifyDeterministicSession(client, workspace) {
     `expected 1 pending dialog, received ${pending.pendingCount}`,
   );
   assert.ok(Array.isArray(pending.dialogs), 'pending dialog list was not an array');
-  const pendingDialog = pending.dialogs.find((dialog) => dialog.id === dialogEvent.dialogId);
-  assert.ok(pendingDialog !== undefined, `pending dialog ${dialogEvent.dialogId} was not listed`);
-  assert.equal(
-    pendingDialog.state,
-    'pending',
-    `expected pending dialog, received ${pendingDialog.state}`,
-  );
-  assert.equal(
-    pendingDialog.method,
-    'select',
-    `expected select dialog, received ${pendingDialog.method}`,
-  );
+  const dialog = pending.dialogs.find((entry) => entry.id === dialogEvent.dialogId);
+  assert.ok(dialog !== undefined, `pending dialog ${dialogEvent.dialogId} was not listed`);
+  assert.equal(dialog.state, 'pending', `expected pending dialog, received ${dialog.state}`);
+  assert.equal(dialog.method, 'select', `expected select dialog, received ${dialog.method}`);
   assert.ok(
-    Array.isArray(pendingDialog.options) && pendingDialog.options.length > 0,
+    Array.isArray(dialog.options) && dialog.options.length > 0,
     'select dialog advertised no options',
   );
-  const answerLabel = pendingDialog.options[0];
+  const answerLabel = dialog.options[0];
   assert.ok(
     typeof answerLabel === 'string' && answerLabel.length > 0,
     'advertised option label was not a non-empty string',
   );
   assert.equal(
-    typeof pendingDialog.incarnation,
+    typeof dialog.incarnation,
     'number',
     'pending dialog carried no numeric incarnation',
   );
 
-  const readDialog = await callTool(client, requestTimeoutMs, 'gentle_get_dialog', {
+  const readDialog = await callTool(client, timeouts.requestTimeoutMs, 'gentle_get_dialog', {
     sessionId,
-    dialogId: pendingDialog.id,
+    dialogId: dialog.id,
   });
   assert.equal(
     readDialog.dialog?.incarnation,
-    pendingDialog.incarnation,
+    dialog.incarnation,
     'gentle_get_dialog incarnation did not match the pending dialog',
   );
+  return { dialog, answerLabel };
+}
 
-  const answered = await callTool(client, requestTimeoutMs, 'gentle_answer_dialog', {
+async function answerAndObserveSettlement(
+  client,
+  sessionId,
+  timeouts,
+  dialogEvent,
+  dialog,
+  answerLabel,
+) {
+  const answered = await callTool(client, timeouts.requestTimeoutMs, 'gentle_answer_dialog', {
     sessionId,
-    dialogId: pendingDialog.id,
-    incarnation: pendingDialog.incarnation,
+    dialogId: dialog.id,
+    incarnation: dialog.incarnation,
     answer: { kind: 'value', value: answerLabel },
   });
   assert.equal(answered.outcome, 'sent', `dialog answer outcome was ${answered.outcome}`);
   assert.equal(answered.state, 'answered', `dialog state was ${answered.state}`);
   assert.equal(answered.frame?.type, 'extension_ui_response');
-  assert.equal(answered.frame?.id, pendingDialog.id);
+  assert.equal(answered.frame?.id, dialog.id);
   assert.equal(answered.frame?.value, answerLabel);
 
-  const answerWait = await waitForEvent(['child_record'], dialogEvent.seq);
+  const answerWait = await waitForSampleEvent(
+    client,
+    sessionId,
+    timeouts,
+    ['child_record'],
+    dialogEvent.seq,
+  );
   const [answerEvent] = answerWait.events;
   assert.equal(answerEvent.kind, 'child_record');
   assert.equal(answerEvent.record?.type, 'dialog_answer');
-  assert.equal(answerEvent.record?.answer?.id, pendingDialog.id);
+  assert.equal(answerEvent.record?.answer?.id, dialog.id);
   assert.equal(answerEvent.record?.answer?.value, answerLabel);
 
-  const endWait = await waitForEvent(['child_record'], answerEvent.seq);
+  const endWait = await waitForSampleEvent(
+    client,
+    sessionId,
+    timeouts,
+    ['child_record'],
+    answerEvent.seq,
+  );
   const [endEvent] = endWait.events;
   assert.equal(endEvent.kind, 'child_record');
   assert.equal(
@@ -285,7 +349,9 @@ async function verifyDeterministicSession(client, workspace) {
     'agent_end',
     `expected agent_end settlement, received ${endEvent.record?.type}`,
   );
+}
 
+async function verifyStatusAndClose(client, sessionId, requestTimeoutMs) {
   const status = await callTool(client, requestTimeoutMs, 'gentle_get_status', {
     sessionId,
     sections: ['activity'],
@@ -310,50 +376,51 @@ async function verifyDeterministicSession(client, workspace) {
     `closed session state was ${closed.session?.state}`,
   );
   assert.notEqual(closed.session?.exit, null, 'closed session carried no exit record');
+  return closed.session.state;
+}
 
-  return `sample-client: deterministic ok (30 tools; session ${sessionId}; dialog ${pendingDialog.id} answered "${answerLabel}"; activity completed; session ${closed.session.state})`;
+async function verifyDeterministicSession(client, workspace) {
+  const timeouts = { requestTimeoutMs: 15_000, waitTimeoutMs: 10_000 };
+  await verifyToolSurface(client, timeouts.requestTimeoutMs);
+  const sessionId = await createSampleSession(client, timeouts.requestTimeoutMs, workspace);
+  const dialogWait = await waitForSampleEvent(client, sessionId, timeouts, ['dialog_requested'], 0);
+  const [dialogEvent] = dialogWait.events;
+  assert.equal(dialogEvent.kind, 'dialog_requested');
+  assert.equal(typeof dialogEvent.dialogId, 'string', 'dialog_requested event carried no dialogId');
+  const { dialog, answerLabel } = await inspectPendingDialog(
+    client,
+    sessionId,
+    timeouts,
+    dialogEvent,
+  );
+  await answerAndObserveSettlement(client, sessionId, timeouts, dialogEvent, dialog, answerLabel);
+  const finalState = await verifyStatusAndClose(client, sessionId, timeouts.requestTimeoutMs);
+  return `sample-client: deterministic ok (${EXPECTED_TOOL_NAMES.length} tools; session ${sessionId}; dialog ${dialog.id} answered "${answerLabel}"; activity completed; session ${finalState})`;
 }
 
 async function runDeterministic() {
   const serverEntry = serverEntryPath();
   await assertServerEntry(serverEntry);
-  let scratchDirectory;
-  let failure;
-  let summary;
-  try {
-    scratchDirectory = await mkdtemp(join(tmpdir(), 'gentle-mcp-sample-'));
-    const root = await realpath(scratchDirectory);
-    const workspacePath = join(root, 'workspace');
-    await mkdir(workspacePath, { recursive: true });
-    const workspace = await realpath(workspacePath);
-    const configPath = join(root, 'gentle-mcp.config.json');
-    const config = {
-      gentleShellBin: FIXTURE_PATH,
-      workspaceRoots: [workspace],
-      logLevel: 'silent',
-    };
-    await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
-    summary = await runWithServer({
-      serverEntry,
-      configPath,
-      connectTimeoutMs: 15_000,
-      body: async (client) => verifyDeterministicSession(client, workspace),
-    });
-  } catch (error) {
-    failure = error;
-  } finally {
-    if (scratchDirectory !== undefined) {
-      try {
-        await rm(scratchDirectory, { recursive: true, force: true });
-      } catch (error) {
-        failure ??= error;
-      }
-    }
-  }
-  if (failure !== undefined) {
-    throw failure;
-  }
-  return summary;
+  await assertDeterministicFixture();
+  return runWithScratchConfig({
+    serverEntry,
+    prefix: 'gentle-mcp-sample-',
+    connectTimeoutMs: 15_000,
+    prepare: async (root) => {
+      const workspacePath = join(root, 'workspace');
+      await mkdir(workspacePath, { recursive: true });
+      const workspace = await realpath(workspacePath);
+      return {
+        config: {
+          gentleShellBin: FIXTURE_PATH,
+          workspaceRoots: [workspace],
+          logLevel: 'error',
+        },
+        context: workspace,
+      };
+    },
+    body: async (client, workspace) => verifyDeterministicSession(client, workspace),
+  });
 }
 
 async function readPackageVersion() {
@@ -400,91 +467,67 @@ async function runLive() {
 
   const gentleShellBin = process.env.GENTLE_SHELL_BIN?.trim() || 'gentle-shell';
   const packageVersion = await readPackageVersion();
-  let tempDirectory;
-  let failure;
-  let summary;
-  try {
-    tempDirectory = await mkdtemp(join(tmpdir(), 'gentle-mcp-sample-live-'));
-    const tempRoot = await realpath(tempDirectory);
-    const configPath = join(tempRoot, 'gentle-mcp.config.json');
-    const config = {
-      gentleShellBin,
-      workspaceRoots: [workspace],
-      logLevel: 'error',
-    };
-    await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
-    summary = await runWithServer({
-      serverEntry,
-      configPath,
-      connectTimeoutMs: 30_000,
-      body: async (client) => {
-        const requestTimeoutMs = 60_000;
-        const serverVersion = client.getServerVersion();
-        assert.equal(
-          serverVersion?.name,
-          'gentle-mcp',
-          `unexpected server name ${serverVersion?.name}`,
-        );
-        assert.equal(
-          serverVersion?.version,
-          packageVersion,
-          `server version ${serverVersion?.version} did not match package version ${packageVersion}`,
-        );
-
-        const created = await callTool(client, requestTimeoutMs, 'gentle_create_session', {
-          workspace,
-        });
-        const sessionId = created.session?.id;
-        assert.ok(
-          typeof sessionId === 'string' && sessionId.length > 0,
-          'gentle_create_session returned no session id',
-        );
-
-        const listed = await callTool(client, requestTimeoutMs, 'gentle_list_sessions', {});
-        assert.ok(
-          Array.isArray(listed.sessions) && listed.sessions.some((entry) => entry.id === sessionId),
-          `gentle_list_sessions did not list session ${sessionId}`,
-        );
-
-        const status = await callTool(client, requestTimeoutMs, 'gentle_get_status', { sessionId });
-        assert.equal(
-          status.session?.id,
-          sessionId,
-          'gentle_get_status reported a different session',
-        );
-
-        const closed = await callTool(client, requestTimeoutMs, 'gentle_close_session', {
-          sessionId,
-        });
-        assert.equal(
-          closed.session?.id,
-          sessionId,
-          'gentle_close_session reported a different session',
-        );
-        assert.ok(
-          ['stopped', 'failed'].includes(closed.session?.state),
-          `expected terminal session state, received ${closed.session?.state}`,
-        );
-        assert.notEqual(closed.session?.exit, null, 'closed session carried no exit record');
-
-        return `sample-client: live ok (server ${packageVersion}; session ${sessionId}; closed ${closed.session.state})`;
+  return runWithScratchConfig({
+    serverEntry,
+    prefix: 'gentle-mcp-sample-live-',
+    connectTimeoutMs: 30_000,
+    prepare: async () => ({
+      config: {
+        gentleShellBin,
+        workspaceRoots: [workspace],
+        logLevel: 'error',
       },
-    });
-  } catch (error) {
-    failure = error;
-  } finally {
-    if (tempDirectory !== undefined) {
-      try {
-        await rm(tempDirectory, { recursive: true, force: true });
-      } catch (error) {
-        failure ??= error;
-      }
-    }
-  }
-  if (failure !== undefined) {
-    throw failure;
-  }
-  return summary;
+      context: { workspace, packageVersion },
+    }),
+    body: async (client, context) => {
+      const requestTimeoutMs = 60_000;
+      const serverVersion = client.getServerVersion();
+      assert.equal(
+        serverVersion?.name,
+        'gentle-mcp',
+        `unexpected server name ${serverVersion?.name}`,
+      );
+      assert.equal(
+        serverVersion?.version,
+        context.packageVersion,
+        `server version ${serverVersion?.version} did not match package version ${context.packageVersion}`,
+      );
+
+      const created = await callTool(client, requestTimeoutMs, 'gentle_create_session', {
+        workspace: context.workspace,
+      });
+      const sessionId = created.session?.id;
+      assert.ok(
+        typeof sessionId === 'string' && sessionId.length > 0,
+        'gentle_create_session returned no session id',
+      );
+
+      const listed = await callTool(client, requestTimeoutMs, 'gentle_list_sessions', {});
+      assert.ok(
+        Array.isArray(listed.sessions) && listed.sessions.some((entry) => entry.id === sessionId),
+        `gentle_list_sessions did not list session ${sessionId}`,
+      );
+
+      const status = await callTool(client, requestTimeoutMs, 'gentle_get_status', { sessionId });
+      assert.equal(status.session?.id, sessionId, 'gentle_get_status reported a different session');
+
+      const closed = await callTool(client, requestTimeoutMs, 'gentle_close_session', {
+        sessionId,
+      });
+      assert.equal(
+        closed.session?.id,
+        sessionId,
+        'gentle_close_session reported a different session',
+      );
+      assert.ok(
+        ['stopped', 'failed'].includes(closed.session?.state),
+        `expected terminal session state, received ${closed.session?.state}`,
+      );
+      assert.notEqual(closed.session?.exit, null, 'closed session carried no exit record');
+
+      return `sample-client: live ok (server ${context.packageVersion}; session ${sessionId}; closed ${closed.session.state})`;
+    },
+  });
 }
 
 async function main() {
