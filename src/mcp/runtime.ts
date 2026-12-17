@@ -19,6 +19,7 @@
  */
 import { DEFAULT_DESKTOP_REQUEST_TIMEOUT_MS, DesktopRpcClient } from '../desktop/client.js';
 import type { DesktopLogLevel } from '../desktop/client.js';
+import type { DiagnosticFields } from '../diagnostics.js';
 import { DesktopRpcError } from '../desktop/errors.js';
 import type { DesktopParams } from '../desktop/envelope.js';
 import { createSessionEventStream } from '../events/stream.js';
@@ -48,7 +49,11 @@ export interface SessionLookup {
 }
 
 /** One diagnostic sink, structurally compatible with every layer's own log type. */
-export type RuntimeLog = (level: DesktopLogLevel, message: string) => void;
+export type RuntimeLog = (
+  level: DesktopLogLevel,
+  message: string,
+  fields?: DiagnosticFields,
+) => void;
 
 /** Bounds the tools apply to one session's runtime. */
 export interface RuntimeBounds {

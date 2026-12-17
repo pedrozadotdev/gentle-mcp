@@ -70,9 +70,16 @@ interface DesktopStatus {
  * written there: swallowing it would leave an untraceable diagnostic.
  */
 function describeDesktopFailure(context: ToolContext, error: unknown): ToolErrorBody {
-  return toToolErrorBody(error, (unexpected) => {
-    context.log('error', `a Desktop RPC read failed unexpectedly: ${describeFailure(unexpected)}`);
-  });
+  return toToolErrorBody(
+    error,
+    (unexpected) => {
+      context.log(
+        'error',
+        `a Desktop RPC read failed unexpectedly: ${describeFailure(unexpected)}`,
+      );
+    },
+    context.redactor,
+  );
 }
 
 /**

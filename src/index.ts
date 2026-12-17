@@ -23,8 +23,9 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 
 import { classifyCliArgs, describeArgument, renderHelpText, SERVER_NAME } from './cli.js';
-import { ConfigError, isLevelEnabled, parseConfig } from './config.js';
+import { ConfigError, parseConfig } from './config.js';
 import type { GentleMcpConfig, LogLevel, MessageLevel } from './config.js';
+import { createRedactor, createStructuredLogger } from './diagnostics.js';
 import { checkHealth } from './mcp/health.js';
 import type { HealthCheck } from './mcp/health.js';
 import { SessionRuntimeRegistry } from './mcp/runtime.js';
@@ -43,13 +44,18 @@ const SERVER_VERSION = '0.0.0';
  */
 let configuredLevel: LogLevel | null = null;
 
-/** Writes one diagnostic to stderr when the configured level allows it. */
-function log(level: MessageLevel, message: string): void {
-  if (configuredLevel !== null && !isLevelEnabled(configuredLevel, level)) {
-    return;
-  }
-  process.stderr.write(`gentle-mcp: ${message}\n`);
-}
+/** One redactor instance shared by log lines and MCP error envelopes. */
+const redactor = createRedactor(process.env);
+
+/** Structured JSON-lines diagnostic sink on stderr, redacted and level-gated. */
+const log = createStructuredLogger({
+  write: (line) => {
+    process.stderr.write(line);
+  },
+  configuredLevel: () => configuredLevel,
+  component: SERVER_NAME,
+  redactor,
+});
 
 /** One sentence describing one failure, safe to write to stderr. */
 function messageOf(error: unknown): string {
@@ -127,6 +133,21 @@ async function main(): Promise<void> {
   const managerOptions: SessionManagerOptions = {
     executable: config.gentleShellBin,
     workspaceRoots: config.workspaceRoots,
+    maxSessions: config.limits.maxSessions,
+    maxBufferedSessionEvents: config.limits.maxBufferedEvents,
+    transport: {
+      maxBufferedEvents: config.limits.maxBufferedEvents,
+      maxRecordBytes: config.limits.maxRecordBytes,
+      stderrTailBytes: config.limits.stderrTailBytes,
+      maxPendingRequests: config.limits.maxPendingRequests,
+      requestTimeoutMs: config.limits.requestTimeoutMs,
+    },
+    dialogs: {
+      dialogTimeoutMs: config.limits.dialogTimeoutMs,
+      maxPendingDialogs: config.limits.maxPendingDialogs,
+      maxSettledDialogs: config.limits.maxSettledDialogs,
+      maxDialogEvents: config.limits.maxDialogEvents,
+    },
     log,
   };
   let sessions: SessionManager;
@@ -140,11 +161,26 @@ async function main(): Promise<void> {
     return;
   }
 
-  const runtimes = new SessionRuntimeRegistry({ sessions, log });
+  const runtimes = new SessionRuntimeRegistry({
+    sessions,
+    log,
+    bounds: {
+      eventCapacity: config.limits.eventCapacity,
+      commandTimeoutMs: config.limits.requestTimeoutMs,
+      maxRetainedRuntimes: config.limits.maxRetainedRuntimes,
+    },
+  });
   const server: McpServer = createGentleMcpServer({
     runtimes,
     log,
     version: SERVER_VERSION,
+    redactor,
+    toolLimits: {
+      maxInputBytes: config.limits.maxToolInputBytes,
+      maxResponseBytes: config.limits.maxToolResponseBytes,
+      maxConcurrentRequests: config.limits.maxConcurrentRequests,
+      requestsPerSecond: config.limits.maxRequestsPerSecond,
+    },
   });
   const transport = new StdioServerTransport();
 

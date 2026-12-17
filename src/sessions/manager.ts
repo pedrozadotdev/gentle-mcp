@@ -18,6 +18,7 @@
 import { randomUUID } from 'node:crypto';
 
 import type { CompatibilityResult } from '../compat.js';
+import { withLogFields } from '../diagnostics.js';
 import { ProcessTransport, type TransportLog, type TransportOptions } from '../transport/index.js';
 import { SessionError, describeValue } from './errors.js';
 import {
@@ -51,11 +52,14 @@ export interface SessionManagerOptions {
   /**
    * Transport bounds for every session child.
    *
-   * `executable`, `workspaceRoot`, and `env` are excluded on purpose: the first
-   * two are per session, and the environment allow-list is #11's deliverable
-   * (`docs/security.md` §5.4), so this layer never assembles one.
+   * `executable`, `workspaceRoot`, and `environment` are excluded on purpose:
+   * the first two are per session, and the child environment allow-list is
+   * applied by `src/config.ts` inside the transport (`docs/security.md` §5.4),
+   * so no caller-supplied environment reaches a child.
    */
-  readonly transport?: Partial<Omit<TransportOptions, 'executable' | 'workspaceRoot' | 'env'>>;
+  readonly transport?: Partial<
+    Omit<TransportOptions, 'executable' | 'workspaceRoot' | 'environment'>
+  >;
   /** The compat gate; the real `gentle-shell --version --json` probe by default. */
   readonly probe?: VersionProbe;
   /** How many session events may wait for a subscriber before the oldest drops. */
@@ -122,7 +126,7 @@ export class SessionManager {
   readonly #allowSharedWorkspace: boolean;
   readonly #probe: VersionProbe;
   readonly #transportOptions: Partial<
-    Omit<TransportOptions, 'executable' | 'workspaceRoot' | 'env'>
+    Omit<TransportOptions, 'executable' | 'workspaceRoot' | 'environment'>
   >;
   readonly #maxBufferedEvents: number | undefined;
   readonly #dialogs: ManagedSessionDialogsOptions | undefined;
@@ -208,6 +212,17 @@ export class SessionManager {
     try {
       const compat = await this.#gate();
       this.#assertOpen();
+      // Revalidate immediately before spawn: the version probe is asynchronous,
+      // so a symlink or path could have been retargeted during it.
+      const revalidatedWorkspace = await resolveAllowedWorkspace(input.workspaceRoot, this.#roots);
+      if (revalidatedWorkspace !== workspaceRoot) {
+        throw new SessionError({
+          code: 'workspace_changed',
+          message: `the workspace changed while preparing the session: ${describeValue(workspaceRoot)} -> ${describeValue(revalidatedWorkspace)}`,
+        });
+      }
+      // The revalidation awaited filesystem I/O, so shutdown may have won during it.
+      this.#assertOpen();
       const session = await this.#spawn(workspaceRoot, compat, transferSlotToSession);
       if (this.#closing) {
         await this.#shutdown;
@@ -217,7 +232,9 @@ export class SessionManager {
         this.#sessions.delete(session.id);
         this.#assertOpen();
       }
-      this.#log?.('debug', `session ${session.id} is ready on ${workspaceRoot}`);
+      this.#log?.('debug', `session ${session.id} is ready on ${workspaceRoot}`, {
+        sessionId: session.id,
+      });
       return session;
     } finally {
       releaseReservation();
@@ -298,6 +315,7 @@ export class SessionManager {
     this.#log?.(
       failures.length === 0 ? 'info' : 'error',
       `closed ${attempted.size - failures.length} of ${attempted.size} session(s)`,
+      { attempted: attempted.size, failed: failures.length },
     );
     return summary;
   }
@@ -388,14 +406,19 @@ export class SessionManager {
   ): Promise<ManagedSession> {
     const createdAt = this.#timestamp();
     this.#generation += 1;
+    const sessionId = `sess-${randomUUID()}`;
+    const baseTransportLog = this.#transportOptions.log ?? this.#log;
+    const transportLog = withLogFields(baseTransportLog, { sessionId });
+    const sessionLog = withLogFields(this.#log, { sessionId });
 
     const transport = new ProcessTransport({
       ...this.#transportOptions,
       executable: this.#executable,
       workspaceRoot,
+      ...(transportLog === undefined ? {} : { log: transportLog }),
     });
     const session = new ManagedSession({
-      id: `sess-${randomUUID()}`,
+      id: sessionId,
       workspaceRoot,
       transport,
       lifecycleToken: { generation: this.#generation, startedAt: createdAt },
@@ -403,7 +426,7 @@ export class SessionManager {
       createdAt,
       maxBufferedEvents: this.#maxBufferedEvents,
       ...(this.#dialogs === undefined ? {} : { dialogs: this.#dialogs }),
-      log: this.#log,
+      log: sessionLog,
       now: this.#now,
     });
 

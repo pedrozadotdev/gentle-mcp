@@ -32,7 +32,10 @@
  * one byte more is not. Detection happens before a chunk is concatenated, so an
  * oversized line is refused without first being buffered in full.
  */
+import { redactRawRecord, truncateText } from '../diagnostics.js';
 import { TransportError } from './errors.js';
+
+export { redactRawRecord };
 
 /**
  * Largest record the reader buffers, in bytes counted between LF terminators:
@@ -75,32 +78,13 @@ export interface JsonlReaderOptions {
 }
 
 /**
- * Credential-looking JSON members whose value must never reach a log line.
- *
- * Conservative on purpose: it is applied to text that failed to parse, so it
- * matches the member syntactically instead of relying on a parsed tree.
- */
-const CREDENTIAL_MEMBER =
-  /("(?:api[_-]?key|token|secret|password|passphrase|authorization|credential|cookie|private[_-]?key)"\s*:\s*)"(?:[^"\\]|\\.)*"/gi;
-
-/** Replaces the value of every credential-looking JSON member with `[redacted]`. */
-export function redactRawRecord(raw: string): string {
-  return raw.replace(CREDENTIAL_MEMBER, '$1"[redacted]"');
-}
-
-/**
  * Renders a raw record for a diagnostic line: redacted, then truncated.
  *
  * The full length survives truncation as a suffix, so an operator can tell a
  * 600-byte frame from a 600 KiB one without the log line carrying either.
  */
 export function describeRawRecord(raw: string, maxChars: number = MAX_LOGGED_RECORD_CHARS): string {
-  const redacted = redactRawRecord(raw);
-  const chars = [...redacted];
-  if (chars.length <= maxChars) {
-    return redacted;
-  }
-  return `${chars.slice(0, maxChars).join('')}… (${chars.length} chars)`;
+  return truncateText(redactRawRecord(raw), maxChars);
 }
 
 /**

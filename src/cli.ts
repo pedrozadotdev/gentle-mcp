@@ -11,6 +11,7 @@ import {
   CONFIG_VARIABLES,
   DEFAULT_GENTLE_SHELL_BIN,
   DEFAULT_LOG_LEVEL,
+  LIMIT_VARIABLES,
   LOG_LEVELS,
 } from './config.js';
 import { SERVER_NAME } from './mcp/server.js';
@@ -79,6 +80,8 @@ Environment:
   ${CONFIG_VARIABLES.workspaceRoots.padEnd(27)} Required. Directories a session may use, separated
                               by the OS path list separator (":" on POSIX, ";"
                               on Windows). Startup is refused when it is unset.
+  Resource limits (integers; defaults and ranges in README):
+${renderToolNames(LIMIT_VARIABLES)}
 
 Tools:
 ${renderToolNames()}

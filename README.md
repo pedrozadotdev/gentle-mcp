@@ -17,10 +17,15 @@ security tests keep the consent boundary explicit.
 
 Wave 4 (issues #8 and #9) added `src/mcp/`: the composition layer that binds one event stream,
 one Pi RPC command client, and one Desktop RPC client to each live session, and registers
-the MCP tool surface over them. The binary now starts a server with all 30 tools
-registered; `--help` and `--version` answer before the transport connects, and a startup
-health check refuses to start when the configured Gentle Shell executable is not
-resolvable. The tool surface is documented in [MCP tools](#mcp-tools).
+the MCP tool surface over them. Wave 5 (issue #11) added security hardening: threat model and
+deployment warnings, the child environment allow/deny policy, structured redacted stderr
+diagnostics with session/correlation IDs, configuration-wired resource bounds, workspace
+revalidation after the compatibility probe, explicit `shell: false` with platform-safe process
+tree termination, and MCP tool input/response/rate/concurrency limits. The binary starts a server
+with all 30 tools registered; `--help` and `--version` answer before the transport connects, and
+a startup health check refuses to start when the configured Gentle Shell executable is not
+resolvable. The tool surface is documented in [MCP tools](#mcp-tools), and the threat model,
+consent boundary, secret handling, and limits are in [`docs/security.md`](docs/security.md).
 
 This repository contains the package skeleton, tooling, CI, the two pure modules that later waves
 build on (`src/config.ts`, `src/compat.ts`), the Wave 1 managed child-process transport, the Wave 1
@@ -58,7 +63,14 @@ The server registers exactly the issue #8 and #9 surface, grouped by capability.
 and bounded: an id is an opaque bounded string, a cursor is a non-negative integer, a page holds
 at most 200 events, a child-session page holds at most 50 entries, and one wait is capped at
 600 000 ms. Every session id is validated against the session manager before a handler runs, so
-a tool call can never act on another session.
+a tool call can never act on another session. Every call also passes through configurable input and
+response byte caps, a per-tool token-bucket rate, and a server-wide concurrent request cap; a
+refused call returns a typed `not-sent` error before reaching a handler or child.
+
+`gentle-mcp` exposes no MCP-side filesystem or Git primitives. Filesystem modifications and Git
+workspace operations are delegated Gentle Shell capabilities inside the workspace, subject to
+Gentle Shell's own approval policy and the controller's escalation duty. `gentle_get_changes` and
+`gentle_get_diff` are bounded read-only observations of what the child reports.
 
 | Capability      | Tools                                                                                             |
 | --------------- | ------------------------------------------------------------------------------------------------- |
@@ -158,21 +170,46 @@ unknown, never assumed compatible.
 The server reads these environment variables at startup. Invalid values stop startup with an
 error naming the variable and the accepted values; there are no silent fallbacks.
 
-The Wave 1 transport adds no variable to this list: it takes every timing and bound as constructor
-input, and it forces `GENTLE_SHELL_INTERACTIVE_HOST=1` onto the child it spawns rather than
-reading a configured value (see the security note below). `src/sessions/` consumes
-`GENTLE_SHELL_BIN` and `GENTLE_MCP_WORKSPACE_ROOTS` through its constructor and fails closed: an
-empty root list opens no workspace at all, and a root that does not resolve stops the manager from
-opening. `src/events/` likewise reads no environment variable: the dialog timeout (300 000 ms,
-shortened by any `timeout` a request advertises), the pending-dialog capacity (16), and the retained
-dialog events (256) are constructor options, a dialog wait takes its bound per call (30 000 ms by
-default), and wiring any of them to configuration is #11.
+Managed children receive a filtered environment assembled by `src/config.ts` from an explicit,
+case-insensitive allow-list: shell basics (`PATH`, `HOME`, temp directories, standard locale,
+terminal and XDG settings, Windows process essentials), the exact provider/auth variables Gentle
+Shell actually reads (no broad provider-prefix matching; unexpected siblings sharing a provider
+prefix are dropped), and `GENTLE_SHELL_INTERACTIVE_HOST=1` forced onto RPC children (never
+inherited from the host, and omitted from the non-RPC version probe). The deny list wins and drops
+arbitrary host secrets, `NODE_*`/`LD_*`/`DYLD_*` loader/runtime variables, shell startup hooks, any
+`GENTLE_MCP_*`/`GENTLE_SHELL_*` setting, and provider-prefixed unsafe switches such as
+`AWS_BEDROCK_SKIP_AUTH`. Environment snapshots passed to the transport or probe are filtered through
+the same policy; the legacy arbitrary `TransportOptions.env` override is rejected. The operator
+decides which provider credentials the children may use by deciding which variables exist in the
+server's own environment.
 
-| Variable                     | Default        | Accepted values                                                   |
-| ---------------------------- | -------------- | ----------------------------------------------------------------- |
-| `GENTLE_SHELL_BIN`           | `gentle-shell` | a non-empty executable name or path                               |
-| `GENTLE_MCP_LOG_LEVEL`       | `info`         | `silent`, `error`, `warn`, `info`, `debug`                        |
-| `GENTLE_MCP_WORKSPACE_ROOTS` | none           | absolute directory paths, separated by the OS path list separator |
+`src/sessions/` consumes `GENTLE_SHELL_BIN` and `GENTLE_MCP_WORKSPACE_ROOTS` through its
+constructor and fails closed: an empty root list opens no workspace at all, and a root that does
+not resolve stops the manager from opening. `src/events/` and the transport bounds are wired to
+the `GENTLE_MCP_*` limits below; every value is an integer in its documented range, and an invalid
+value stops startup with an error naming the variable.
+
+| Variable                             | Default        | Accepted values                                                   |
+| ------------------------------------ | -------------- | ----------------------------------------------------------------- |
+| `GENTLE_SHELL_BIN`                   | `gentle-shell` | a non-empty executable name or path                               |
+| `GENTLE_MCP_LOG_LEVEL`               | `info`         | `silent`, `error`, `warn`, `info`, `debug`                        |
+| `GENTLE_MCP_WORKSPACE_ROOTS`         | none           | absolute directory paths, separated by the OS path list separator |
+| `GENTLE_MCP_MAX_SESSIONS`            | `8`            | integer 1–64: live managed sessions                               |
+| `GENTLE_MCP_MAX_BUFFERED_EVENTS`     | `1024`         | integer 1–16384: transport and session handoff event buffers      |
+| `GENTLE_MCP_EVENT_CAPACITY`          | `512`          | integer 4–8192: retained events per session stream                |
+| `GENTLE_MCP_MAX_RECORD_BYTES`        | `1048576`      | integer 64–16777216: JSONL child stdout record ceiling            |
+| `GENTLE_MCP_STDERR_TAIL_BYTES`       | `8192`         | integer 1–1048576: retained child stderr tail                     |
+| `GENTLE_MCP_MAX_PENDING_REQUESTS`    | `64`           | integer 1–1024: outstanding commands per session                  |
+| `GENTLE_MCP_REQUEST_TIMEOUT_MS`      | `60000`        | integer 1–3600000: command round-trip deadline                    |
+| `GENTLE_MCP_DIALOG_TIMEOUT_MS`       | `300000`       | integer 1–3600000: pending dialog answer deadline                 |
+| `GENTLE_MCP_MAX_PENDING_DIALOGS`     | `16`           | integer 1–256: pending dialogs per session                        |
+| `GENTLE_MCP_MAX_SETTLED_DIALOGS`     | `64`           | integer 1–1024: settled dialog history per session                |
+| `GENTLE_MCP_MAX_DIALOG_EVENTS`       | `256`          | integer 1–4096: dialog event queue per session                    |
+| `GENTLE_MCP_MAX_RETAINED_RUNTIMES`   | `32`           | integer 1–256: finished runtimes whose history is retained        |
+| `GENTLE_MCP_MAX_TOOL_INPUT_BYTES`    | `65536`        | integer 1024–16777216: JSON tool input byte ceiling               |
+| `GENTLE_MCP_MAX_TOOL_RESPONSE_BYTES` | `262144`       | integer 1024–16777216: JSON tool result byte ceiling              |
+| `GENTLE_MCP_MAX_CONCURRENT_REQUESTS` | `16`           | integer 1–256: tool handler calls in flight across the server     |
+| `GENTLE_MCP_MAX_REQUESTS_PER_SECOND` | `120`          | integer 1–10000: per-tool token-bucket rate                       |
 
 ## Development
 
@@ -201,7 +238,8 @@ diagnostic goes to stderr.
 
 ```text
 src/
-  config.ts   pure parser for GENTLE_SHELL_BIN, GENTLE_MCP_LOG_LEVEL, GENTLE_MCP_WORKSPACE_ROOTS
+  config.ts   environment parser, bounded limits, and child environment allow/deny policy
+  diagnostics.ts pure structured diagnostic formatter and secret/env redactor
   compat.ts   pure parser and gate for the `gentle-shell --version --json` contract
   index.ts    bin entry: McpServer over StdioServerTransport, diagnostics on stderr only
   transport/  the child-process plane: owns one child's stdin, stdout, and stderr, nothing else
@@ -212,14 +250,18 @@ src/
     stderr-tail.ts         bounded stderr ring that counts what it dropped
     subscribers.ts         ordered, failure-isolated fan-out of transport events
     process-transport.ts   one managed child: spawn, readiness, state, shutdown cascade
+    process-tree.ts        POSIX group / Windows taskkill tree termination planner
     index.ts               barrel: the single import surface of the transport plane
   sessions/   the session plane: workspace policy, compat gate, registry, per-session state
     errors.ts              typed failures with a stable code
     workspace.ts           allow-list canonicalization and containment
     version-probe.ts       bounded `gentle-shell --version --json` probe
     session.ts             one session: id, workspace, transport, state, waiters
-    manager.ts             registry: create, get, list, close, shutdown
+    manager.ts             registry: create, get, list, close, shutdown, workspace race revalidation
     index.ts               barrel: the single import surface of the session plane
+  mcp/        the MCP tool surface and per-server tool limits
+    limits.ts              input/response/rate/concurrency limiter and ToolLimitError
+    server.ts              MCP server assembly wrapping every tool with the limiter
   rpc/        the Pi RPC command plane: prompt, steer, abort, get_state over one session transport
     errors.ts              typed failures for locally refused commands
     commands.ts            documented frame builders, input validation, response projection
@@ -239,11 +281,9 @@ docs/         architecture, protocol, security, and autonomous-dialog-contract d
 .github/      CI workflow (format, lint, typecheck, test, build on Node 22 and 24)
 ```
 
-Later waves add the remaining event and tool modules under `src/`, mirroring the roadmap waves;
-`src/transport/`, `src/sessions/`, `src/rpc/`, `src/desktop/`, and `src/events/` are the Wave 1–3
-modules and nothing imports them from `src/index.ts` yet.
-`src/index.ts` deliberately stays small and prints every diagnostic to stderr, because stdout
-carries the MCP protocol (see spec S10).
+`src/index.ts` is the composition root that wires `config`, `diagnostics`, `sessions`, `events`,
+`rpc`, `desktop`, `transport`, and `mcp` together. It deliberately stays small and prints every
+diagnostic as a structured JSON line to stderr, because stdout carries the MCP protocol.
 
 ## Non-goals
 
@@ -266,8 +306,38 @@ escalated through the controller's own channel. See
 
 ## Security note
 
+Diagnostics are structured JSON lines on stderr with `level`, redacted `message`, and optional
+`component`, `sessionId`, and `correlationId` fields. Credential-shaped values and exact values of
+sensitive host environment variables are redacted from diagnostics, child stderr exposure (events,
+retained tail, exit snapshot), and tool error messages; prompt and dialog content are never logged
+by default. `GENTLE_MCP_LOG_LEVEL=silent` suppresses every diagnostic.
+
+Every MCP tool call passes through size, rate, and concurrency bounds
+(`GENTLE_MCP_MAX_TOOL_INPUT_BYTES`, `GENTLE_MCP_MAX_TOOL_RESPONSE_BYTES`,
+`GENTLE_MCP_MAX_CONCURRENT_REQUESTS`, `GENTLE_MCP_MAX_REQUESTS_PER_SECOND`): oversized inputs or
+results and throttled calls return typed errors: oversized inputs and throttled calls are `not-sent`
+before a handler touches a child, while an oversized result (`response_too_large`) is `unknown`
+because the handler already ran.
+
+Session creation resolves the workspace before the compatibility probe and revalidates it
+immediately before spawn; a symlink or path retargeted during the probe fails closed without
+spawning. Children are spawned with an argument vector and `shell: false`, and shutdown terminates
+the process tree per platform (POSIX process group, Windows `taskkill /T /F`).
+
+**Deployment warning.** Anyone with access to the MCP stdio/transport can operate every managed
+session; there is no authentication or per-client authorization on this boundary, so run the
+server only as the trusted local OS user. **Remote exposure is unsupported**: the initial release
+opens no network listener, and any future remote operation must use an authenticated, authorized
+transport/proxy outside this server — never expose an unauthenticated remote control endpoint.
+
 `GENTLE_SHELL_INTERACTIVE_HOST=1` is a capability flag. It enables Gentle Shell's RPC UI dialogs
 and Desktop RPC surface for the managed host. It is **not authentication, not authorization,
 and not human consent**: it cannot prove who asked for an action and it does not grant a
 permission. The initial transport is local stdio; treat any process that can speak to this
 server as having the same local access as the user who started it.
+
+Filesystem modifications and Git workspace operations are delegated Gentle Shell capabilities, not
+MCP-side filesystem primitives. The server creates no files, clones no repositories, runs no shell
+command, performs no rollback, and never auto-approves destructive actions. Its threat model,
+assets, consent boundary, secret handling, and resource limits are documented in
+[`docs/security.md`](docs/security.md).

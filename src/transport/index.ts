@@ -8,6 +8,7 @@
 export * from './errors.js';
 export * from './jsonl.js';
 export * from './process-transport.js';
+export * from './process-tree.js';
 export * from './request-correlator.js';
 export * from './stderr-tail.js';
 export * from './subscribers.js';

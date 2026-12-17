@@ -16,9 +16,16 @@
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
 import { ConfigError } from '../config.js';
+import {
+  MAX_DIAGNOSTIC_MESSAGE_CHARS,
+  createRedactor,
+  truncateText,
+  type Redactor,
+} from '../diagnostics.js';
 import { DesktopRpcError, type DesktopCapabilitySnapshot } from '../desktop/errors.js';
 import { DialogError, EventsError } from '../events/errors.js';
 import { RpcError } from '../rpc/errors.js';
+import { ToolLimitError } from './limits.js';
 import { SessionError } from '../sessions/errors.js';
 import { TransportError } from '../transport/errors.js';
 
@@ -47,12 +54,40 @@ export interface ToolErrorBody {
   readonly capabilities?: DesktopCapabilitySnapshot;
 }
 
+const DEFAULT_REDACTOR = createRedactor();
+const MAX_ERROR_FIELD_CHARS = 512;
+const MAX_ERROR_CAPABILITY_ENTRIES = 32;
+
 /** The MCP error result, as the SDK expects it. */
 function errorResult(body: ToolErrorBody): CallToolResult {
   return {
     isError: true,
     content: [{ type: 'text', text: `${body.code}: ${body.message}` }],
     structuredContent: { error: body },
+  };
+}
+
+/** Redacts child-derived text fields before an error body reaches MCP content or logs. */
+function redactBody(body: ToolErrorBody, redactor: Redactor): ToolErrorBody {
+  const bounded = (text: string, limit: number = MAX_DIAGNOSTIC_MESSAGE_CHARS): string =>
+    truncateText(redactor.redactText(text), limit);
+  const field = (text: string): string => bounded(text, MAX_ERROR_FIELD_CHARS);
+  return {
+    ...body,
+    message: bounded(body.message),
+    ...(body.sessionId === undefined ? {} : { sessionId: field(body.sessionId) }),
+    ...(body.dialogId === undefined ? {} : { dialogId: field(body.dialogId) }),
+    ...(body.method === undefined ? {} : { method: field(body.method) }),
+    ...(body.remoteCode === undefined ? {} : { remoteCode: field(body.remoteCode) }),
+    ...(body.capabilities === undefined
+      ? {}
+      : {
+          capabilities: {
+            state: body.capabilities.state,
+            methods: body.capabilities.methods.slice(0, MAX_ERROR_CAPABILITY_ENTRIES).map(field),
+            events: body.capabilities.events.slice(0, MAX_ERROR_CAPABILITY_ENTRIES).map(field),
+          },
+        }),
   };
 }
 
@@ -87,7 +122,12 @@ function desktopErrorBody(error: DesktopRpcError): ToolErrorBody {
 export function toToolErrorBody(
   error: unknown,
   onUnexpected?: (error: unknown) => void,
+  redactor: Redactor = DEFAULT_REDACTOR,
 ): ToolErrorBody {
+  return redactBody(toUnredactedToolErrorBody(error, onUnexpected), redactor);
+}
+
+function mapSessionPlaneError(error: unknown): ToolErrorBody | null {
   if (error instanceof SessionError) {
     return { code: error.code, message: error.message };
   }
@@ -107,6 +147,10 @@ export function toToolErrorBody(
   if (error instanceof TransportError) {
     return { code: error.code, message: error.message, outcome: error.outcome };
   }
+  return null;
+}
+
+function mapToolPlaneError(error: unknown): ToolErrorBody | null {
   if (error instanceof RpcError) {
     return { code: error.code, message: error.message };
   }
@@ -115,8 +159,28 @@ export function toToolErrorBody(
   if (error instanceof EventsError) {
     return { code: error.code, message: error.message };
   }
+  if (error instanceof ToolLimitError) {
+    return {
+      code: error.code,
+      message: error.message,
+      // A response cap is checked after the handler ran, so side effects may
+      // exist and a retry is not proven safe; pre-handler refusals are not-sent.
+      outcome: error.code === 'response_too_large' ? 'unknown' : 'not-sent',
+    };
+  }
   if (error instanceof ConfigError) {
     return { code: error.code, message: error.message };
+  }
+  return null;
+}
+
+function toUnredactedToolErrorBody(
+  error: unknown,
+  onUnexpected?: (error: unknown) => void,
+): ToolErrorBody {
+  const known = mapSessionPlaneError(error) ?? mapToolPlaneError(error);
+  if (known !== null) {
+    return known;
   }
   onUnexpected?.(error);
   return {
@@ -129,6 +193,7 @@ export function toToolErrorBody(
 export function toolErrorResult(
   error: unknown,
   onUnexpected?: (error: unknown) => void,
+  redactor: Redactor = DEFAULT_REDACTOR,
 ): CallToolResult {
-  return errorResult(toToolErrorBody(error, onUnexpected));
+  return errorResult(toToolErrorBody(error, onUnexpected, redactor));
 }

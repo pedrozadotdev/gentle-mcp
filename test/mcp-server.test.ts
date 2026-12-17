@@ -15,6 +15,8 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+
+import { createRedactor } from '../src/diagnostics.js';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import type { CompatibilityResult } from '../src/compat.js';
@@ -77,7 +79,12 @@ async function openHarness(): Promise<Harness> {
     bounds: { desktopRequestTimeoutMs: 250 },
     log,
   });
-  const server = createGentleMcpServer({ runtimes: registry, log, version: '0.0.0' });
+  const server = createGentleMcpServer({
+    runtimes: registry,
+    log,
+    version: '0.0.0',
+    redactor: createRedactor(),
+  });
 
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await server.connect(serverTransport);

@@ -45,3 +45,27 @@ jobs:
 
       - name: Build
         run: pnpm build
+
+  windows:
+    name: windows node 24
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Windows process termination and probe tests
+        run: pnpm exec vitest run test/process-tree.test.ts test/version-probe.test.ts

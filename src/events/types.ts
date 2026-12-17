@@ -23,6 +23,7 @@
  * the child never reported stays absent, and `unknown` is a value, not a gap to
  * fill (`docs/architecture.md` §7, §9).
  */
+import type { DiagnosticFields } from '../diagnostics.js';
 import type { ExitInfo, ProcessState } from '../transport/index.js';
 import type { CommandState } from '../rpc/index.js';
 
@@ -425,4 +426,4 @@ export type EventsLogLevel = 'debug' | 'info' | 'warn' | 'error';
  * non-protocol byte off the protocol planes and because the module is silent
  * unless a caller opts in.
  */
-export type EventsLog = (level: EventsLogLevel, message: string) => void;
+export type EventsLog = (level: EventsLogLevel, message: string, fields?: DiagnosticFields) => void;

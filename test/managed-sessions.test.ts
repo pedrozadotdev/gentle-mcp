@@ -1,14 +1,16 @@
 import { spawn as nodeSpawn } from 'node:child_process';
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { CompatibilityResult } from '../src/compat.js';
+import { INTERACTIVE_HOST_ENV } from '../src/config.js';
 import { DialogError } from '../src/events/index.js';
 import {
   DEFAULT_MAX_SESSIONS,
+  SESSION_ERROR_CODES,
   SessionError,
   SessionManager,
   probeShellVersion,
@@ -112,6 +114,14 @@ afterEach(async () => {
   await Promise.all(
     directories.map(async (directory) => rm(directory, { recursive: true, force: true })),
   );
+});
+
+describe('session error vocabulary', () => {
+  it('publishes the stable codes including workspace_changed', () => {
+    expect(SESSION_ERROR_CODES).toContain('workspace_changed');
+    expect(SESSION_ERROR_CODES).toContain('workspace_not_allowed');
+    expect(new Set(SESSION_ERROR_CODES).size).toBe(SESSION_ERROR_CODES.length);
+  });
 });
 
 describe('SessionManager.open', () => {
@@ -218,6 +228,39 @@ describe('session registry', () => {
     expect(recordsOf(eventsB)).toEqual([{ type: 'event', name: 'beta' }]);
     for (const event of eventsA) expect(event.sessionId).toBe(sessionA.id);
     for (const event of eventsB) expect(event.sessionId).toBe(sessionB.id);
+  });
+
+  it('filters a transport environment snapshot passed around the typed option boundary', async () => {
+    const { manager, base } = await openManager({
+      transport: {
+        startupTimeoutMs: 2_000,
+        shutdownGraceMs: 500,
+        killGraceMs: 500,
+        requestTimeoutMs: 2_000,
+        environment: {
+          PATH: process.env.PATH,
+          OPENAI_API_KEY: 'sk-allowed-provider-key',
+          OPENAI_UNEXPECTED_SECRET: 'must-not-reach-child',
+          AWS_BEDROCK_SKIP_AUTH: '1',
+          SECRET_TOKEN: 'host-secret',
+          NODE_OPTIONS: '--require ./evil.cjs',
+          [INTERACTIVE_HOST_ENV]: '0',
+        },
+      } as unknown as NonNullable<SessionManagerOptions['transport']>,
+    });
+    const session = await manager.create({ workspaceRoot: await workspace(base, 'repo') });
+    const probe = await session.transport.request({ id: 'env-probe', type: 'probe' });
+
+    expect(probe).toMatchObject({
+      data: {
+        interactive: '1',
+        openaiKey: 'sk-allowed-provider-key',
+        openaiUnexpected: null,
+        awsSkipAuth: null,
+        secret: null,
+        nodeOptions: null,
+      },
+    });
   });
 
   it('isolates a throwing subscriber from the session and its peers', async () => {
@@ -463,7 +506,7 @@ describe('compat gate', () => {
       probe: () =>
         probeShellVersion({
           executable: VERSION_PROBE_FIXTURE,
-          env: { FAKE_PROBE_MODE: 'unparseable' },
+          env: { ANTHROPIC_API_KEY: 'unparseable' },
         }),
       transport: { spawn: spawnSpy },
     });
@@ -492,6 +535,165 @@ describe('compat gate', () => {
     );
     expect(error.message).toContain('binary_missing');
     expect(manager.list()).toEqual([]);
+  });
+});
+
+describe('workspace race revalidation', () => {
+  it('rejects a symlink retargeted outside the allowed root during the probe', async () => {
+    let releaseProbe!: (result: VersionProbeResult) => void;
+    let signalProbeStarted!: () => void;
+    const probeStarted = new Promise<void>((resolve) => {
+      signalProbeStarted = resolve;
+    });
+    const pendingProbe = new Promise<VersionProbeResult>((resolve) => {
+      releaseProbe = resolve;
+    });
+    const spawnSpy = vi.fn<SpawnFunction>(() => {
+      throw new Error('the retargeted workspace must not spawn');
+    });
+    const { manager, base } = await openManager({
+      probe: async () => {
+        signalProbeStarted();
+        return await pendingProbe;
+      },
+      transport: { spawn: spawnSpy },
+    });
+    const inside = await workspace(base, 'inside');
+    const outside = await workspace(await scratch(), 'outside');
+    const link = join(base, 'link');
+    await symlink(inside, link, 'dir');
+
+    const creating = manager.create({ workspaceRoot: link });
+    await probeStarted;
+    await rm(link, { force: true });
+    await symlink(outside, link, 'dir');
+    releaseProbe({ kind: 'verdict', verdict: COMPATIBLE });
+
+    const error = await rejectsWith(creating, 'workspace_not_allowed');
+    expect(error.message).toContain('outside every allowed root');
+    expect(spawnSpy).not.toHaveBeenCalled();
+    expect(manager.list()).toEqual([]);
+  });
+
+  it('rejects a workspace whose canonical target changes to another allowed directory during the probe', async () => {
+    let releaseProbe!: (result: VersionProbeResult) => void;
+    let signalProbeStarted!: () => void;
+    const probeStarted = new Promise<void>((resolve) => {
+      signalProbeStarted = resolve;
+    });
+    const pendingProbe = new Promise<VersionProbeResult>((resolve) => {
+      releaseProbe = resolve;
+    });
+    const spawnSpy = vi.fn<SpawnFunction>(() => {
+      throw new Error('a changed workspace must not spawn');
+    });
+    const { manager, base } = await openManager({
+      probe: async () => {
+        signalProbeStarted();
+        return await pendingProbe;
+      },
+      transport: { spawn: spawnSpy },
+    });
+    const first = await workspace(base, 'first');
+    const second = await workspace(base, 'second');
+    const link = join(base, 'changing-link');
+    await symlink(first, link, 'dir');
+
+    const creating = manager.create({ workspaceRoot: link });
+    await probeStarted;
+    await rm(link, { force: true });
+    await symlink(second, link, 'dir');
+    releaseProbe({ kind: 'verdict', verdict: COMPATIBLE });
+
+    const error = await rejectsWith(creating, 'workspace_changed');
+    expect(error.message).toContain('the workspace changed while preparing the session');
+    expect(spawnSpy).not.toHaveBeenCalled();
+    expect(manager.list()).toEqual([]);
+  });
+
+  it('releases the workspace reservation and allows retry after failed revalidation', async () => {
+    let releaseProbe!: (result: VersionProbeResult) => void;
+    let signalProbeStarted!: () => void;
+    const probeStarted = new Promise<void>((resolve) => {
+      signalProbeStarted = resolve;
+    });
+    const pendingProbe = new Promise<VersionProbeResult>((resolve) => {
+      releaseProbe = resolve;
+    });
+    let allowSpawn = false;
+    const spawnSpy = vi.fn<SpawnFunction>((executable, args, options) => {
+      if (!allowSpawn) throw new Error('the retargeted workspace must not spawn');
+      return nodeSpawn(executable, [...args], { ...options, stdio: [...options.stdio] });
+    });
+    const { manager, base } = await openManager({
+      probe: async () => {
+        signalProbeStarted();
+        return await pendingProbe;
+      },
+      transport: { spawn: spawnSpy },
+    });
+    const inside = await workspace(base, 'inside');
+    const outside = await workspace(await scratch(), 'outside');
+    const link = join(base, 'retry-link');
+    await symlink(inside, link, 'dir');
+
+    const creating = manager.create({ workspaceRoot: link });
+    await probeStarted;
+    await rm(link, { force: true });
+    await symlink(outside, link, 'dir');
+    releaseProbe({ kind: 'verdict', verdict: COMPATIBLE });
+
+    const error = await rejectsWith(creating, 'workspace_not_allowed');
+    expect(error.message).toContain('outside every allowed root');
+    expect(spawnSpy).not.toHaveBeenCalled();
+    expect(manager.list()).toEqual([]);
+
+    await rm(link, { force: true });
+    await symlink(inside, link, 'dir');
+    allowSpawn = true;
+    const retry = await manager.create({ workspaceRoot: link });
+
+    expect(retry.workspaceRoot).toBe(inside);
+    expect(spawnSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not spawn when shutdown is requested during the asynchronous probe, even if the workspace changes', async () => {
+    let releaseProbe!: (result: VersionProbeResult) => void;
+    let signalProbeStarted!: () => void;
+    const probeStarted = new Promise<void>((resolve) => {
+      signalProbeStarted = resolve;
+    });
+    const pendingProbe = new Promise<VersionProbeResult>((resolve) => {
+      releaseProbe = resolve;
+    });
+    const spawnSpy = vi.fn<SpawnFunction>(() => {
+      throw new Error('shutdown must prevent the child from spawning');
+    });
+    const { manager, base } = await openManager({
+      probe: async () => {
+        signalProbeStarted();
+        return await pendingProbe;
+      },
+      transport: { spawn: spawnSpy },
+    });
+    const inside = await workspace(base, 'inside');
+    const outside = await workspace(await scratch(), 'outside');
+    const link = join(base, 'shutdown-link');
+    await symlink(inside, link, 'dir');
+
+    const creating = manager.create({ workspaceRoot: link });
+    await probeStarted;
+    const summary = await manager.shutdown();
+    await rm(link, { force: true });
+    await symlink(outside, link, 'dir');
+    releaseProbe({ kind: 'verdict', verdict: COMPATIBLE });
+
+    const error = await rejectsWith(creating, 'shutting_down');
+    expect(error.message).toContain('shutting down');
+    expect(spawnSpy).not.toHaveBeenCalled();
+    expect(manager.list()).toEqual([]);
+    expect(summary.sessions).toEqual([]);
+    expect(summary.failures).toEqual([]);
   });
 });
 

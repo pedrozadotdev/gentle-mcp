@@ -32,6 +32,8 @@
  * Diagnostics go to stderr only; stdout carries protocol records only.
  */
 
+import { Buffer } from 'node:buffer';
+
 const argv = process.argv.slice(2);
 const ignoreSignals = argv.includes('--ignore-signals');
 const rejectCommands = argv.includes('--reject');
@@ -73,6 +75,39 @@ function respond(command, data) {
   emit({ id: command.id, type: 'response', command: command.type, success: true, data }, command);
 }
 
+/** Builds the records for a `burst` command in one write. */
+function burstLines(command) {
+  const count = Number(command.count ?? 3);
+  const lines = [];
+  for (let index = 0; index < count; index += 1) {
+    lines.push(JSON.stringify({ type: 'event', name: `burst-${index}` }));
+  }
+  if (command.dialog === true) {
+    lines.push(
+      JSON.stringify({
+        type: 'extension_ui_request',
+        id: command.dialogId ?? 'dialog-1',
+        method: 'confirm',
+        title: 'Proceed?',
+      }),
+    );
+  }
+  return lines;
+}
+
+/** Writes child stderr, optionally split across two chunks for redaction tests. */
+function writeStderr(command) {
+  const text = command.text ?? 'diagnostic line\n';
+  if (command.split === true) {
+    const bytes = Buffer.from(text, 'utf8');
+    const at = Math.min(Number(command.splitAt ?? Math.floor(bytes.length / 2)), bytes.length);
+    process.stderr.write(bytes.subarray(0, at));
+    setTimeout(() => process.stderr.write(bytes.subarray(at)), 10);
+    return;
+  }
+  process.stderr.write(text);
+}
+
 /** Builds the `extension_ui_request` a `dialog` command asks for. */
 function dialogRequest(command) {
   const method = command.method ?? 'confirm';
@@ -111,7 +146,12 @@ function handle(command) {
         argv,
         cwd: process.cwd(),
         interactive: process.env.GENTLE_SHELL_INTERACTIVE_HOST ?? null,
-        extra: process.env.FAKE_CHILD_EXTRA ?? null,
+        locale: process.env.LANG ?? null,
+        secret: process.env.SECRET_TOKEN ?? null,
+        nodeOptions: process.env.NODE_OPTIONS ?? null,
+        openaiKey: process.env.OPENAI_API_KEY ?? null,
+        openaiUnexpected: process.env.OPENAI_UNEXPECTED_SECRET ?? null,
+        awsSkipAuth: process.env.AWS_BEDROCK_SKIP_AUTH ?? null,
       });
       return;
 
@@ -186,27 +226,11 @@ function handle(command) {
       write({ type: 'event', name: command.name ?? 'agent_start' });
       return;
 
-    case 'burst': {
+    case 'burst':
       // Several records in one write, which is how a handoff buffer overflows
       // for real: the reader emits them all in a single turn.
-      const count = Number(command.count ?? 3);
-      const lines = [];
-      for (let index = 0; index < count; index += 1) {
-        lines.push(JSON.stringify({ type: 'event', name: `burst-${index}` }));
-      }
-      if (command.dialog === true) {
-        lines.push(
-          JSON.stringify({
-            type: 'extension_ui_request',
-            id: command.dialogId ?? 'dialog-1',
-            method: 'confirm',
-            title: 'Proceed?',
-          }),
-        );
-      }
-      process.stdout.write(`${lines.join('\n')}\n`);
+      process.stdout.write(`${burstLines(command).join('\n')}\n`);
       return;
-    }
 
     case 'dialog':
       write(dialogRequest(command));
@@ -237,7 +261,7 @@ function handle(command) {
       return;
 
     case 'stderr':
-      process.stderr.write(command.text ?? 'diagnostic line\n');
+      writeStderr(command);
       respond(command, null);
       return;
 

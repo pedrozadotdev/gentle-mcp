@@ -28,9 +28,14 @@
  * (`docs/protocols.md:451`, `:452`).
  */
 import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 
+import { buildChildEnvironment, INTERACTIVE_HOST_ENV } from '../config.js';
+import { createRedactor } from '../diagnostics.js';
+import type { DiagnosticFields, Redactor } from '../diagnostics.js';
 import { TransportError } from './errors.js';
-import { JsonlReader, describeRawRecord, encodeRecord } from './jsonl.js';
+import { JsonlReader, encodeRecord } from './jsonl.js';
+import { planTermination, sendTerminationSignal } from './process-tree.js';
 import { RequestCorrelator } from './request-correlator.js';
 import { StderrTail } from './stderr-tail.js';
 import { Subscribers } from './subscribers.js';
@@ -47,10 +52,10 @@ import type { StderrTailSnapshot } from './stderr-tail.js';
 /**
  * Capability flag forced onto every managed child (`docs/security.md:102`).
  *
- * It is set **after** the caller's overrides, because `docs/security.md:106`
- * forbids accepting a client-supplied value for it.
+ * The policy lives in `src/config.ts`, which forces the exact value `"1"` and
+ * never accepts a host- or client-supplied value for it.
  */
-export const INTERACTIVE_HOST_ENV = 'GENTLE_SHELL_INTERACTIVE_HOST';
+export { INTERACTIVE_HOST_ENV };
 
 /** The fixed RPC prefix, before any caller-supplied argument (`docs/architecture.md:145`). */
 export const RPC_MODE_ARGS = ['--mode', 'rpc'] as const;
@@ -63,6 +68,12 @@ export const DEFAULT_SHUTDOWN_GRACE_MS = 5_000;
 
 /** How long each signal escalation waits for the child to die (`docs/architecture.md:396`). */
 export const DEFAULT_KILL_GRACE_MS = 5_000;
+
+/** Maximum pending stderr text before a newline is seen, in characters. */
+const MAX_PENDING_STDERR_CHARS = 16_384;
+
+/** Carry kept when flushing an oversized unterminated stderr chunk. */
+const STDERR_REDACTION_CARRY_CHARS = 1_024;
 
 /**
  * Where the child is in its transport lifecycle (`docs/architecture.md:153`).
@@ -93,7 +104,11 @@ export type TransportLogLevel = 'debug' | 'info' | 'warn' | 'error';
  * `docs/architecture.md:240` keeps every non-protocol byte off the protocol
  * planes and because a test asserts the module is silent by default.
  */
-export type TransportLog = (level: TransportLogLevel, message: string) => void;
+export type TransportLog = (
+  level: TransportLogLevel,
+  message: string,
+  fields?: DiagnosticFields,
+) => void;
 
 /** One observable transport fact, fanned out to subscribers in frame order. */
 export type TransportEvent =
@@ -120,6 +135,7 @@ export interface SpawnOptionsShape {
   readonly env: NodeJS.ProcessEnv;
   readonly stdio: readonly ['pipe', 'pipe', 'pipe'];
   readonly detached: boolean;
+  readonly shell: false;
 }
 
 /** Spawns the child; the default is `node:child_process`, tests pass a fake. */
@@ -136,8 +152,17 @@ export interface TransportOptions {
   readonly workspaceRoot: string;
   /** Appended after {@link RPC_MODE_ARGS}, so the RPC mode can never be displaced. */
   readonly args?: readonly string[];
-  /** Overrides merged over `process.env`; `GENTLE_SHELL_INTERACTIVE_HOST` is forced last. */
-  readonly env?: Readonly<Record<string, string>>;
+  /**
+   * Host environment snapshot filtered through the child allow/deny policy;
+   * defaults to `process.env` captured at construction. Arbitrary overrides are
+   * refused, so no caller can inject a denied variable or secret.
+   */
+  readonly environment?: Readonly<Record<string, string | undefined>>;
+  /**
+   * Removed arbitrary environment override from earlier transport options.
+   * Supplying it is rejected explicitly instead of being silently ignored.
+   */
+  readonly env?: never;
   readonly startupTimeoutMs?: number;
   readonly shutdownGraceMs?: number;
   readonly killGraceMs?: number;
@@ -190,6 +215,7 @@ const defaultSpawn: SpawnFunction = (executable, args, options) =>
     env: options.env,
     stdio: [...options.stdio],
     detached: options.detached,
+    shell: false,
   });
 
 /** Rejects a number that cannot bound anything, quoting it like the sibling modules. */
@@ -217,6 +243,16 @@ function requirePositiveInteger(value: number, name: string): number {
     throw new TypeError(`${name} must be a positive integer, received ${JSON.stringify(value)}`);
   }
   return value;
+}
+
+/** True for the first UTF-16 code unit of a surrogate pair. */
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+/** True for the second UTF-16 code unit of a surrogate pair. */
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
 }
 
 /** Validates an optional bound and keeps `undefined` meaning "use the collaborator default". */
@@ -253,18 +289,23 @@ export class ProcessTransport {
   readonly #executable: string;
   readonly #workspaceRoot: string;
   readonly #args: readonly string[];
-  readonly #env: Readonly<Record<string, string>>;
+  readonly #environment: Readonly<Record<string, string | undefined>>;
   readonly #startupTimeoutMs: number;
   readonly #shutdownGraceMs: number;
   readonly #killGraceMs: number;
   readonly #writeTimeoutMs: number | undefined;
   readonly #processGroup: boolean;
   readonly #log: TransportLog;
+  readonly #redactor: Redactor;
   readonly #spawnImpl: SpawnFunction;
+  readonly #treeAttributable: boolean;
   readonly #correlator: RequestCorrelator;
   readonly #reader: JsonlReader;
   readonly #stderr: StderrTail;
+  readonly #stderrDecoder = new StringDecoder('utf8');
   readonly #subscribers: Subscribers<TransportEvent>;
+  #stderrPending = '';
+  #stderrEnded = false;
   /** Signals sent over the transport's whole lifetime, in order. */
   readonly #signals: NodeJS.Signals[] = [];
   /** Callbacks waiting for an exit observation, used by shutdown only. */
@@ -284,10 +325,16 @@ export class ProcessTransport {
   #exitInfo: ExitInfo | null = null;
 
   constructor(options: TransportOptions) {
+    if ('env' in options) {
+      throw new TypeError(
+        'env is not supported as an arbitrary child environment override; pass a sanitized host snapshot as environment',
+      );
+    }
+
     this.#executable = options.executable;
     this.#workspaceRoot = options.workspaceRoot;
     this.#args = options.args ?? [];
-    this.#env = options.env ?? {};
+    this.#environment = { ...(options.environment ?? process.env) };
 
     // Validated eagerly: a bound that cannot bound anything is a caller bug, and
     // finding it at spawn time would hide it behind a process that already ran.
@@ -317,7 +364,9 @@ export class ProcessTransport {
     this.#processGroup =
       options.processGroup ?? (options.spawn === undefined && process.platform !== 'win32');
     this.#log = options.log ?? SILENT_LOG;
+    this.#redactor = createRedactor(this.#environment);
     this.#spawnImpl = options.spawn ?? defaultSpawn;
+    this.#treeAttributable = options.spawn === undefined;
 
     const requestTimeoutMs = optionalPositiveInteger(options.requestTimeoutMs, 'requestTimeoutMs');
     const maxPendingRequests = optionalPositiveInteger(
@@ -585,6 +634,7 @@ export class ProcessTransport {
         env: this.#childEnvironment(),
         stdio: ['pipe', 'pipe', 'pipe'],
         detached: this.#processGroup,
+        shell: false,
       });
     } catch (error) {
       this.#failStart(
@@ -617,9 +667,9 @@ export class ProcessTransport {
     this.#wire(child);
   }
 
-  /** `docs/security.md:106`: the caller's environment can never win this flag. */
+  /** `docs/security.md` §5.4: allow-listed host variables plus the forced flag. */
   #childEnvironment(): NodeJS.ProcessEnv {
-    return { ...process.env, ...this.#env, [INTERACTIVE_HOST_ENV]: '1' };
+    return buildChildEnvironment(this.#environment, { interactiveHost: true });
   }
 
   #wire(child: ChildProcess): void {
@@ -648,6 +698,12 @@ export class ProcessTransport {
     });
     child.stderr?.on('data', (chunk: Buffer) => {
       this.#onStderr(chunk);
+    });
+    child.stderr?.on('end', () => {
+      this.#finishStderr();
+    });
+    child.stderr?.on('close', () => {
+      this.#finishStderr();
     });
 
     // A stream error is reported, never thrown: an escaping 'error' event would
@@ -786,6 +842,7 @@ export class ProcessTransport {
           this.#log(
             'debug',
             `late or unknown response ${JSON.stringify(correlation.id)} discarded`,
+            { correlationId: correlation.id },
           );
         }
         if (correlation.kind === 'matched') {
@@ -798,7 +855,10 @@ export class ProcessTransport {
       }
 
       case 'invalid':
-        this.#log('error', `protocol desync: ${event.reason} in ${describeRawRecord(event.raw)}`);
+        this.#log(
+          'error',
+          `protocol desync: ${event.reason} in ${this.#redactor.describeRecord(event.raw)}`,
+        );
         this.#desync('protocol_desync', event.reason, event.raw);
         return;
 
@@ -873,13 +933,103 @@ export class ProcessTransport {
   }
 
   #onStderr(chunk: Buffer): void {
-    this.#stderr.append(chunk);
-    // The child's stderr may quote a prompt, a dialog answer, or an environment
-    // value, and no redactor can recognise free text. `docs/security.md:239`
-    // prohibits that content in a log field, so only its size is logged; the text
-    // stays available on the `stderr` event and in the bounded tail.
+    this.#stderrPending += this.#stderrDecoder.write(chunk);
+    this.#flushStderrAvailable();
     this.#log('debug', `child stderr: ${chunk.length} bytes`);
-    this.#emit({ kind: 'stderr', text: chunk.toString('utf8') });
+  }
+
+  /**
+   * Redacts and emits stderr when a bounded buffer is ready: either text ending
+   * in a complete line, or an oversized unterminated window. A trailing line
+   * that could continue a cross-line credential pattern is held back, and a
+   * chunk without a newline is kept whole so a secret split across chunks is
+   * redacted once complete.
+   */
+  #flushStderrAvailable(): void {
+    if (this.#stderrPending.length > MAX_PENDING_STDERR_CHARS) {
+      // Redact the whole window before cutting so a token straddling the cut is
+      // matched once; the retained carry is already redacted and safe to extend.
+      // Hold back at least the longest sensitive environment value so a partial
+      // secret at the end of the window is never emitted as a prefix.
+      const redacted = this.#redactor.redactText(this.#stderrPending);
+      const carryChars = Math.max(STDERR_REDACTION_CARRY_CHARS, this.#redactor.maxSecretLength);
+      let cut = Math.max(0, redacted.length - carryChars);
+      if (
+        cut > 0 &&
+        cut < redacted.length &&
+        isHighSurrogate(redacted.charCodeAt(cut - 1)) &&
+        isLowSurrogate(redacted.charCodeAt(cut))
+      ) {
+        // Keep both halves of a surrogate pair together rather than retaining
+        // half a code point in the carry/event boundary.
+        cut += 1;
+      }
+      const piece = redacted.slice(0, cut);
+      this.#stderrPending = redacted.slice(cut);
+      this.#appendStderrEvent(piece);
+      return;
+    }
+
+    if (!/[\r\n]$/.test(this.#stderrPending)) {
+      return;
+    }
+
+    const terminatorLength = this.#stderrPending.endsWith('\r\n') ? 2 : 1;
+    const searchEnd = this.#stderrPending.length - terminatorLength - 1;
+    const lineBreak =
+      searchEnd < 0
+        ? -1
+        : Math.max(
+            this.#stderrPending.lastIndexOf('\n', searchEnd),
+            this.#stderrPending.lastIndexOf('\r', searchEnd),
+          );
+    const lineStart = lineBreak + 1;
+    const lastLine = this.#stderrPending.slice(lineStart);
+    const content = lastLine.slice(0, lastLine.length - terminatorLength);
+    if (/(?:[:=]|\bBearer)\s*$/.test(content)) {
+      if (lineStart > 0) {
+        this.#emitStderrText(this.#stderrPending.slice(0, lineStart));
+        this.#stderrPending = lastLine;
+      }
+      return;
+    }
+
+    const batch = this.#stderrPending;
+    this.#stderrPending = '';
+    this.#emitStderrText(batch);
+  }
+
+  /** Ends the decoder and flushes all remaining stderr once the pipe closes. */
+  #finishStderr(): void {
+    if (this.#stderrEnded) {
+      return;
+    }
+    this.#stderrEnded = true;
+    this.#stderrPending += this.#stderrDecoder.end();
+    const remaining = this.#stderrPending;
+    this.#stderrPending = '';
+    this.#emitStderrText(remaining);
+  }
+
+  /** Flushes the buffered text on process exit without ending the pipe decoder. */
+  #flushStderrAtExit(): void {
+    const pending = this.#stderrPending;
+    this.#stderrPending = '';
+    if (pending !== '') {
+      this.#emitStderrText(pending);
+    }
+  }
+
+  #emitStderrText(text: string): void {
+    this.#appendStderrEvent(this.#redactor.redactText(text));
+  }
+
+  #appendStderrEvent(redacted: string): void {
+    if (redacted === '') {
+      return;
+    }
+    this.#stderr.append(redacted);
+    this.#emit({ kind: 'stderr', text: redacted });
   }
 
   #handleExit(code: number | null, signal: NodeJS.Signals | null): void {
@@ -911,6 +1061,7 @@ export class ProcessTransport {
     }
 
     this.#settleStart?.(outcome);
+    this.#flushStderrAtExit();
     this.#emit({ kind: 'exit', exit, stderr: this.#stderr.snapshot(), state: this.#state });
 
     for (const watcher of [...this.#exitWatchers]) {
@@ -1112,25 +1263,16 @@ export class ProcessTransport {
     // record is dropped again when no delivery attempt succeeded.
     this.#signals.push(signal);
 
-    const pid = this.#child.pid;
-    if (this.#processGroup && pid !== undefined) {
-      try {
-        process.kill(-pid, signal);
-        return true;
-      } catch (error) {
-        // Fall through to the direct handle: the group may be gone already, or
-        // signalling it may be refused. Logged so a group-level EPERM is not
-        // invisible when the direct handle succeeds anyway.
-        this.#log('debug', `could not signal the child's group: ${describeCause(error)}`);
-      }
-    }
-
-    try {
-      if (this.#child.kill(signal)) {
-        return true;
-      }
-    } catch (error) {
-      this.#log('debug', `could not send ${signal} to the child: ${describeCause(error)}`);
+    const plan = planTermination(process.platform, this.#processGroup, this.#child.pid, {
+      environment: this.#environment,
+      treeAllowed: this.#treeAttributable,
+    });
+    if (
+      sendTerminationSignal(this.#child, signal, plan, (message) => {
+        this.#log('debug', message);
+      })
+    ) {
+      return true;
     }
 
     this.#signals.pop();

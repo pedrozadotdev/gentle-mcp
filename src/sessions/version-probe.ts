@@ -10,7 +10,13 @@
 import { spawn } from 'node:child_process';
 
 import { checkCompatibility, type CompatibilityResult } from '../compat.js';
-import type { SpawnFunction, SpawnOptionsShape } from '../transport/index.js';
+import { buildChildEnvironment } from '../config.js';
+import {
+  planTermination,
+  sendTerminationSignal,
+  type SpawnFunction,
+  type SpawnOptionsShape,
+} from '../transport/index.js';
 
 /** The only accepted probe (`docs/architecture.md:547`). */
 export const PROBE_ARGS = ['--version', '--json'] as const;
@@ -43,7 +49,11 @@ export type VersionProbeResult =
 export interface VersionProbeOptions {
   /** `GENTLE_SHELL_BIN`: an executable name resolved on `PATH`, or a path. */
   readonly executable: string;
-  /** Merged over `process.env`, so `PATH` and `HOME` reach the probe as usual. */
+  /**
+   * Additional host environment entries merged over `process.env` and filtered
+   * through the child allow-list; the probe is not an RPC child, so it receives
+   * no interactive-host capability flag.
+   */
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly cwd?: string;
   readonly timeoutMs?: number;
@@ -61,7 +71,21 @@ const defaultSpawn: SpawnFunction = (executable, args, options) =>
     env: options.env,
     stdio: [...options.stdio],
     detached: options.detached,
+    shell: false,
   });
+
+/** Kills the probe tree on timeout or output overflow, POSIX group or Windows tree. */
+function killProbe(
+  child: ReturnType<SpawnFunction>,
+  processGroup: boolean,
+  treeAllowed: boolean,
+): void {
+  const plan = planTermination(process.platform, processGroup, child.pid, {
+    environment: process.env,
+    treeAllowed,
+  });
+  sendTerminationSignal(child, 'SIGKILL', plan);
+}
 
 /** Prints what happened with a bounded stderr tail, without repeating the payload. */
 function describeFailure(error: unknown): string {
@@ -87,11 +111,17 @@ export async function probeShellVersion(options: VersionProbeOptions): Promise<V
   const timeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
   const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_PROBE_MAX_OUTPUT_BYTES;
   const spawnChild = options.spawn ?? defaultSpawn;
+  // An injected spawn seam is unattributable: it cannot be proven to lead the
+  // process group or tree, so it only receives direct-child signalling on any
+  // platform (matching ProcessTransport).
+  const treeAllowed = options.spawn === undefined;
+  const useProcessGroup = treeAllowed && process.platform !== 'win32';
   const spawnOptions: SpawnOptionsShape = {
     cwd: options.cwd ?? process.cwd(),
-    env: { ...process.env, ...options.env },
+    env: buildChildEnvironment({ ...process.env, ...options.env }, { interactiveHost: false }),
     stdio: ['pipe', 'pipe', 'pipe'],
-    detached: false,
+    detached: useProcessGroup,
+    shell: false,
   };
 
   return new Promise<VersionProbeResult>((resolve) => {
@@ -119,7 +149,7 @@ export async function probeShellVersion(options: VersionProbeOptions): Promise<V
     }
 
     const timer = setTimeout(() => {
-      child.kill('SIGKILL');
+      killProbe(child, useProcessGroup, treeAllowed);
       finish({
         kind: 'failed',
         code: 'probe_timeout',
@@ -131,7 +161,7 @@ export async function probeShellVersion(options: VersionProbeOptions): Promise<V
       if (settled) return;
       bytes += chunk.length;
       if (bytes > maxOutputBytes) {
-        child.kill('SIGKILL');
+        killProbe(child, useProcessGroup, treeAllowed);
         finish({
           kind: 'failed',
           code: 'probe_output_too_large',

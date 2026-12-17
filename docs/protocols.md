@@ -338,8 +338,10 @@ queue (`dialog-queue.ts`):
 | Wait              | A promise that resolves the moment an event after the cursor is pushed — no timer polling. Default bound 30 000 ms per wait, abortable, and it never answers a dialog. A closed queue settles the wait as `closed` once nothing is left to deliver. |
 
 Every dialog bound is a per-controller constructor option (`dialogTimeoutMs`, `maxPendingDialogs`,
-`maxSettledDialogs`, `maxDialogEvents`); environment wiring is #11, as are per-record byte caps and
-the session-level failure escalation on a pathological table.
+`maxSettledDialogs`, `maxDialogEvents`) wired to `GENTLE_MCP_*` configuration in Wave 5 (#11).
+Retained records are bounded by `GENTLE_MCP_MAX_RECORD_BYTES`, tool results by
+`GENTLE_MCP_MAX_TOOL_RESPONSE_BYTES`, and waits by the 600 000 ms schema cap; session-level failure
+escalation on a pathological pending table remains a future transport fail path (not claimed).
 
 ### 3.5 Gentle-pi tool names are not UI methods
 

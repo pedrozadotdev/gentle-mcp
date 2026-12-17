@@ -13,6 +13,7 @@ export const SESSION_ERROR_CODES = [
   'workspace_not_found',
   'workspace_not_a_directory',
   'workspace_not_allowed',
+  'workspace_changed',
   'workspace_in_use',
   'session_limit_reached',
   'session_not_found',
