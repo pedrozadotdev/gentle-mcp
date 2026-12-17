@@ -297,6 +297,32 @@ function parseGentleShellBin(raw: string | undefined, fileValue?: string): strin
   });
 }
 
+function workspaceRootKey(root: string): string {
+  return process.platform === 'win32' ? root.toLowerCase() : root;
+}
+
+function collectWorkspaceRoots(
+  entries: readonly string[],
+  invalid: (entry: string) => ConfigError,
+): readonly string[] {
+  const roots: string[] = [];
+  const seen = new Set<string>();
+
+  for (const entry of entries) {
+    const trimmed = entry.trim();
+    if (!isAbsolute(trimmed)) {
+      throw invalid(trimmed);
+    }
+    const key = workspaceRootKey(trimmed);
+    if (!seen.has(key)) {
+      seen.add(key);
+      roots.push(trimmed);
+    }
+  }
+
+  return roots;
+}
+
 function parseWorkspaceRoots(
   raw: string | undefined,
   fileValue?: readonly string[],
@@ -305,31 +331,18 @@ function parseWorkspaceRoots(
     return fileValue ?? [];
   }
   if (raw.trim() === '') {
-    return [];
+    return fileValue ?? [];
   }
 
-  const roots: string[] = [];
-  const seen = new Set<string>();
-
-  for (const entry of raw.split(delimiter)) {
-    const trimmed = entry.trim();
-    if (!isAbsolute(trimmed)) {
-      throw new ConfigError({
-        code: 'invalid-workspace-roots',
-        variable: CONFIG_VARIABLES.workspaceRoots,
-        value: raw,
-        accepted: WORKSPACE_ROOTS_ACCEPTED_VALUES,
-        detail: `entry ${JSON.stringify(trimmed)} is not an absolute path`,
-      });
-    }
-
-    if (!seen.has(trimmed)) {
-      seen.add(trimmed);
-      roots.push(trimmed);
-    }
-  }
-
-  return roots;
+  return collectWorkspaceRoots(raw.split(delimiter), (trimmed) => {
+    return new ConfigError({
+      code: 'invalid-workspace-roots',
+      variable: CONFIG_VARIABLES.workspaceRoots,
+      value: raw,
+      accepted: WORKSPACE_ROOTS_ACCEPTED_VALUES,
+      detail: `entry ${JSON.stringify(trimmed)} is not an absolute path`,
+    });
+  });
 }
 
 function parseLimit(
@@ -359,17 +372,36 @@ function parseLimit(
   });
 }
 
+function limitValue(
+  field: keyof OperationalLimits,
+  env: Readonly<Record<string, string | undefined>>,
+  fileLimits?: Readonly<Partial<OperationalLimits>>,
+): number {
+  return parseLimit(field, env[CONFIG_VARIABLES[field]], fileLimits?.[field]);
+}
+
 function parseLimits(
   env: Readonly<Record<string, string | undefined>>,
   fileLimits?: Readonly<Partial<OperationalLimits>>,
 ): OperationalLimits {
-  const limits: Record<string, number> = {};
-  const fields = Object.keys(DEFAULT_LIMITS) as (keyof OperationalLimits)[];
-  for (const field of fields) {
-    const variable = CONFIG_VARIABLES[field];
-    limits[field] = parseLimit(field, env[variable], fileLimits?.[field]);
-  }
-  return limits as unknown as OperationalLimits;
+  return {
+    maxSessions: limitValue('maxSessions', env, fileLimits),
+    maxBufferedEvents: limitValue('maxBufferedEvents', env, fileLimits),
+    eventCapacity: limitValue('eventCapacity', env, fileLimits),
+    maxRecordBytes: limitValue('maxRecordBytes', env, fileLimits),
+    stderrTailBytes: limitValue('stderrTailBytes', env, fileLimits),
+    maxPendingRequests: limitValue('maxPendingRequests', env, fileLimits),
+    requestTimeoutMs: limitValue('requestTimeoutMs', env, fileLimits),
+    dialogTimeoutMs: limitValue('dialogTimeoutMs', env, fileLimits),
+    maxPendingDialogs: limitValue('maxPendingDialogs', env, fileLimits),
+    maxSettledDialogs: limitValue('maxSettledDialogs', env, fileLimits),
+    maxDialogEvents: limitValue('maxDialogEvents', env, fileLimits),
+    maxRetainedRuntimes: limitValue('maxRetainedRuntimes', env, fileLimits),
+    maxToolInputBytes: limitValue('maxToolInputBytes', env, fileLimits),
+    maxToolResponseBytes: limitValue('maxToolResponseBytes', env, fileLimits),
+    maxConcurrentRequests: limitValue('maxConcurrentRequests', env, fileLimits),
+    maxRequestsPerSecond: limitValue('maxRequestsPerSecond', env, fileLimits),
+  };
 }
 
 /** Capability flag for managed RPC children (`docs/security.md` §3). */
@@ -714,26 +746,29 @@ function parseConfigFileWorkspaceRoots(source: string, value: unknown): readonly
       value,
     );
   }
-  const roots: string[] = [];
-  const seen = new Set<string>();
+  const entries: string[] = [];
   for (const [index, entry] of value.entries()) {
-    const field = `workspaceRoots[${index}]`;
-    if (typeof entry !== 'string' || entry.trim() === '' || !isAbsolute(entry.trim())) {
+    if (typeof entry !== 'string') {
       throw configFileError(
         source,
-        field,
+        `workspaceRoots[${index}]`,
         `entry ${previewValue(entry)} is not an absolute path`,
         'an array of absolute directory paths',
         entry,
       );
     }
-    const trimmed = entry.trim();
-    if (!seen.has(trimmed)) {
-      seen.add(trimmed);
-      roots.push(trimmed);
-    }
+    entries.push(entry);
   }
-  return roots;
+  return collectWorkspaceRoots(entries, (entry) => {
+    const index = entries.indexOf(entry);
+    return configFileError(
+      source,
+      `workspaceRoots[${index}]`,
+      `entry ${previewValue(entry)} is not an absolute path`,
+      'an array of absolute directory paths',
+      entry,
+    );
+  });
 }
 
 function parseConfigFileLimits(
@@ -798,7 +833,16 @@ function parseConfigFileEnvironmentPolicy(
     interactiveHost: 'forced-rpc',
   };
   for (const field of ENVIRONMENT_POLICY_FIELDS) {
-    if (!Object.hasOwn(value, field) || value[field] !== expected[field]) {
+    if (!Object.hasOwn(value, field)) {
+      throw configFileError(
+        source,
+        `environmentPolicy.${field}`,
+        `missing required environment policy field ${JSON.stringify(field)}`,
+        JSON.stringify(expected[field]),
+        undefined,
+      );
+    }
+    if (value[field] !== expected[field]) {
       throw configFileError(
         source,
         `environmentPolicy.${field}`,
@@ -876,10 +920,33 @@ export function parseConfigFile(content: string, source: string): ConfigFileValu
  *
  * @throws {ConfigError} when a present variable or file value is invalid.
  */
+function assertEnvironmentPolicy(policy: EnvironmentPolicyDeclaration | undefined): void {
+  if (policy === undefined) {
+    return;
+  }
+  const expected: EnvironmentPolicyDeclaration = {
+    mode: 'allowlist',
+    providerCredentials: 'host-environment',
+    interactiveHost: 'forced-rpc',
+  };
+  for (const field of ENVIRONMENT_POLICY_FIELDS) {
+    if (policy[field] !== expected[field]) {
+      throw new ConfigError({
+        code: 'invalid-config-file',
+        variable: `environmentPolicy.${field}`,
+        value: previewValue(policy[field]),
+        accepted: JSON.stringify(expected[field]),
+        detail: `value ${previewValue(policy[field])} does not match the shipped allow-list policy`,
+      });
+    }
+  }
+}
+
 export function parseConfig(
   env: Readonly<Record<string, string | undefined>>,
   file?: ConfigFileValues,
 ): GentleMcpConfig {
+  assertEnvironmentPolicy(file?.environmentPolicy);
   return {
     gentleShellBin: parseGentleShellBin(env[CONFIG_VARIABLES.gentleShellBin], file?.gentleShellBin),
     logLevel: parseLogLevel(env[CONFIG_VARIABLES.logLevel], file?.logLevel),

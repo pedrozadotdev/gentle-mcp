@@ -178,6 +178,26 @@ describe('parseConfig with config file values', () => {
     expect(config.limits.dialogTimeoutMs).toBe(120000);
   });
 
+  it('falls back to file roots when the environment variable is explicitly blank', () => {
+    const config = parseConfig({ GENTLE_MCP_WORKSPACE_ROOTS: '   ' }, file);
+    expect(config.workspaceRoots).toEqual([WORKSPACE]);
+  });
+
+  it('rejects a directly constructed invalid environment policy declaration', () => {
+    const error = captureConfigError(() =>
+      parseConfig(
+        {},
+        {
+          environmentPolicy: {
+            mode: 'passthrough',
+          } as unknown as NonNullable<typeof file.environmentPolicy>,
+        },
+      ),
+    );
+    expect(error.code).toBe('invalid-config-file');
+    expect(error.message).toContain('does not match the shipped allow-list policy');
+  });
+
   it('still rejects an invalid environment override instead of storing the file value', () => {
     const error = captureConfigError(() => parseConfig({ GENTLE_MCP_MAX_SESSIONS: '0' }, file));
     expect(error.code).toBe('invalid-limit');

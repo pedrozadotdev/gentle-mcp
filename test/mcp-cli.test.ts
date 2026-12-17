@@ -54,6 +54,8 @@ describe('classifyCliArgs', () => {
       ['--config'],
       ['--config', '   '],
       ['--config='],
+      ['--config', '--help'],
+      ['--config', '--config=/x'],
       ['--config', '/a', '--config', '/b'],
     ]) {
       const intent = classifyCliArgs(argv);

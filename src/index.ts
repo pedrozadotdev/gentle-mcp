@@ -19,7 +19,7 @@
  * `src/cli.ts`, and the shutdown controller lives in `src/mcp/shutdown.ts`, so both
  * are covered by tests instead of only by a manual run.
  */
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -66,6 +66,9 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : 'an unknown failure';
 }
 
+/** The largest config file accepted at startup (1 MiB). */
+const MAX_CONFIG_FILE_BYTES = 1_048_576;
+
 /** Reads and parses the selected config file, or reports the failure on stderr. */
 function readConfigFile(configPath: string): ConfigFileValues | null {
   const trimmed = configPath.trim();
@@ -74,18 +77,26 @@ function readConfigFile(configPath: string): ConfigFileValues | null {
     return null;
   }
   const absolute = resolve(trimmed);
+  const displaySource = describeArgument(absolute);
   let content: string;
   try {
+    const info = statSync(absolute);
+    if (!info.isFile()) {
+      throw new Error('not a regular file');
+    }
+    if (info.size > MAX_CONFIG_FILE_BYTES) {
+      throw new Error(`file is larger than ${MAX_CONFIG_FILE_BYTES} bytes`);
+    }
     content = readFileSync(absolute, 'utf8');
   } catch (error) {
     log(
       'error',
-      `configuration error: could not read config file ${describeArgument(absolute)}: ${messageOf(error)}`,
+      `configuration error: could not read config file ${displaySource}: ${describeArgument(messageOf(error))}`,
     );
     return null;
   }
   try {
-    return parseConfigFile(content, absolute);
+    return parseConfigFile(content, displaySource);
   } catch (error) {
     if (error instanceof ConfigError) {
       log('error', `configuration error: ${error.message}`);

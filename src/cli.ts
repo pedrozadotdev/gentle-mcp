@@ -155,7 +155,12 @@ function parseConfigOption(
     return invalidConfigIntent(argument, '--config may be given only once');
   }
   const extracted = extractConfigArgument(argv, index, argument);
-  if (extracted.value === undefined || extracted.value.trim() === '') {
+  if (
+    extracted.value === undefined ||
+    extracted.value.trim() === '' ||
+    CLI_FLAG_INTENTS.has(extracted.value) ||
+    isConfigOption(extracted.value)
+  ) {
     return invalidConfigIntent('--config', '--config requires a non-empty path');
   }
   return { configPath: extracted.value, nextIndex: extracted.nextIndex };
