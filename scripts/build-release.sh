@@ -21,7 +21,7 @@ if [[ ! -f dist/index.js ]]; then
   echo "dist/index.js is missing; run pnpm build before pnpm release:pack" >&2
   exit 1
 fi
-if find src -type f -newer dist/index.js | grep -q .; then
+if [[ -n "$(find src -type f -newer dist/index.js -print -quit)" ]]; then
   echo "dist is stale (src has newer files); run pnpm build before pnpm release:pack" >&2
   exit 1
 fi
@@ -31,12 +31,14 @@ rm -rf "$STAGING" "$ROOT/release"
 mkdir -p "$STAGING/package" "$ROOT/release"
 trap 'rm -rf "$STAGING"' EXIT
 
+cp package.json "$STAGING/package/"
 PACKAGE_FILES="$(node -e "const p = require('./package.json'); console.log(p.files.join('\n'));")"
 while IFS= read -r entry; do
   if [[ -z "$entry" ]]; then
     continue
   fi
-  cp -R "$entry" "$STAGING/package/"
+  mkdir -p "$STAGING/package/$(dirname "$entry")"
+  cp -R "$entry" "$STAGING/package/$entry"
 done <<< "$PACKAGE_FILES"
 
 find "$STAGING/package" -type d -exec chmod 0755 {} +
