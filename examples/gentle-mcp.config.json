@@ -1,0 +1,28 @@
+{
+  "gentleShellBin": "gentle-shell",
+  "workspaceRoots": ["/absolute/path/to/workspace"],
+  "logLevel": "info",
+  "limits": {
+    "maxSessions": 8,
+    "maxBufferedEvents": 1024,
+    "eventCapacity": 512,
+    "maxRecordBytes": 1048576,
+    "stderrTailBytes": 8192,
+    "maxPendingRequests": 64,
+    "requestTimeoutMs": 60000,
+    "dialogTimeoutMs": 300000,
+    "maxPendingDialogs": 16,
+    "maxSettledDialogs": 64,
+    "maxDialogEvents": 256,
+    "maxRetainedRuntimes": 32,
+    "maxToolInputBytes": 65536,
+    "maxToolResponseBytes": 262144,
+    "maxConcurrentRequests": 16,
+    "maxRequestsPerSecond": 120
+  },
+  "environmentPolicy": {
+    "mode": "allowlist",
+    "providerCredentials": "host-environment",
+    "interactiveHost": "forced-rpc"
+  }
+}

@@ -36,6 +36,35 @@ describe('classifyCliArgs', () => {
     expect(classifyCliArgs(['--nope'])).toEqual({ kind: 'unknown', argument: '--nope' });
     expect(classifyCliArgs(['serve'])).toEqual({ kind: 'unknown', argument: 'serve' });
   });
+
+  it('selects a config file with --config or --config=<path>', () => {
+    expect(classifyCliArgs(['--config', '/tmp/mcp.json'])).toEqual({
+      kind: 'run',
+      configPath: '/tmp/mcp.json',
+    });
+    expect(classifyCliArgs(['--config=/tmp/mcp.json'])).toEqual({
+      kind: 'run',
+      configPath: '/tmp/mcp.json',
+    });
+    expect(classifyCliArgs(['--config', '/tmp/mcp.json', '--help'])).toEqual({ kind: 'help' });
+  });
+
+  it('rejects a missing, empty, or duplicate config option clearly', () => {
+    for (const argv of [
+      ['--config'],
+      ['--config', '   '],
+      ['--config='],
+      ['--config', '--help'],
+      ['--config', '--config=/x'],
+      ['--config', '/a', '--config', '/b'],
+    ]) {
+      const intent = classifyCliArgs(argv);
+      expect(intent.kind).toBe('invalid');
+      if (intent.kind === 'invalid') {
+        expect(intent.detail).toContain('--config');
+      }
+    }
+  });
 });
 
 describe('renderToolNames', () => {
@@ -101,6 +130,8 @@ describe('renderHelpText', () => {
     expect(text).toContain('gentle-mcp 9.9.9');
     expect(text).toContain('--help');
     expect(text).toContain('--version');
+    expect(text).toContain('--config <path>');
+    expect(text).toContain('GENTLE_MCP_CONFIG');
     expect(text).toContain('GENTLE_MCP_WORKSPACE_ROOTS');
     expect(text).toContain('GENTLE_MCP_MAX_SESSIONS');
     expect(text).toContain('GENTLE_MCP_MAX_PENDING_DIALOGS');

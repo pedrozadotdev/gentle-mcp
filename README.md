@@ -8,6 +8,14 @@ not an orchestrator.
 
 ## Status: Waves 1–6 shipped
 
+Wave 6 (issue #13) adds the distributable release path and operator documentation: strict JSON
+configuration files with the example in [`examples/gentle-mcp.config.json`](examples/gentle-mcp.config.json),
+runtime version sourced from `package.json`, `CHANGELOG.md`, a reproducible tag-triggered release
+workflow, [`docs/operations.md`](docs/operations.md), [`docs/controller-guide.md`](docs/controller-guide.md),
+[`docs/mcp-tools.md`](docs/mcp-tools.md), and the runnable
+[`examples/sample-client.mjs`](examples/sample-client.mjs). The server installs as an npm-compatible
+package tarball and keeps the local stdio contract unchanged.
+
 Wave 6 (issue #12) adds deterministic end-to-end verification in [`docs/testing.md`](docs/testing.md):
 one fake `gentle-shell` executable emulating Pi RPC, Desktop RPC, dialogs, and failure scenarios;
 real-stack MCP lifecycle and failure-matrix suites; sanitized protocol fixture tests;
@@ -61,9 +69,12 @@ anything, and
 republishes each settlement on a bounded dialog event queue with a promise long poll. Its general
 per-session event stream, retention, and task waiters are issue #7.
 
-Design, policy, and verification documents live in [`docs/`](docs/): architecture, protocols,
-security, the autonomous dialog contract, and testing. They describe shipped transport behaviour
-alongside the target design of the later waves.
+Operations, policy, protocol, and verification documents live in [`docs/`](docs/):
+[operations](docs/operations.md) (install, configure, MCP clients, troubleshooting, release),
+[controller guide](docs/controller-guide.md) (autonomous control loop, dialog answering, escalation),
+[MCP tools](docs/mcp-tools.md) (every tool input, result, and error schema), [architecture](docs/architecture.md),
+[protocols](docs/protocols.md), [security](docs/security.md), the
+[autonomous dialog contract](docs/autonomous-dialog-contract.md), and [testing](docs/testing.md).
 
 ## MCP tools
 
@@ -156,6 +167,34 @@ belong to either underlying session because the switch may or may not have happe
 `gentle_get_config` returns child-owned configuration text: the child projects safe fields, but
 treat the answer as sensitive user data rather than forwarding it blindly.
 
+## Installation and quick start
+
+Install the verified release tarball (`npm install --global ./gentle-mcp-0.1.0.tgz`), or build
+from source with `pnpm install --frozen-lockfile && pnpm build`. Start from
+[`examples/gentle-mcp.config.json`](examples/gentle-mcp.config.json): set an absolute workspace
+root (and an absolute `gentleShellBin` path when it is not on `PATH`), then point an MCP client at
+the local stdio server:
+
+```json
+{
+  "mcpServers": {
+    "gentle-mcp": {
+      "command": "gentle-mcp",
+      "args": ["--config", "/home/you/.config/gentle-mcp/config.json"]
+    }
+  }
+}
+```
+
+From a checkout use `"command": "node"` and `"args": ["/opt/gentle-mcp/dist/index.js", "--config", "..."]`.
+`--version` reports the `package.json` version, `--help` lists tools and configuration variables,
+and `gentle-mcp --config <path>` refuses malformed, unknown, or out-of-range settings before the
+stdio transport connects. Follow [`docs/operations.md`](docs/operations.md) for the full install,
+configuration, first-task walkthrough, capabilities/limitations, and troubleshooting;
+[`docs/controller-guide.md`](docs/controller-guide.md) for the external-bot control loop and
+escalation boundaries; and [`docs/mcp-tools.md`](docs/mcp-tools.md) for every tool schema. The
+runnable protocol check is [`examples/sample-client.mjs`](examples/sample-client.mjs).
+
 ## Prerequisites
 
 - Node.js >= 22 (the CI matrix covers 22 and 24).
@@ -167,7 +206,7 @@ before every spawn):
 
 | Component    | Supported | Notes                                                         |
 | ------------ | --------- | ------------------------------------------------------------- |
-| gentle-shell | >= 5.2.1  | verified with 5.2.1-1.10.0 and 5.3.0-1.10.0                   |
+| gentle-shell | >= 5.2.1  | verified 5.2.1/5.3.0; live smoke passed on 5.4.0 (pi 1.10.0)  |
 | pi           | >= 1.2.0  | matches the launcher's own `MIN_PI_VERSION`; `pi: null` fails |
 
 Both ranges are floors with no upper ceiling. An unrecognized CLI payload is reported as
@@ -175,8 +214,21 @@ unknown, never assumed compatible.
 
 ## Configuration
 
-The server reads these environment variables at startup. Invalid values stop startup with an
-error naming the variable and the accepted values; there are no silent fallbacks.
+Configuration comes from an optional strict JSON config file plus environment variables.
+Select the file with `--config <path>` / `--config=<path>` or `GENTLE_MCP_CONFIG`; the CLI option
+wins when both are present, and a relative path resolves from the current directory. Environment
+variables override individual file values, except that a blank `GENTLE_MCP_WORKSPACE_ROOTS`
+falls back to config-file roots (or an empty list, which startup refuses when neither source sets
+a root); other present-but-blank or invalid values are errors. Invalid values stop startup with
+an error naming the source, field or variable, and accepted values; there are no silent
+fallbacks. Unknown fields,
+wrong types, relative workspace roots, out-of-range limits, and malformed JSON are rejected.
+Start from [`examples/gentle-mcp.config.json`](examples/gentle-mcp.config.json), which includes
+the executable path, absolute workspace allowlist, every resource/timeout limit, log level, and
+the fixed environment-policy declaration. The policy declaration accepts only the shipped
+allow-list values and cannot enable arbitrary host-environment passthrough.
+
+Environment variables:
 
 Managed children receive a filtered environment assembled by `src/config.ts` from an explicit,
 case-insensitive allow-list: shell basics (`PATH`, `HOME`, temp directories, standard locale,
@@ -199,6 +251,7 @@ value stops startup with an error naming the variable.
 
 | Variable                             | Default        | Accepted values                                                   |
 | ------------------------------------ | -------------- | ----------------------------------------------------------------- |
+| `GENTLE_MCP_CONFIG`                  | none           | path to a strict JSON config file (CLI `--config` wins)           |
 | `GENTLE_SHELL_BIN`                   | `gentle-shell` | a non-empty executable name or path                               |
 | `GENTLE_MCP_LOG_LEVEL`               | `info`         | `silent`, `error`, `warn`, `info`, `debug`                        |
 | `GENTLE_MCP_WORKSPACE_ROOTS`         | none           | absolute directory paths, separated by the OS path list separator |
@@ -227,6 +280,7 @@ and `zod`; everything else is a dev dependency.
 | Script              | What it does                                                                        |
 | ------------------- | ----------------------------------------------------------------------------------- |
 | `pnpm build`        | Compiles `src/` to `dist/` with declarations and sourcemaps.                        |
+| `pnpm release:pack` | Builds the deterministic versioned release tarball and `release/SHA256SUMS`.        |
 | `pnpm dev`          | Recompiles on change (`tsc --watch`); run `node dist/index.js` to exercise the bin. |
 | `pnpm typecheck`    | `tsc --noEmit` over `src/`, then `tsc -p tsconfig.test.json` over the tests.        |
 | `pnpm lint`         | ESLint flat config over TypeScript and JavaScript.                                  |
@@ -241,10 +295,12 @@ The live smoke test against an installed CLI is opt-in and documented in
 [`docs/testing.md`](docs/testing.md).
 
 `pnpm build` produces `dist/index.js` with a shebang, which is what the `gentle-mcp` bin entry
-points at. The stdio server waits for an MCP client; it is not an interactive CLI, and the only
-command-line arguments it accepts are `--help`/`-h` and `--version`/`-v`, which answer on stdout
-and exit before the transport connects. From then on stdout carries the MCP protocol and every
-diagnostic goes to stderr.
+points at. The stdio server waits for an MCP client; it is not an interactive CLI. Accepted
+arguments are `--help`/`-h`, `--version`/`-v`, and one `--config <path>`/`--config=<path>`; help
+and version answer on stdout and exit before the transport connects. From then on stdout carries
+the MCP protocol and every diagnostic goes to stderr. `package.json` is the single runtime version
+source, and tagged `v*` pushes run `.github/workflows/release.yml` to verify, test, pack, checksum,
+and publish the release with `CHANGELOG.md`.
 
 ## Project layout
 

@@ -1,8 +1,7 @@
 {
   "name": "gentle-mcp",
-  "version": "0.0.0",
-  "private": true,
-  "description": "MCP server that lets MCP clients drive Gentle Shell sessions over stdio.",
+  "version": "0.1.0",
+  "description": "Local MCP server that lets MCP clients drive Gentle Shell sessions over stdio.",
   "type": "module",
   "engines": {
     "node": ">=22"
@@ -11,7 +10,11 @@
     "gentle-mcp": "dist/index.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "examples",
+    "docs",
+    "README.md",
+    "CHANGELOG.md"
   ],
   "scripts": {
     "build": "tsc",
@@ -22,7 +25,8 @@
     "format:check": "prettier --check .",
     "test": "vitest run",
     "test:watch": "vitest",
-    "clean": "rm -rf dist coverage"
+    "clean": "rm -rf dist coverage",
+    "release:pack": "bash scripts/build-release.sh"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
@@ -36,5 +40,20 @@
     "typescript": "^5.9.3",
     "typescript-eslint": "^8.75.0",
     "vitest": "^5.1.2"
-  }
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "gentle-shell",
+    "rpc",
+    "automation"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/pedrozadotdev/gentle-mcp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/pedrozadotdev/gentle-mcp/issues"
+  },
+  "homepage": "https://github.com/pedrozadotdev/gentle-mcp#readme"
 }

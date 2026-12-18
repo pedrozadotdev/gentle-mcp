@@ -114,3 +114,76 @@ tool surface, lists and reads it, closes it, asserts a terminal session snapshot
 record and no live child, and shuts down cleanly. A real CLI may exit on stdin EOF (`stopped`), or
 ignore EOF/SIGTERM and reach forced termination (`failed` with a SIGKILL exit record); both are
 accepted as honest terminal shutdown evidence.
+
+## Live Gentle Shell verification
+
+The deterministic suite stays fake-host only by default. Two opt-in paths exercise a real local
+`gentle-shell` binary without making external model calls:
+
+- `test/live-smoke.test.ts` (shown above) checks the compatibility probe and MCP
+  session create/list/read/close lifecycle.
+- `node examples/sample-client.mjs --live` verifies MCP stdio startup, server version reporting,
+  session create/list/status/close, and clean shutdown against `GENTLE_SHELL_BIN` (or
+  `gentle-shell`) and `GENTLE_MCP_SAMPLE_WORKSPACE`:
+
+```sh
+tmp_workspace="$(mktemp -d)"
+GENTLE_SHELL_BIN=/absolute/path/to/gentle-shell GENTLE_MCP_SAMPLE_WORKSPACE="$tmp_workspace" node examples/sample-client.mjs --live
+```
+
+Verified on 2026-12-17 against `gentle-shell` 5.4.0 with Pi 1.10.0 (`gentle-shell --version
+--json` reported `gentle-shell.version/v1`): `sample-client --live` passed with server version
+`0.1.0`, session creation, listing, status retrieval, and clean close to `stopped`;
+`test/live-smoke.test.ts` also passed with `GENTLE_MCP_LIVE_SMOKE=1`. Neither check sends a prompt,
+Desktop RPC request, provider credential, or model call; full prompt/dialog behavior remains
+covered by the deterministic fake-host suites.
+
+## Release and installation verification
+
+### Local release workflow integration tests
+
+`test/release-workflow.test.ts` exercises the release scripts in isolated temporary fixtures with
+a stub `gh` executable (no network or GitHub writes):
+
+- `scripts/build-release.sh`: `GITHUB_REF_NAME`/`RELEASE_TAG` mismatch rejection before creating
+  output, manifest + listed-file staging (including nested paths and `package.json`),
+  directory/file/bin permissions, SHA-256 checksum value, repeated-build and `umask 002`
+  byte-identical output, missing-`dist` refusal, and stale-`dist` refusal.
+- `scripts/extract-release-notes.mjs`: extracts only the requested `## [version]` changelog
+  section and rejects a missing version or bad usage.
+- `scripts/publish-release.sh`: records the exact `gh release create ... --title ... --notes-file`
+  command when no release exists; uses `gh release upload ... --clobber` plus `gh release edit
+--notes-file` when the release already exists; refuses missing assets/notes before calling `gh`.
+- `.github/workflows/release.yml`: verifies tag trigger, `contents: write`, concurrency and
+  timeout, pinned pnpm action, `pnpm install --frozen-lockfile`, ordered format/lint/typecheck/
+  test/build/pack/notes/publish steps, and shell/Node syntax checks.
+
+Run them with the deterministic suite (`pnpm test`) or directly as
+`pnpm exec vitest run test/release-workflow.test.ts`. `pnpm release:pack` was also run twice
+against the repository build to confirm identical tarball SHA-256 and package manifest/files
+contents.
+
+### GitHub Actions verification
+
+Pull-request CI (`.github/workflows/ci.yml`) runs on GitHub Actions and verifies the frozen pnpm
+install and the quality gates (format check, lint, typecheck, tests, build) on Node 22 and 24,
+plus the Windows typecheck/process tests. The tag-triggered `release.yml` publish path is not
+executed on pull requests because it creates a production GitHub Release; its actual
+`gh release view/upload/edit/create` integration is verified locally with the stub `gh` above.
+An authorized tag push matches `v<package.json version>` and executes the full publish workflow.
+
+### Clean-package installation (opt-in)
+
+`test/release-install.test.ts` is skipped unless `GENTLE_MCP_RELEASE_TARBALL` is set. It installs
+the built tarball globally with `npm install --global --prefix <temp> --cache <temp>` outside the
+checkout, then checks `--version`, `--help`, included docs/examples, invalid-config stderr with
+protocol-clean empty stdout, MCP stdio connection with server version and all 30 tools, real
+`gentle-shell` session create/list/status/close, and JSON diagnostics on stderr:
+
+```sh
+pnpm build && pnpm release:pack
+GENTLE_MCP_RELEASE_TARBALL=release/gentle-mcp-0.1.0.tgz GENTLE_SHELL_BIN=/absolute/path/to/gentle-shell pnpm exec vitest run test/release-install.test.ts
+```
+
+The opt-in test passed against the `0.1.0` tarball and `gentle-shell` 5.4.0 in a clean temporary
+prefix and workspace.
